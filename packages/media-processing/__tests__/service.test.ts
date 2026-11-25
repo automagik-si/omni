@@ -159,5 +159,19 @@ describe('MediaProcessingService', () => {
       expect(config.audioPrompt).toBe('Use the project glossary.');
       expect(config.audioGlossary).toEqual(['ProjectTerm', 'ExampleTerm']);
     });
+
+    it('hands the configured vision models to the image processor', () => {
+      const service = createMediaProcessingService({
+        openaiApiKey: 'test-openai-key',
+        geminiApiKey: 'test-gemini-key',
+        geminiVisionModel: 'gemini-test-vision',
+        openaiVisionModel: 'gpt-4o-mini',
+      });
+
+      const processors = (service as unknown as { processors: Array<Record<string, unknown>> }).processors;
+      const image = processors.find((p) => p.name === 'image');
+      expect(image?.openaiVisionModelId).toBe('gpt-4o-mini');
+      expect(image?.geminiModelId).toBe('gemini-test-vision');
+    });
   });
 });
