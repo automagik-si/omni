@@ -47,10 +47,15 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
   async function seedChats(
     channel: typeof instances.$inferInsert.channel,
     settingsList: Array<Record<string, unknown>>,
+    instanceFollowUpConfig?: FollowUpSequenceConfig,
   ): Promise<string[]> {
     const [instance] = await db
       .insert(instances)
-      .values({ name: `test-follow-up-rearm-${crypto.randomUUID()}`, channel })
+      .values({
+        name: `test-follow-up-rearm-${crypto.randomUUID()}`,
+        channel,
+        ...(instanceFollowUpConfig ? { followUpConfig: instanceFollowUpConfig } : {}),
+      })
       .returning();
     if (!instance) throw new Error('Expected the seeded fixture row');
     extraInstanceIds.push(instance.id);
@@ -667,5 +672,51 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
     expect(stats.rearmed).toBe(2);
     expect(await disarmReasonOf(unguardedId)).toBeNull();
     expect(await disarmReasonOf(noWindowId)).toBeNull();
+  });
+
+  test('a chat whose follow-up is switched off is not re-armed from the stored config', async () => {
+    const [chatId] = await seedChats('whatsapp-baileys', [{ followUpConfig: config({ enabled: false }) }]);
+    if (!chatId) throw new Error('Expected the seeded fixture row');
+    await seedCustomerReplied([chatId], new Date(Date.now() - 30 * MS_PER_MINUTE), config());
+
+    const stats = await service.sweep();
+
+    expect(stats.rearmed).toBe(0);
+    expect(await disarmReasonOf(chatId)).toBe('customer_replied');
+    expect(publishedEvents.map((event) => event.type)).not.toContain('follow_up.armed');
+  });
+
+  test('switched-off chats do not hold back an eligible row behind them', async () => {
+    const now = Date.now();
+    const offIds = await seedChats(
+      'whatsapp-baileys',
+      Array.from({ length: 100 }, () => ({ followUpConfig: config({ enabled: false }) })),
+    );
+    await seedCustomerReplied(offIds, new Date(now - 60 * MS_PER_MINUTE), config());
+    const [eligibleId] = await seedChats('whatsapp-baileys', [{}]);
+    if (!eligibleId) throw new Error('Expected the seeded fixture row');
+    await seedCustomerReplied([eligibleId], new Date(now - 30 * MS_PER_MINUTE), config());
+
+    const stats = await service.sweep();
+
+    expect(stats.rearmed).toBe(1);
+    expect(await disarmReasonOf(eligibleId)).toBeNull();
+    if (!offIds[0]) throw new Error('Expected switched-off fixtures');
+    expect(await disarmReasonOf(offIds[0])).toBe('customer_replied');
+  });
+
+  test('an instance switched off blocks the re-arm unless the chat switches it back on', async () => {
+    const [inheritsId, overridesId] = await seedChats(
+      'whatsapp-baileys',
+      [{}, { followUpConfig: config() }],
+      config({ enabled: false }),
+    );
+    if (!inheritsId || !overridesId) throw new Error('Expected the seeded fixture row');
+    await seedCustomerReplied([inheritsId, overridesId], new Date(Date.now() - 30 * MS_PER_MINUTE), config());
+
+    await service.sweep();
+
+    expect(await disarmReasonOf(inheritsId)).toBe('customer_replied');
+    expect(await disarmReasonOf(overridesId)).toBeNull();
   });
 });

@@ -349,6 +349,7 @@ export class FollowUpSweeperService {
                   sql`(${chatFollowUpState.sequenceConfig}->'stopOutsideMessagingWindow') = 'false'::jsonb`,
                   gt(chatFollowUpState.lastInboundCustomerMessageAt, windowBoundary),
                 ),
+                sql`(${chats.settings}->'followUpConfig'->>'enabled') IS DISTINCT FROM 'false'`,
                 ...worldPredicate,
               ),
             )
