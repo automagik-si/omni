@@ -22,7 +22,7 @@ function withTrackedIntervals<T>(fn: (intervals: RecordedInterval[]) => Promise<
   const intervals: RecordedInterval[] = [];
   let nextId = 1000;
 
-  globalThis.setInterval = ((handler: TimerHandler, timeout?: number) => {
+  globalThis.setInterval = ((handler: Parameters<typeof setInterval>[0], timeout?: number) => {
     const id = nextId++;
     const record: RecordedInterval = {
       id,

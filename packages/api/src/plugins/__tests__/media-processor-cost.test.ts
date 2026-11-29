@@ -30,6 +30,7 @@ describe('omni-F5: media-processor media_content.cost_usd conversion', () => {
       success: true,
       processingType: 'transcription',
       content: 'hello world',
+      contentFormat: 'text',
       model: 'gpt-transcribe',
       provider: 'openai',
       duration: 120,
@@ -49,6 +50,7 @@ describe('omni-F5: media-processor media_content.cost_usd conversion', () => {
       success: true,
       processingType: 'description',
       content: 'a cat',
+      contentFormat: 'text',
       model: 'gemini-3.5-flash-lite',
       provider: 'gemini',
       inputTokens: 1000,
@@ -69,8 +71,10 @@ describe('omni-F5: media-processor media_content.cost_usd conversion', () => {
       success: true,
       processingType: 'extraction',
       content: 'doc text',
+      contentFormat: 'text',
       model: 'pdf-parse',
       provider: 'local',
+      costCents: undefined as unknown as number,
       processingTimeMs: 10,
     };
 
