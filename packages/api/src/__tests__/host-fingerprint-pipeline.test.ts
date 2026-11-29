@@ -156,7 +156,7 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
     expect(body.error.code).toBe('GENIE_SIGNATURE_REQUIRED');
   });
 
-  test('scenario 3: unlock-only PATCH on locked instance bypasses the gate (P0a kill-switch)', async () => {
+  test('scenario 3: unsigned unlock-only PATCH on locked instance is rejected (omni-F3)', async () => {
     const app = mountProtectedChain({
       bearerScopes: ['*'],
       instance: { id: 'inst-1', requireGenieSignature: true },
@@ -166,7 +166,9 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requireGenieSignature: false }),
     });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('GENIE_SIGNATURE_REQUIRED');
   });
 
   test('scenario 4: smuggled mixed-body PATCH on locked instance → 401 (kill-switch is precise)', async () => {

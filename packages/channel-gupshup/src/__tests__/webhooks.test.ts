@@ -1054,3 +1054,47 @@ describe('Gupshup cross-id duplicate suppression', () => {
     expect(received.map((m) => m.externalId)).toEqual(['wamid.REARM_ONE', 'wamid.REARM_TWO']);
   });
 });
+
+describe('handleGupshupWebhook — verify token timing-safe checks (omni-F8)', () => {
+  it('accepts matching ?token= and rejects missing, empty, same-length, and different-length tokens', async () => {
+    const { plugin, received } = makeHandlerHarness();
+    const dedupeCache = createInboundDedupeCache();
+    const payload = loadFixtureText('async_response-text.json');
+    const secret = 'gupshup-secret-token';
+
+    const okRes = await handleGupshupWebhook(
+      new Request(`https://example.com/api/v2/channels/gupshup/inst-gs-tok/webhook?token=${secret}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: payload,
+      }),
+      plugin,
+      'inst-gs-tok',
+      secret,
+      dedupeCache,
+    );
+    expect(okRes.status).toBe(200);
+    expect(received).toHaveLength(1);
+
+    for (const url of [
+      'https://example.com/api/v2/channels/gupshup/inst-gs-tok/webhook',
+      'https://example.com/api/v2/channels/gupshup/inst-gs-tok/webhook?token=',
+      'https://example.com/api/v2/channels/gupshup/inst-gs-tok/webhook?token=gupshup-secret-tokeX',
+      'https://example.com/api/v2/channels/gupshup/inst-gs-tok/webhook?token=gupshup-secret',
+    ]) {
+      const badRes = await handleGupshupWebhook(
+        new Request(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: payload,
+        }),
+        plugin,
+        'inst-gs-tok',
+        secret,
+        dedupeCache,
+      );
+      expect(badRes.status).toBe(401);
+    }
+    expect(received).toHaveLength(1);
+  });
+});
