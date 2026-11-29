@@ -285,12 +285,16 @@ describe('processors', () => {
           audioModel: 'gpt-audio-mini',
         });
 
-        const result = await processorWithGemini.process(audioPath, 'audio/mpeg', { language: 'pt-BR' });
+        const result = await processorWithGemini.process(audioPath, 'audio/mpeg', {
+          language: 'pt-BR',
+          durationSeconds: 120,
+        });
 
         expect(result.success).toBe(true);
         expect(result.provider).toBe('gemini');
         expect(result.model).toBe('gemini-3.5-flash-lite');
         expect(result.content).toBe('gemini transcript');
+        expect(result.costCents).toBeGreaterThan(0);
         expect(calls).toHaveLength(1);
         expect(calls[0]?.url).toContain('gemini-3.5-flash-lite');
         expect(calls[0]?.url).not.toContain('gpt-audio-mini');
@@ -320,10 +324,11 @@ describe('processors', () => {
           geminiAudioModel: 'gemini-3-flash-preview',
         });
 
-        const result = await processorWithGemini.process(audioPath, 'audio/mpeg');
+        const result = await processorWithGemini.process(audioPath, 'audio/mpeg', { durationSeconds: 120 });
 
         expect(result.success).toBe(true);
         expect(result.model).toBe('gemini-3-flash-preview');
+        expect(result.costCents).toBeGreaterThan(0);
         expect(calls[0]?.url).toContain('gemini-3-flash-preview');
         expect(calls[0]?.url).not.toContain('gpt-audio-mini');
       } finally {

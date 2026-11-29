@@ -47,8 +47,11 @@ describe('GET /api/v2/_internal/health loopback guard (omni-F9)', () => {
     const app = createInternalHealthApp();
     const forwardingHeaders: Record<string, string>[] = [
       { 'x-forwarded-for': '203.0.113.10' },
+      { 'x-forwarded-for': '' },
       { 'x-real-ip': '203.0.113.10' },
+      { 'x-real-ip': '' },
       { forwarded: 'for=203.0.113.10' },
+      { forwarded: '' },
     ];
     for (const header of forwardingHeaders) {
       const res = await app.request('/api/v2/_internal/health', { headers: header }, { remoteAddr: '127.0.0.1' });
