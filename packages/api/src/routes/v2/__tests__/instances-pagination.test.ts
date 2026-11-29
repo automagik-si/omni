@@ -39,9 +39,12 @@ function mountInstancesApp(opts: MockOptions = {}) {
     })),
     fetchContacts: mock(async (instanceId: string, options: Record<string, unknown>) => {
       fetchContactsCalls.push({ instanceId, options });
+      const all = opts.contacts ?? [];
+      const cap = typeof options.limit === 'number' ? options.limit : all.length;
+      const sliced = all.slice(0, cap);
       return {
-        totalFetched: opts.contacts?.length ?? 0,
-        contacts: opts.contacts ?? [],
+        totalFetched: sliced.length,
+        contacts: sliced,
       };
     }),
   };
@@ -159,8 +162,8 @@ describe('omni-F7: GET /instances/:id/groups and /contacts cursor pagination', (
     expect(badBody.error.code).toBe('INVALID_CURSOR');
   });
 
-  test('GET /instances/:id/contacts expands Discord fetch limit when cursor is supplied and keeps limit when omitted', async () => {
-    const contacts = [1, 2, 3].map((i) => ({
+  test('GET /instances/:id/contacts paginates Discord contacts across Page 1, 2, and 3 without truncation', async () => {
+    const contacts = [1, 2, 3, 4, 5].map((i) => ({
       platformUserId: `user-${i}`,
       name: `User ${i}`,
       isGroup: false,
@@ -169,14 +172,77 @@ describe('omni-F7: GET /instances/:id/groups and /contacts cursor pagination', (
 
     const r1 = await app.request(`/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=2`);
     expect(r1.status).toBe(200);
-    const b1 = (await r1.json()) as { meta: { cursor?: string } };
-    expect(fetchContactsCalls[0]?.options).toEqual({ guildId: '111222', limit: 2 });
+    const b1 = (await r1.json()) as {
+      items: Array<{ platformUserId: string }>;
+      meta: { hasMore: boolean; cursor?: string };
+    };
+    expect(b1.items.map((c) => c.platformUserId)).toEqual(['user-1', 'user-2']);
+    expect(b1.meta.hasMore).toBe(true);
+    expect(typeof b1.meta.cursor).toBe('string');
+    expect(fetchContactsCalls[0]?.options).toEqual({ guildId: '111222', limit: 3 });
 
     const r2 = await app.request(
       `/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=2&cursor=${encodeURIComponent(b1.meta.cursor as string)}`,
     );
     expect(r2.status).toBe(200);
+    const b2 = (await r2.json()) as typeof b1;
+    expect(b2.items.map((c) => c.platformUserId)).toEqual(['user-3', 'user-4']);
+    expect(b2.meta.hasMore).toBe(true);
+    expect(typeof b2.meta.cursor).toBe('string');
+    expect(fetchContactsCalls[1]?.options).toEqual({ guildId: '111222', limit: 5 });
+
+    const r3 = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=2&cursor=${encodeURIComponent(b2.meta.cursor as string)}`,
+    );
+    expect(r3.status).toBe(200);
+    const b3 = (await r3.json()) as typeof b1;
+    expect(b3.items.map((c) => c.platformUserId)).toEqual(['user-5']);
+    expect(b3.meta.hasMore).toBe(false);
+    expect(b3.meta.cursor).toBeUndefined();
+    expect(fetchContactsCalls[2]?.options).toEqual({ guildId: '111222', limit: 7 });
+  });
+
+  test('GET /instances/:id/contacts fetches 1000 for Discord when search or excludeGroups is set and caps lookahead at 1000', async () => {
+    const contacts = [
+      { platformUserId: 'user-1', name: 'Group 1', isGroup: true },
+      { platformUserId: 'user-2', name: 'Group 2', isGroup: true },
+      { platformUserId: 'user-3', name: 'Group 3', isGroup: true },
+      { platformUserId: 'user-4', name: 'Alpha', isGroup: false },
+      { platformUserId: 'user-5', name: 'Target Person', isGroup: false },
+    ];
+    const { app, fetchContactsCalls } = mountInstancesApp({ channel: 'discord', contacts });
+
+    const searchRes = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=2&search=${encodeURIComponent('Target')}`,
+    );
+    expect(searchRes.status).toBe(200);
+    const searchBody = (await searchRes.json()) as {
+      items: Array<{ platformUserId: string }>;
+      meta: { hasMore: boolean; cursor?: string };
+    };
+    expect(searchBody.items.map((c) => c.platformUserId)).toEqual(['user-5']);
+    expect(searchBody.meta.hasMore).toBe(false);
+    expect(fetchContactsCalls[0]?.options).toEqual({ guildId: '111222', limit: 1000 });
+
+    const excludeRes = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=2&excludeGroups=true`,
+    );
+    expect(excludeRes.status).toBe(200);
+    const excludeBody = (await excludeRes.json()) as typeof searchBody;
+    expect(excludeBody.items.map((c) => c.platformUserId)).toEqual(['user-4', 'user-5']);
+    expect(excludeBody.meta.hasMore).toBe(false);
     expect(fetchContactsCalls[1]?.options).toEqual({ guildId: '111222', limit: 1000 });
+
+    const capRes = await app.request(`/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=1000`);
+    expect(capRes.status).toBe(200);
+    expect(fetchContactsCalls[2]?.options).toEqual({ guildId: '111222', limit: 1000 });
+
+    const cursorAt998 = Buffer.from(JSON.stringify({ offset: 998 })).toString('base64url');
+    const offsetCapRes = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=5&cursor=${encodeURIComponent(cursorAt998)}`,
+    );
+    expect(offsetCapRes.status).toBe(200);
+    expect(fetchContactsCalls[3]?.options).toEqual({ guildId: '111222', limit: 1000 });
   });
 
   test('GET /instances/:id/contacts forwards ISO cursor to DB fallback and rejects invalid DB cursor', async () => {
