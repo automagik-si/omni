@@ -45,11 +45,12 @@ describe('GET /api/v2/_internal/health loopback guard (omni-F9)', () => {
 
   test('rejects with 403 when loopback socket peer carries forwarding headers (reverse-proxied remote traffic)', async () => {
     const app = createInternalHealthApp();
-    for (const header of [
+    const forwardingHeaders: Record<string, string>[] = [
       { 'x-forwarded-for': '203.0.113.10' },
       { 'x-real-ip': '203.0.113.10' },
       { forwarded: 'for=203.0.113.10' },
-    ]) {
+    ];
+    for (const header of forwardingHeaders) {
       const res = await app.request('/api/v2/_internal/health', { headers: header }, { remoteAddr: '127.0.0.1' });
       expect(res.status).toBe(403);
     }

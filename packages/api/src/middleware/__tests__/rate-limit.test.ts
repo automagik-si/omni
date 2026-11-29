@@ -173,6 +173,8 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
       transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute: async () => [] }),
     } as never;
     const { app, services } = createApp(fakeDb, null, null, null);
+    (services.audit as unknown as { log: () => Promise<void> }).log = async () => {};
+    (services.turns as unknown as { getOpenByApiKey: () => Promise<null> }).getOpenByApiKey = async () => null;
 
     const tightKeyId = `tight-${crypto.randomUUID()}`;
     const defaultInstKeyId = `inst-${crypto.randomUUID()}`;
@@ -307,6 +309,8 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
       transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute: async () => [] }),
     } as never;
     const { app, services } = createApp(fakeDb, null, null, null);
+    (services.audit as unknown as { log: () => Promise<void> }).log = async () => {};
+    (services.turns as unknown as { getOpenByApiKey: () => Promise<null> }).getOpenByApiKey = async () => null;
 
     const lineageBudget2 = `lin-${crypto.randomUUID()}`;
     const lineageBudget0 = `lin-${crypto.randomUUID()}`;
