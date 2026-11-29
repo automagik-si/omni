@@ -89,7 +89,13 @@ import { marketPageRoutes, marketRoutes } from './market/routes';
 import { createMarket, readMarketPublicUrl } from './market/service';
 import { createContextMiddleware } from './middleware/context';
 import { errorHandler } from './middleware/error';
-import { rateLimitMiddleware, webhookIngressRateLimitMiddleware } from './middleware/rate-limit';
+import {
+  budgetMiddleware,
+  instancesRateLimitMiddleware,
+  messagesRateLimitMiddleware,
+  rateLimitMiddleware,
+  webhookIngressRateLimitMiddleware,
+} from './middleware/rate-limit';
 import { defaultTimeoutMiddleware } from './middleware/timeout';
 import { versionHeadersMiddleware } from './middleware/version-headers';
 import { createWebhookAuthMiddleware } from './middleware/webhook-auth';
@@ -200,7 +206,14 @@ export function createApp(
       origin: allowedOrigins === '*' ? '*' : allowedOrigins,
       allowHeaders: ['Authorization', 'Content-Type', 'x-api-key', 'x-request-id', 'A2A-Version', 'A2A-Extensions'],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      exposeHeaders: ['x-request-id', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
+      exposeHeaders: [
+        'x-request-id',
+        'X-RateLimit-Limit',
+        'X-RateLimit-Remaining',
+        'X-RateLimit-Reset',
+        'X-Budget-Limit',
+        'X-Budget-Remaining',
+      ],
       maxAge: 86400,
     }),
   );
@@ -260,6 +273,7 @@ export function createApp(
       requireInstanceAccess((c) => c.req.param('instanceId') ?? ''),
       requireAnyScope(['a2a:invoke', 'messages:send']),
       rateLimitMiddleware,
+      budgetMiddleware,
       async (c) => {
         const instanceId = c.req.param('instanceId') ?? '';
         if (!UUID_REGEX.test(instanceId)) {
@@ -313,10 +327,10 @@ export function createApp(
     const webhookSecret = telegramPlugin.getWebhookSecret(id);
 
     let authPassed = false;
-    await createWebhookAuthMiddleware({ webhookSecret })(c, async () => {
+    const authRes = await createWebhookAuthMiddleware({ webhookSecret })(c, async () => {
       authPassed = true;
     });
-    if (!authPassed) return c.res;
+    if (!authPassed) return authRes ?? c.res;
 
     const bot = telegramPlugin.getGrammyBot(id);
     if (!bot) {
@@ -720,6 +734,9 @@ export function createApp(
   protectedApp.use('*', scopeEnforcerMiddleware);
   protectedApp.use('*', outputRedactorMiddleware);
   protectedApp.use('*', rateLimitMiddleware);
+  protectedApp.use('/messages/*', messagesRateLimitMiddleware);
+  protectedApp.use('/instances/*', instancesRateLimitMiddleware);
+  protectedApp.use('*', budgetMiddleware);
 
   // This Omni's version and the updates its owner confirms on WhatsApp (routes/v2/system.ts)
   protectedApp.use('*', async (c, next) => {

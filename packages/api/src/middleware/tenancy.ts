@@ -109,6 +109,8 @@ function projectTenantApiKey(context: TenantAuthContext): ApiKeyData {
     scopes: projectTenantScopes(context.scopes),
     instanceIds: constraint('instanceIds') ?? null,
     expiresAt: context.expiresAt,
+    rateLimit: context.rateLimit,
+    budget: context.budget,
     profile: null,
     chatAllowlist: constraint('chatAllowlist') ?? [],
     instanceAllowlist: constraint('instanceAllowlist') ?? [],

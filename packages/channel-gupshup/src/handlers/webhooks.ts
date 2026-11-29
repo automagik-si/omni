@@ -19,6 +19,7 @@
 
 import { createInboundDedupeCache, sanitizeMessage } from '@omni/channel-sdk';
 import type { DedupeCache } from '@omni/channel-sdk';
+import { timingSafeEqualStrings } from '@omni/core';
 import { z } from 'zod';
 
 import { type GupshupWebhookHandled, recordGupshupWebhookReceived, seenEventTypes } from '../observability';
@@ -347,7 +348,7 @@ export async function handleGupshupWebhook(
   if (webhookVerifyToken) {
     const url = new URL(request.url);
     const token = url.searchParams.get('token');
-    if (token !== webhookVerifyToken) {
+    if (!token || !timingSafeEqualStrings(token, webhookVerifyToken)) {
       return new Response('Unauthorized', { status: 401 });
     }
   }

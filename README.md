@@ -162,7 +162,7 @@ Provider schemas: `agno` · `webhook` · `ag-ui` · `claude-code` · `a2a` · `n
 | **Reply** | Reply to bot's message | Continue thread |
 | **Reaction** | Emoji on message | Approvals, priority, lightweight workflows |
 
-**Built-in:** message debouncing · per-user rate limits · access control · response gates · smart chunking · typing presence · cross-channel identity · self-chat detection
+**Built-in:** message debouncing · per-key API rate limits · access control · response gates · smart chunking · typing presence · cross-channel identity · self-chat detection
 
 <details>
 <summary>Automations & event-driven workflows</summary>

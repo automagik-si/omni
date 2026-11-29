@@ -37,6 +37,7 @@ import { createLogger } from '@omni/core';
 import { consumerOffsets } from '@omni/db';
 import { sql } from 'drizzle-orm';
 import { type Context, Hono } from 'hono';
+import { z } from 'zod';
 import packageJson from '../../package.json';
 import { getAgentKeyRepairHealth } from '../agent-key-repair-state';
 import { safeErrorMessage } from '../middleware/error';
@@ -169,17 +170,35 @@ healthRoutes.get('/info', async (c) => {
   });
 });
 
+const peerIpSchema = z.string().ip();
+
+function isLoopbackPeer(c: Context<{ Variables: AppVariables }>): boolean {
+  // Reject proxy-forwarded requests so a reverse proxy running on 127.0.0.1
+  // cannot expose internal process diagnostics to remote callers.
+  if (c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || c.req.header('forwarded')) {
+    return false;
+  }
+  const server = c.env as
+    | { remoteAddr?: string; requestIP?: (req: Request) => { address?: string } | null }
+    | undefined;
+  const rawPeer = server?.remoteAddr ?? server?.requestIP?.(c.req.raw)?.address;
+  const parsed = peerIpSchema.safeParse(rawPeer);
+  if (!parsed.success) return false;
+  const ip = parsed.data.toLowerCase();
+  return (
+    ip === '::1' ||
+    ip === '0:0:0:0:0:0:0:1' ||
+    ip.startsWith('127.') ||
+    ip.startsWith('::ffff:127.') ||
+    ip === '::ffff:7f00:1'
+  );
+}
+
 /**
  * GET /_internal/health - Internal health check (localhost only)
  */
 healthRoutes.get('/_internal/health', async (c) => {
-  // Check if request is from localhost
-  const host = c.req.header('host') ?? '';
-  const forwarded = c.req.header('x-forwarded-for');
-
-  const isLocalhost = host.startsWith('localhost') || host.startsWith('127.0.0.1') || !forwarded;
-
-  if (!isLocalhost) {
+  if (!isLoopbackPeer(c)) {
     return c.json({ error: { code: 'FORBIDDEN', message: 'Internal endpoint' } }, 403);
   }
 

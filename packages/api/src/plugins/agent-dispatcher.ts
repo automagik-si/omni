@@ -9,7 +9,7 @@
  * Features:
  * - Multi-event subscription based on instance triggerEvents config
  * - Trigger type classification (dm, mention, reply, name_match, reaction)
- * - Per-user-per-channel rate limiting
+ * - Debounced burst collapsing (#384)
  * - Reaction dedup (LRU cache)
  * - traceId generation and propagation
  * - Dispatch to any IAgentProvider (Agno, Webhook, etc.)

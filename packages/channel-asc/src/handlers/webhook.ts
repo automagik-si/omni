@@ -13,14 +13,14 @@
  *   - POST — payloads are OFFICIAL Meta Cloud API webhooks
  *     (`entry[].changes[].value` with messages/statuses/contacts), validated
  *     with the shared `MetaWebhookPayloadSchema` from @omni/core. When a
- *     verify token is configured AND the request carries one
- *     (`?token=` query or `x-webhook-token` header), it must match; requests
- *     without a token are accepted (ASC does not document echoing the chave
- *     on deliveries).
+ *     verify token is configured, the request MUST carry a matching token
+ *     (`?token=` query or `x-webhook-token` header); missing or mismatching
+ *     tokens are rejected with 401.
  *   - ALWAYS respond 200 to processable-shaped requests — a permanent 4xx
  *     would just make the gateway re-deliver the same unprocessable payload.
  */
 
+import { timingSafeEqualStrings } from '@omni/core';
 import { type MetaWebhookPayload, MetaWebhookPayloadSchema } from '@omni/core/schemas';
 
 import type { AscPlugin } from '../plugin';
@@ -37,7 +37,7 @@ export function handleVerifyChallenge(request: Request, verifyToken: string | un
   if (challenge === null) {
     return new Response('Missing hub.challenge', { status: 400 });
   }
-  if (verifyToken && token !== verifyToken) {
+  if (verifyToken && (!token || !timingSafeEqualStrings(token, verifyToken))) {
     return new Response('Verification failed', { status: 403 });
   }
   return new Response(challenge, {
@@ -64,13 +64,13 @@ export async function handleAscWebhookRequest(
 
   const logger = plugin.getLogger();
 
-  // Optional token check — only rejects when a token is configured AND the
-  // request carries a mismatching one. See the module doc for the rationale.
+  // Optional shared secret. Once configured, both GET and POST require a
+  // constant-time matching token (via ?token= or x-webhook-token).
   if (verifyToken) {
     const url = new URL(request.url);
     const supplied = url.searchParams.get('token') ?? request.headers.get('x-webhook-token');
-    if (supplied !== null && supplied !== verifyToken) {
-      logger.warn('[asc] webhook token mismatch — rejecting', { instanceId });
+    if (!supplied || !timingSafeEqualStrings(supplied, verifyToken)) {
+      logger.warn('[asc] webhook token missing or mismatch — rejecting', { instanceId });
       return new Response('Unauthorized', { status: 401 });
     }
   }

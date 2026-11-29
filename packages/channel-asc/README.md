@@ -29,9 +29,9 @@ Cloud API.
 | `webhookVerifyToken` | no       | the `chave` registered via ASC `POST /setWebhook`  |
 
 Webhook URL to register with ASC (`POST /api/v1/setWebhook` `{url, chave}`):
-`{OMNI_BASE_URL}/api/v2/channels/asc/{instanceId}/webhook`. The GET challenge
-(`hub.challenge` echo) validates `hub.verify_token` against
-`webhookVerifyToken` when set.
+`{OMNI_BASE_URL}/api/v2/channels/asc/{instanceId}/webhook`. When
+`webhookVerifyToken` is set, GET challenges validate `hub.verify_token` and POST
+deliveries require a matching `?token=` query param or `x-webhook-token` header.
 
 ## v1 scope
 
