@@ -573,7 +573,7 @@ async function sendTextMessage(
   const sanitized = sanitizeOutboundText(text);
   if (!sanitized) return; // Entire message was internal metadata — nothing to send
 
-  await plugin.sendMessage(instanceId, {
+  const sendResult = await plugin.sendMessage(instanceId, {
     to: chatId,
     content: { type: 'text', text: sanitized },
     replyTo,
@@ -587,6 +587,9 @@ async function sendTextMessage(
       ...(outboundPacing === 'immediate' ? { outboundPacing } : {}),
     },
   });
+  if (!sendResult?.success) {
+    throw new Error(sendResult?.error ?? 'Channel sendMessage failed');
+  }
 }
 
 /**
@@ -2897,13 +2900,36 @@ async function forwardToChainedInstance(
   // Propagate hop count carried in rawPayload (0 for external triggers)
   const hopCount = (messages[0]?.payload.rawPayload?.hopCount as number | undefined) ?? 0;
   for (const part of parts) {
-    await internalPlugin.sendMessage(instance.agentChainToInstanceId, {
+    const sendResult = await internalPlugin.sendMessage(instance.agentChainToInstanceId, {
       to: instance.agentChainToInstanceId,
       content: { type: 'text', text: part },
       metadata: { sourceInstanceId: instance.id, chainMode: instance.chainMode, hopCount },
     });
+    if (!sendResult?.success) {
+      throw new Error(sendResult?.error ?? `Internal chain sendMessage failed (hopCount=${hopCount})`);
+    }
   }
   if (correlationId) recordJourneyCheckpoint(correlationId, 'T10', 'internal_chain_forwarded');
+}
+
+/** Isolate chain-forward failures from dispatchToAgent's provider fallback once T9 has been delivered. */
+async function forwardToChainedInstanceSafely(
+  instance: Instance,
+  parts: string[],
+  correlationId: string | undefined,
+  messages: BufferedMessage[],
+  traceId: string,
+): Promise<void> {
+  try {
+    await forwardToChainedInstance(instance, parts, correlationId, messages);
+  } catch (chainError) {
+    log.error('Internal chain forward failed', {
+      instanceId: instance.id,
+      targetInstanceId: instance.agentChainToInstanceId,
+      error: chainError instanceof Error ? chainError.message : String(chainError),
+      traceId,
+    });
+  }
 }
 
 /**
@@ -3380,8 +3406,9 @@ async function dispatchViaProvider(
         // T9: Outbound sent via plugin
         recordJourneyCheckpoint(correlationId, 'T9', JOURNEY_STAGES.T9);
 
-        // T10: Agent chaining — forward response to chained instance if configured
-        await forwardToChainedInstance(instance, parts, correlationId, messages);
+        // T10: Agent chaining — forward response to chained instance if configured.
+        // Isolated from dispatchToAgent's provider fallback because primary reply (T9) was already delivered.
+        await forwardToChainedInstanceSafely(instance, parts, correlationId, messages, traceId);
       } else if (suppressReason) {
         log.info('Agent response suppressed', {
           reason: suppressReason,

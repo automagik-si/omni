@@ -76,10 +76,13 @@ async function sendMessage(
   const channel = instance.channel as ChannelType;
   const plugin = await getPlugin(channel);
   if (plugin) {
-    await plugin.sendMessage(instanceId, {
+    const sendResult = await plugin.sendMessage(instanceId, {
       to: chatId,
       content: { type: 'text', text },
     });
+    if (!sendResult?.success) {
+      throw new Error(sendResult?.error ?? 'Channel sendMessage failed');
+    }
   }
 }
 

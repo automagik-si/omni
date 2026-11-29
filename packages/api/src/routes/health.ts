@@ -41,6 +41,7 @@ import { z } from 'zod';
 import packageJson from '../../package.json';
 import { getAgentKeyRepairHealth } from '../agent-key-repair-state';
 import { safeErrorMessage } from '../middleware/error';
+import { hasNatsBootFailed } from '../nats-state';
 import { arePluginsDegraded, getPluginsDegradedReason } from '../plugin-state';
 import type { AppVariables, HealthCheck, HealthResponse } from '../types';
 
@@ -80,6 +81,12 @@ export const getHealth = async (c: Context<{ Variables: AppVariables }>) => {
     natsCheck = connected
       ? { status: 'ok', details: { connected: true } }
       : { status: 'error', details: { connected: false }, error: 'NATS connection is not established' };
+  } else if (hasNatsBootFailed()) {
+    natsCheck = {
+      status: 'error',
+      details: { connected: false, reason: 'Boot connection failed' },
+      error: 'NATS failed to connect at startup',
+    };
   } else {
     natsCheck = { status: 'ok', details: { connected: false, reason: 'Not configured' } };
   }
@@ -175,7 +182,11 @@ const peerIpSchema = z.string().ip();
 function isLoopbackPeer(c: Context<{ Variables: AppVariables }>): boolean {
   // Reject proxy-forwarded requests so a reverse proxy running on 127.0.0.1
   // cannot expose internal process diagnostics to remote callers.
-  if (c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || c.req.header('forwarded')) {
+  if (
+    c.req.header('x-forwarded-for') !== undefined ||
+    c.req.header('x-real-ip') !== undefined ||
+    c.req.header('forwarded') !== undefined
+  ) {
     return false;
   }
   const server = c.env as

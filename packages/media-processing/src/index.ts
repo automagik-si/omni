@@ -68,7 +68,7 @@ export {
 } from './prompts';
 
 // Pricing
-export { calculateCost, getPricingRate, PRICING_REGISTRY } from './pricing';
+export { calculateCost, formatCostUsdFromCents, getPricingRate, PRICING_REGISTRY } from './pricing';
 
 // Transcription guard
 export { detectInvalidTranscription } from './transcription-guard';

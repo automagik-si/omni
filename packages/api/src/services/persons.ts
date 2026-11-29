@@ -744,7 +744,7 @@ export class PersonService {
     return {
       items,
       hasMore,
-      cursor: lastItem?.createdAt.toISOString(),
+      cursor: hasMore ? lastItem?.createdAt.toISOString() : undefined,
     };
   }
 
