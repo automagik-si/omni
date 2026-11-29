@@ -3085,7 +3085,10 @@ const listContactsQuerySchema = z.object({
   cursor: z.string().optional(),
   guildId: z.string().optional().describe('Guild ID (required for Discord)'),
   search: z.string().optional(),
-  excludeGroups: z.coerce.boolean().optional(),
+  excludeGroups: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
 });
 
 /**
