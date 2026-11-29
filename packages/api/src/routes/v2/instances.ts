@@ -3127,6 +3127,7 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
     };
 
     // Build options based on channel type
+    const decodedOffset = resolveOffsetOrNull(cursor);
     const fetchOptions: Record<string, unknown> = {};
     if (instance.channel === 'discord') {
       if (!guildId) {
@@ -3136,7 +3137,8 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
         );
       }
       fetchOptions.guildId = guildId;
-      fetchOptions.limit = cursor ? 1000 : limit;
+      fetchOptions.limit =
+        search || excludeGroups || decodedOffset === null ? 1000 : Math.min(1000, decodedOffset + limit + 1);
     }
 
     const result = await (
@@ -3147,7 +3149,7 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
 
     // If plugin returns contacts, use them
     if (result.contacts.length > 0) {
-      const offset = resolveOffsetOrNull(cursor);
+      const offset = decodedOffset;
       if (offset === null) {
         return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
       }

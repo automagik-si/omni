@@ -21,8 +21,7 @@
     "dev": "bun --watch --env-file=../../.env src/index.ts",
     "start": "bun --env-file=../../.env src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test --path-ignore-patterns='**/send-result-guard.test.ts'",
-    "test:guards": "bun test src/__tests__/send-result-guard.test.ts",
+    "test": "bun test",
     "fix-persons": "bun run scripts/fix-person-duplicates.ts",
     "postinstall": "node ../../scripts/ensure-libicu-symlinks.cjs"
   },
