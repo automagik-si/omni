@@ -245,6 +245,39 @@ describe('omni-F7: GET /instances/:id/groups and /contacts cursor pagination', (
     expect(fetchContactsCalls[3]?.options).toEqual({ guildId: '111222', limit: 1000 });
   });
 
+  test('GET /instances/:id/contacts honors excludeGroups=false and rejects invalid boolean values', async () => {
+    const contacts = [
+      { platformUserId: 'group-1', name: 'Group 1', isGroup: true },
+      { platformUserId: 'user-1', name: 'User 1', isGroup: false },
+    ];
+    const { app, fetchContactsCalls } = mountInstancesApp({ channel: 'discord', contacts });
+
+    const r1 = await app.request(`/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=1&excludeGroups=false`);
+    expect(r1.status).toBe(200);
+    const b1 = (await r1.json()) as {
+      items: Array<{ platformUserId: string; isGroup: boolean }>;
+      meta: { hasMore: boolean; cursor?: string; totalMatched: number };
+    };
+    expect(b1.items.map((c) => c.platformUserId)).toEqual(['group-1']);
+    expect(b1.meta.hasMore).toBe(true);
+    expect(typeof b1.meta.cursor).toBe('string');
+    expect(fetchContactsCalls[0]?.options).toEqual({ guildId: '111222', limit: 2 });
+
+    const r2 = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=1&excludeGroups=false&cursor=${encodeURIComponent(b1.meta.cursor as string)}`,
+    );
+    expect(r2.status).toBe(200);
+    const b2 = (await r2.json()) as typeof b1;
+    expect(b2.items.map((c) => c.platformUserId)).toEqual(['user-1']);
+    expect(b2.meta.hasMore).toBe(false);
+    expect(b2.meta.cursor).toBeUndefined();
+    expect(fetchContactsCalls[1]?.options).toEqual({ guildId: '111222', limit: 3 });
+
+    const badRes = await app.request(`/instances/${INSTANCE_ID}/contacts?guildId=111222&limit=1&excludeGroups=invalid`);
+    expect(badRes.status).toBe(400);
+    expect(fetchContactsCalls).toHaveLength(2);
+  });
+
   test('GET /instances/:id/contacts forwards ISO cursor to DB fallback and rejects invalid DB cursor', async () => {
     const isoCursor = '2026-11-20T10:00:00.000Z';
     const { app, listIdentitiesCalls } = mountInstancesApp({
