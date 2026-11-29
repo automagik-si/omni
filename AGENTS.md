@@ -61,3 +61,21 @@ For claiming and coordination, GitHub issues, assignments and PR comments on aut
 - Orchestrators: at the start of each assignment cycle, read open PRs and assigned issues and avoid overlap.
 - Gate wrapper: on a host with a shared gate wrapper (a script that queues bun runs on host load), export
   `OMNI_GATE_WRAPPER` to its path before starting the bots, or have the orchestrator name it in every brief.
+
+## Integrity rules (hidden-downgrade prevention)
+
+- Never report success for an action whose result you did not check. Check SDK return values (including every `ChannelPlugin.sendMessage()` `SendResult.success`); many return errors instead of throwing.
+- Never swallow an error into an empty success. Propagate it to the caller and the UI.
+- Never cross a cost, privacy, or capability boundary silently (such as hardware to CPU, local to external provider, or chosen model to a lower tier). Fail visibly or ask.
+- Record the model, device, and tier that actually ran, from the response, not the request.
+- Write limits, timeouts, and financial amounts with explicit units (`costUsd`, `costCents`) and a boundary/parity test.
+- Safety, spend, and auth guards default to ON. Do not add flags or exemptions that let a lower-privilege or unauthenticated credential disable them, and reject absent webhook tokens when a verify secret is configured.
+- Never weaken, delete, skip, xfail, deselect, or mock a check to make a run pass. If a test is wrong, fix it in a separate, explained change.
+- A function existing and a test passing is not proof a mechanism is reachable. Show the `file:line` call chain from the real HTTP/worker entry point for every policy column or guard.
+- Report suite results only from a clean checkout, with counts for passed, failed, skipped, xfailed, and deselected, against the base branch.
+- Every number in a report needs a second, independent source. Label synthetic evidence as synthetic.
+- Do not add background loops, startup scans, or minimum instances without a stated budget and an idle measurement, and always clear interval handles in `stop()`.
+- Health checks must verify required boot dependencies: fail readiness (`503`) whenever a required runtime subsystem (such as NATS) fails to initialize at boot.
+- After a deploy, verify the serving revision. Report partial outcomes truthfully.
+- If you create a rule for yourself during a task, say so and justify it. Do not let it shrink the requested scope.
+- Do not say "done", "fixed", or "tests pass" until the evidence is in this session.
