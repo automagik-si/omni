@@ -565,6 +565,32 @@ export class MessageService {
     return result ?? null;
   }
 
+  async findStoredInInstanceChat(
+    instanceId: string,
+    chatExternalId: string,
+    externalId: string,
+  ): Promise<Pick<Message, 'id' | 'mediaUrl' | 'mediaMimeType' | 'mediaLocalPath'> | null> {
+    const [result] = await this.db
+      .select({
+        id: messages.id,
+        mediaUrl: messages.mediaUrl,
+        mediaMimeType: messages.mediaMimeType,
+        mediaLocalPath: messages.mediaLocalPath,
+      })
+      .from(messages)
+      .innerJoin(chats, eq(chats.id, messages.chatId))
+      .where(
+        and(
+          eq(chats.instanceId, instanceId),
+          or(eq(chats.externalId, chatExternalId), eq(chats.canonicalId, chatExternalId)),
+          eq(messages.externalId, externalId),
+        ),
+      )
+      .limit(1);
+
+    return result ?? null;
+  }
+
   /** The Slack adapter stores each upload under <message ts>-file-<file id>. */
   async getSlackMessageParts(chatId: string, ts: string): Promise<Pick<Message, 'id' | 'deletedAt'>[]> {
     return this.db

@@ -788,6 +788,35 @@ function maybeUpdateRecency(
   });
 }
 
+async function isStoredCopy(
+  services: Services,
+  instanceId: string,
+  chatExternalId: string,
+  messageExternalId: string,
+  media: { mediaUrl?: string; mediaMimeType?: string; mediaLocalPath?: string },
+  trustedTenantId: string | null,
+): Promise<boolean> {
+  const stored = await runTenantWorkDb(services.db, trustedTenantId, () =>
+    services.messages.findStoredInInstanceChat(instanceId, chatExternalId, messageExternalId),
+  );
+  if (!stored) return false;
+  if (media.mediaUrl && !stored.mediaUrl) return false;
+  if (media.mediaMimeType && !stored.mediaMimeType) return false;
+  if (media.mediaLocalPath && !stored.mediaLocalPath) return false;
+  return true;
+}
+
+function isReceivedCopyCandidate(
+  payload: MessageReceivedPayload,
+  metadata: { ingestMode?: 'realtime' | 'history-sync' },
+  existingOnly: boolean,
+): boolean {
+  if (existingOnly) return false;
+  if (metadata.ingestMode === 'history-sync') return false;
+  if (payload.content.type === 'edit') return false;
+  return payload.rawPayload?.isEdited !== true;
+}
+
 /** Chat/person linkage message-persistence resolved for an inbound event. */
 type JournalLink = { chatUuid: string; canonicalChatId: string | null; personId: string | null };
 
@@ -1360,6 +1389,24 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
             (metadata.channelType === 'slack' &&
               payload.content.type === 'edit' &&
               payload.rawPayload?.noAgentDispatch === true);
+          if (
+            isReceivedCopyCandidate(payload, metadata, existingOnly) &&
+            (await isStoredCopy(
+              services,
+              instanceId,
+              truncate(payload.chatId, 255) ?? payload.chatId,
+              truncate(payload.externalId, 255) ?? payload.externalId,
+              {
+                mediaUrl: payload.content.mediaUrl,
+                mediaMimeType: truncate(payload.content.mimeType, 100),
+                mediaLocalPath: payload.rawPayload?.mediaLocalPath as string | undefined,
+              },
+              trustedTenantId,
+            ))
+          ) {
+            log.debug('Skipping message.received already stored', { externalId: payload.externalId });
+            return;
+          }
           const identity = existingOnly
             ? null
             : await resolveSenderIdentityForWorkItem(
@@ -1411,6 +1458,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
         retryDelayMs: 1000,
         startFrom: 'first',
         ackWaitMs: 15 * 60_000,
+        batchSize: 10,
         concurrency: 1, // serial (#1200): a message row must exist before edits/deletes/receipts for it apply
       },
     );
@@ -1436,6 +1484,25 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
           const sentInstanceId = metadata.instanceId;
           const sentClassification = classifyEnvelope(metadata);
           const sentTenantId = sentClassification.world === 'tenant' ? sentClassification.tenantId : null;
+
+          if (
+            sentClassification.world !== 'quarantine' &&
+            (await isStoredCopy(
+              services,
+              sentInstanceId,
+              chatExternalId,
+              messageExternalId,
+              {
+                mediaUrl: payload.content.mediaUrl,
+                mediaMimeType: truncate(payload.content.mimeType, 100),
+                mediaLocalPath: payload.content.localPath,
+              },
+              sentTenantId,
+            ))
+          ) {
+            log.debug('Skipping message.sent already stored', { externalId: payload.externalId });
+            return;
+          }
 
           // The chat + message writes are one work item: one worker transaction.
           const { chat, message, created } = await runConsumerInTenantContext(services.db, event, async () => {
@@ -1530,6 +1597,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
         retryDelayMs: 1000,
         startFrom: 'first',
         ackWaitMs: 15 * 60_000,
+        batchSize: 10,
         concurrency: 1, // serial (#1200): sent-message row must exist before its edits/receipts apply
       },
     );

@@ -520,7 +520,10 @@ export class NatsEventBus implements EventBus, ConnectorEventPublisher {
     const consumer = await js.consumers.get(streamName, consumerName);
 
     // Start consuming
-    const messages = await consumer.consume();
+    const messages =
+      options.batchSize === undefined
+        ? await consumer.consume()
+        : await consumer.consume({ max_messages: options.batchSize });
 
     // Create subscription wrapper
     const subscription = createSubscription({

@@ -57,6 +57,7 @@ export interface SubscribeOptions {
   ackWaitMs?: number;
   /** Maximum concurrent message handlers (default: 1 = sequential) */
   concurrency?: number;
+  batchSize?: number;
 }
 
 /**

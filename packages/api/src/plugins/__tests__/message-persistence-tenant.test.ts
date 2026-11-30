@@ -123,6 +123,10 @@ function servicesWith(db: unknown, seen: Observation[]) {
       },
     },
     messages: {
+      findStoredInInstanceChat: async () => {
+        observe('messages.findStoredInInstanceChat');
+        return null;
+      },
       findOrCreate: async () => {
         observe('messages.findOrCreate');
         return { message: { id: 'message-uuid' }, created: true };
