@@ -444,7 +444,13 @@ export function buildAutomationEngineDeps(
       }
       // Outbound side effect strictly AFTER the resolution scopes closed — a
       // worker transaction must never span a channel network call.
-      await plugin.sendMessage(instanceId, { to: recipient, content: { type: 'text', text: content } });
+      const sendResult = await plugin.sendMessage(instanceId, {
+        to: recipient,
+        content: { type: 'text', text: content },
+      });
+      if (!sendResult?.success) {
+        throw new Error(sendResult?.error ?? 'Channel sendMessage failed');
+      }
     },
 
     admitAgentEvent: async (event, trustedTenantId = null) =>

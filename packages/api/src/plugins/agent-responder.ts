@@ -270,7 +270,7 @@ async function sendTextMessage(
     throw new Error(`Channel plugin not found: ${channel}`);
   }
 
-  await plugin.sendMessage(instanceId, {
+  const sendResult = await plugin.sendMessage(instanceId, {
     to: chatId,
     content: {
       type: 'text',
@@ -278,6 +278,9 @@ async function sendTextMessage(
     },
     metadata: { messageFormatMode },
   });
+  if (!sendResult?.success) {
+    throw new Error(sendResult?.error ?? 'Channel sendMessage failed');
+  }
 }
 
 /**
