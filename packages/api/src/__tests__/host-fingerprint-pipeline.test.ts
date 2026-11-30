@@ -11,7 +11,8 @@
  *      groups 4–5 because group 4's wiring put scope-enforcer before
  *      genie-signature; group 6 fixed the order).
  *   2. Per-instance lockdown rejects bearer-only requests with 401.
- *   3. The kill-switch unlock-only PATCH bypasses the lockdown (P0a).
+ *   3. Unsigned unlock-only PATCH on a locked instance is rejected (omni-F3)
+ *      and leaves the persisted `requireGenieSignature` flag locked.
  *   4. Mixed-body PATCH on a locked instance is still 401 (no smuggling).
  *
  * If a future contributor reorders the middleware chain in app.ts and
@@ -41,7 +42,9 @@ interface PipelineStubs {
   /** Per-host scopes (consumed by scope-enforcer). */
   signedByScopes?: string[];
   /** Single instance row for require-signed-instance to look up. */
-  instance?: { id: string; requireGenieSignature: boolean };
+  instance?: { id: string; requireGenieSignature: boolean; name?: string };
+  /** Callback invoked when the PATCH route handler executes. */
+  onPatch?: (body: Record<string, unknown>) => void;
 }
 
 /**
@@ -83,7 +86,7 @@ function mountProtectedChain(stubs: PipelineStubs): Hono<{ Variables: AppVariabl
       genieHosts: { findById: async () => null, touchLastSeen: async () => {} },
       instances: {
         getById: async (id: string) => {
-          if (stubs.instance && stubs.instance.id === id) return stubs.instance;
+          if (stubs.instance && stubs.instance.id === id) return { ...stubs.instance };
           throw new Error('not found');
         },
       },
@@ -105,7 +108,19 @@ function mountProtectedChain(stubs: PipelineStubs): Hono<{ Variables: AppVariabl
   //   PATCH /api/v2/instances/:id  → instances:write (under lockdown gate)
   app.get('/api/v2/agents', (c) => c.json({ ok: true }));
   app.post('/api/v2/agents', async (c) => c.json({ ok: true }));
-  app.patch('/api/v2/instances/:id', async (c) => c.json({ ok: true, body: await c.req.json() }));
+  app.patch('/api/v2/instances/:id', async (c) => {
+    const body = (await c.req.json()) as Record<string, unknown>;
+    if (stubs.instance) {
+      if (typeof body.requireGenieSignature === 'boolean') {
+        stubs.instance.requireGenieSignature = body.requireGenieSignature;
+      }
+      if (typeof body.name === 'string') {
+        stubs.instance.name = body.name;
+      }
+    }
+    stubs.onPatch?.(body);
+    return c.json({ ok: true, body });
+  });
 
   // Mark the auth middleware as imported so this file's import survives
   // tree-shaking even if biome thinks it's unused. Real production wiring
@@ -156,17 +171,66 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
     expect(body.error.code).toBe('GENIE_SIGNATURE_REQUIRED');
   });
 
-  test('scenario 3: unlock-only PATCH on locked instance bypasses the gate (P0a kill-switch)', async () => {
-    const app = mountProtectedChain({
+  test('scenario 3: unsigned unlock-only PATCH on locked instance is rejected and preserves locked state on re-read (omni-F3)', async () => {
+    const sharedInstance = { id: 'inst-1', requireGenieSignature: true, name: 'original' };
+    let patchCalls = 0;
+
+    const unsignedApp = mountProtectedChain({
       bearerScopes: ['*'],
-      instance: { id: 'inst-1', requireGenieSignature: true },
+      instance: sharedInstance,
+      onPatch: () => {
+        patchCalls += 1;
+      },
     });
-    const res = await app.request('/api/v2/instances/inst-1', {
+    const res = await unsignedApp.request('/api/v2/instances/inst-1', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requireGenieSignature: false }),
     });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('GENIE_SIGNATURE_REQUIRED');
+    expect(patchCalls).toBe(0);
+    expect(sharedInstance.requireGenieSignature).toBe(true);
+
+    // Subsequent unsigned mutation re-reads the still-locked flag and stays blocked
+    const followUpBlocked = await unsignedApp.request('/api/v2/instances/inst-1', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'after-failed-unlock' }),
+    });
+    expect(followUpBlocked.status).toBe(401);
+    expect(patchCalls).toBe(0);
+    expect(sharedInstance.name).toBe('original');
+
+    // A signed request with sufficient scope can flip requireGenieSignature to false
+    const signedApp = mountProtectedChain({
+      bearerScopes: ['*'],
+      signedBy: 'host-1',
+      signedByScopes: ['*'],
+      instance: sharedInstance,
+      onPatch: () => {
+        patchCalls += 1;
+      },
+    });
+    const signedUnlock = await signedApp.request('/api/v2/instances/inst-1', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requireGenieSignature: false }),
+    });
+    expect(signedUnlock.status).toBe(200);
+    expect(patchCalls).toBe(1);
+    expect(sharedInstance.requireGenieSignature).toBe(false);
+
+    // Re-read after signed unlock admits unsigned request and applies mutation
+    const afterSignedUnlock = await unsignedApp.request('/api/v2/instances/inst-1', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'renamed-after-unlock' }),
+    });
+    expect(afterSignedUnlock.status).toBe(200);
+    expect(patchCalls).toBe(2);
+    expect(sharedInstance.name).toBe('renamed-after-unlock');
   });
 
   test('scenario 4: smuggled mixed-body PATCH on locked instance → 401 (kill-switch is precise)', async () => {
