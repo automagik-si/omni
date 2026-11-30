@@ -8,11 +8,15 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { authCredentials, principals, tenantKeyLineage, tenantMemberships, tenants } from '@omni/db';
 import { Hono } from 'hono';
 import { TenantKeyService } from '../../services/tenant-keys';
 import type { TenantAuthContext } from '../../tenancy/auth-context';
+import { currentTenantScope, runInTenantScope } from '../../tenancy/tenant-scope';
+import { TenantContextError } from '../../tenancy/tenant-transaction';
 import type { AppVariables } from '../../types';
 import { budgetMiddleware, rateLimitMiddleware, resolveClientIp } from '../rate-limit';
+import { tenancyMiddleware } from '../tenancy';
 
 describe('resolveClientIp', () => {
   test('single-value (overwrite-style) header is used as-is', () => {
@@ -666,5 +670,260 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
     expect(await svc.reserveBudgetUnit(actor, 2)).toEqual({ allowed: false, used: 2, limit: 2 });
     // Confirms each operation opened an RLS-stamped tenant transaction (`set_config`)
     expect(executedStatements.length).toBe(4);
+  });
+
+  test('pool-size-1 DB handles concurrent tenant mutations + createChildKey without 2nd connection checkout or row-lock deadlock', async () => {
+    const prevFlag = process.env.OMNI_MULTITENANCY_ENABLED;
+    process.env.OMNI_MULTITENANCY_ENABLED = 'true';
+
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const otherTenantId = '22222222-2222-4222-8222-222222222222';
+    const lineageId = '33333333-3333-4333-8333-333333333333';
+    const principalId = '44444444-4444-4444-8444-444444444444';
+    const membershipId = '55555555-5555-4555-8555-555555555555';
+    const credentialId = '66666666-6666-4666-8666-666666666666';
+    const expiresAt = new Date(Date.now() + 3_600_000);
+
+    let budgetUsed = 0;
+    const budgetLimit = 2;
+    let inUseConnections = 0;
+    let peakConnections = 0;
+    let totalPoolCheckouts = 0;
+    let savepointCount = 0;
+    let nextTxId = 1;
+    let lockedByTxId: number | null = null;
+    const waitQueue: Array<() => void> = [];
+
+    const parentRow = {
+      id: lineageId,
+      tenantId,
+      principalId,
+      membershipId,
+      actorRole: 'tenant-admin',
+      name: 'root-key',
+      keyPrefix: 'omni_root',
+      scopes: ['tenant:*', 'keys:delegate'],
+      resourceConstraints: {},
+      status: 'active',
+      parentKeyId: null,
+      rootKeyId: lineageId,
+      depth: 0,
+      expiresAt,
+      rateLimit: 100,
+      budget: budgetLimit,
+      ancestorRevoked: false,
+      revocationEpoch: 1,
+    };
+    const tenantRow = {
+      id: tenantId,
+      status: 'active',
+      policyVersion: 1,
+      revocationEpoch: 1,
+      maxKeyTtlSeconds: 86_400,
+      maxKeyRateLimit: 1_000,
+      maxKeyBudget: 1_000,
+    };
+    const credentialRow = {
+      id: credentialId,
+      credentialClass: 'tenant',
+      tenantId,
+      principalId,
+      membershipId,
+      actorRole: 'tenant-admin',
+      keyPrefix: 'omni_root',
+      scopes: ['tenant:*', 'keys:delegate'],
+      status: 'active',
+      tenantKeyLineageId: lineageId,
+      platformApiKeyId: null,
+      policySnapshotVersion: 1,
+      revocationEpochSnapshot: 1,
+      expiresAt,
+      revokedAt: null,
+    };
+    const membershipRow = {
+      id: membershipId,
+      tenantId,
+      principalId,
+      role: 'tenant-admin',
+      status: 'active',
+    };
+    const principalRow = {
+      id: principalId,
+      status: 'active',
+    };
+
+    const staticRowsByTable = new Map<unknown, unknown[]>([
+      [tenants, [tenantRow]],
+      [authCredentials, [credentialRow]],
+      [tenantMemberships, [membershipRow]],
+      [principals, [principalRow]],
+    ]);
+
+    const assertRowLock = (txId: number, reason: string) => {
+      if (lockedByTxId !== null && lockedByTxId !== txId) {
+        throw new Error(`ROW_LOCK_DEADLOCK: ${reason}`);
+      }
+      lockedByTxId = txId;
+    };
+
+    const readTableRows = (table: unknown): unknown[] =>
+      table === tenantKeyLineage ? [{ ...parentRow, budgetUsed }] : (staticRowsByTable.get(table) ?? []);
+
+    const makeTx = (txId: number): Record<string, unknown> => {
+      const tx: Record<string, unknown> = {
+        execute: async () => [],
+        transaction: async <T>(nestedFn: (nestedTx: unknown) => Promise<T>) => {
+          // Postgres SAVEPOINT runs on the SAME connection (same txId, no new pool checkout).
+          savepointCount += 1;
+          return nestedFn(tx);
+        },
+        update: (table: unknown) => ({
+          set: () => ({
+            where: () => ({
+              returning: async () => {
+                if (table !== tenantKeyLineage) return [];
+                assertRowLock(txId, 'tenant_key_lineage locked by another transaction');
+                if (budgetUsed >= budgetLimit) return [];
+                budgetUsed += 1;
+                return [{ budgetUsed }];
+              },
+            }),
+          }),
+        }),
+        select: () => ({
+          from: (table: unknown) => ({
+            where: () => ({
+              limit: () => {
+                const rows = readTableRows(table);
+                return Object.assign(Promise.resolve(rows), {
+                  for: async (mode: string) => {
+                    if (table === tenantKeyLineage && mode === 'update') {
+                      assertRowLock(txId, 'FOR UPDATE blocked on another transaction');
+                    }
+                    return rows;
+                  },
+                });
+              },
+            }),
+          }),
+        }),
+        insert: (table: unknown) => ({
+          values: (values: Record<string, unknown>) => ({
+            returning: async () => (table === tenantKeyLineage ? [values] : []),
+          }),
+        }),
+      };
+      return tx;
+    };
+
+    const poolSize1Db = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+        // Re-entering pool.transaction() from inside an active scope on this exact pool
+        // would self-deadlock on a 1-connection pool — fail immediately to prove it never happens.
+        if (currentTenantScope()?.pool === (poolSize1Db as unknown)) {
+          throw new Error('POOL_EXHAUSTED: attempted to acquire connection 2 while holding connection 1');
+        }
+        if (inUseConnections >= 1) {
+          await new Promise<void>((resolve) => waitQueue.push(resolve));
+        }
+        inUseConnections += 1;
+        totalPoolCheckouts += 1;
+        peakConnections = Math.max(peakConnections, inUseConnections);
+        const txId = nextTxId++;
+        try {
+          return await fn(makeTx(txId));
+        } finally {
+          if (lockedByTxId === txId) lockedByTxId = null;
+          inUseConnections -= 1;
+          waitQueue.shift()?.();
+        }
+      },
+    };
+
+    const tenantKeys = new TenantKeyService(poolSize1Db as never);
+    const makeActor = (requestId: string, tid = tenantId): TenantAuthContext => ({
+      credentialClass: 'tenant',
+      requestId,
+      principalId,
+      credentialId,
+      tenantId: tid,
+      actorRole: 'tenant-admin',
+      scopes: ['tenant:*', 'keys:delegate'],
+      membershipId,
+      resourceConstraints: {},
+      expiresAt,
+      rateLimit: 100,
+      budget: budgetLimit,
+      delegationDepth: 0,
+      rootKeyId: lineageId,
+      policyVersion: 1,
+      revocationEpoch: 1,
+      tenantKeyLineageId: lineageId,
+    });
+
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.use('*', async (c, next) => {
+      c.set('db', poolSize1Db as never);
+      c.set('services', {
+        tenantKeys,
+        requestAuthenticator: {
+          authenticate: async ({ requestId }: { requestId: string }) => ({
+            ok: true as const,
+            tenantSource: 'credential' as const,
+            context: makeActor(requestId),
+          }),
+          release: () => {},
+        },
+      } as never);
+      await next();
+    });
+    app.use('/api/v2/*', tenancyMiddleware);
+    app.use('/api/v2/*', budgetMiddleware);
+    app.post('/api/v2/keys', async (c) => {
+      const actor = c.get('authContext') as TenantAuthContext;
+      const result = await c.get('services').tenantKeys.createChildKey({
+        actor,
+        parentKeyId: actor.tenantKeyLineageId,
+        name: 'delegated-child',
+        reason: 'pool-size-1 regression probe',
+        request: { scopes: ['tenant:read'] },
+      });
+      if (result.status !== 'created') {
+        return c.json({ error: result }, 400);
+      }
+      return c.json({ data: { id: result.issued.lineage.id } }, 201);
+    });
+
+    try {
+      // Fire 3 concurrent tenant POST /api/v2/keys mutations on a pool-size-1 DB.
+      const responses = await Promise.all([
+        app.request('/api/v2/keys', { method: 'POST', headers: { 'x-api-key': 'tenant-key' } }),
+        app.request('/api/v2/keys', { method: 'POST', headers: { 'x-api-key': 'tenant-key' } }),
+        app.request('/api/v2/keys', { method: 'POST', headers: { 'x-api-key': 'tenant-key' } }),
+      ]);
+
+      const statuses = responses.map((r) => r.status).sort();
+      expect(statuses).toEqual([201, 201, 402]);
+      expect(peakConnections).toBe(1);
+      expect(totalPoolCheckouts).toBe(3);
+      expect(savepointCount).toBe(2);
+      expect(budgetUsed).toBe(2);
+
+      // Cross-tenant mismatch inside an active tenant scope fails closed
+      await runInTenantScope(poolSize1Db as never, makeActor('req-scope'), async () => {
+        await expect(tenantKeys.reserveBudgetUnit(makeActor('req-other', otherTenantId), 2)).rejects.toBeInstanceOf(
+          TenantContextError,
+        );
+        await expect(tenantKeys.getBudgetUsed(makeActor('req-other', otherTenantId))).rejects.toBeInstanceOf(
+          TenantContextError,
+        );
+      });
+    } finally {
+      if (prevFlag === undefined) {
+        Reflect.deleteProperty(process.env, 'OMNI_MULTITENANCY_ENABLED');
+      } else {
+        process.env.OMNI_MULTITENANCY_ENABLED = prevFlag;
+      }
+    }
   });
 });

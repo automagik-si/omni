@@ -239,6 +239,18 @@ describe('require-signed-instance — unsigned PATCH unlock matrix rejected (omn
     expect(patchHandlerCalls).toBe(0);
     expect(instanceState.requireGenieSignature).toBe(true);
 
+    // Non-object JSON payloads must also be rejected when unsigned (no unlock exemption)
+    for (const rawBody of ['null', '"string"', '42', '[{"requireGenieSignature":false}]']) {
+      const nonObjectRes = await lockedApp.request('/api/v2/instances/i1', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: rawBody,
+      });
+      expect(nonObjectRes.status).toBe(401);
+      const nonObjectBody = (await nonObjectRes.json()) as { error: { code: string; instance: string } };
+      expect(nonObjectBody.error.code).toBe('GENIE_SIGNATURE_REQUIRED');
+      expect(nonObjectBody.error.instance).toBe('i1');
+    }
     // Only a signed PATCH can actually unlock the instance and update persisted state
     const signedUnlock = await lockedApp.request('/api/v2/instances/i1', {
       method: 'PATCH',
@@ -248,10 +260,10 @@ describe('require-signed-instance — unsigned PATCH unlock matrix rejected (omn
     expect(signedUnlock.status).toBe(200);
     expect(patchHandlerCalls).toBe(1);
     expect(instanceState.requireGenieSignature).toBe(false);
-
     // Re-read after signed unlock now admits bearer-only request
     const unlockedGet = await lockedApp.request('/api/v2/instances/i1');
     expect(unlockedGet.status).toBe(200);
+    expect(unlockedGet.headers.get('content-type')).toContain('application/json');
     expect(await unlockedGet.json()).toEqual({ ok: true, requireGenieSignature: false });
   });
 

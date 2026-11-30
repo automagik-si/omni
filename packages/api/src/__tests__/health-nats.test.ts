@@ -10,15 +10,17 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { EventBus } from '@omni/core';
 import { Hono } from 'hono';
+import { connectToNats } from '../nats-bootstrap';
+import { clearNatsBootFailed, hasNatsBootFailed } from '../nats-state';
 import { getHealth } from '../routes/health';
 import type { AppVariables, HealthResponse } from '../types';
 
-let clearNatsBootFailedHook: (() => void) | undefined;
-
 afterEach(() => {
-  clearNatsBootFailedHook?.();
+  clearNatsBootFailed();
 });
 
 function fakeEventBus(connected: boolean): EventBus {
@@ -82,12 +84,9 @@ describe('GET /health NATS check', () => {
     expect(body.checks.nats.details).toEqual({ connected: false, reason: 'Not configured' });
   });
 
-  test('connectToNats in index.ts marks boot failure so createApp /api/v2/health reports 503 degraded and recovers on clean boot (omni-F6)', async () => {
-    const { clearNatsBootFailed, hasNatsBootFailed } = await import('../nats-state');
-    const { connectToNats } = await import('../index');
+  test('connectToNats marks boot failure so createApp /api/v2/health reports 503 degraded and recovers on clean boot (omni-F6)', async () => {
     const { createApp: createRealApp } = await import('../app');
 
-    clearNatsBootFailedHook = clearNatsBootFailed;
     clearNatsBootFailed();
 
     const fakeDb = {
@@ -97,14 +96,19 @@ describe('GET /health NATS check', () => {
       },
     } as unknown as AppVariables['db'];
 
-    // Exercise the actual `connectToNats` boot wiring in `packages/api/src/index.ts`
+    // Exercise the actual `connectToNats` boot helper used by `packages/api/src/index.ts`
+    let connectedBus: unknown = null;
     const failedBus = await connectToNats(fakeDb, {
       connectBus: async () => {
         throw new Error('ECONNREFUSED nats://user:secret@localhost:4222');
       },
       setupListeners: async () => {},
+      onConnected: (bus) => {
+        connectedBus = bus;
+      },
     });
     expect(failedBus).toBeNull();
+    expect(connectedBus).toBeNull();
     expect(hasNatsBootFailed()).toBe(true);
 
     // Mount through the real `createApp` health route wiring
@@ -122,8 +126,12 @@ describe('GET /health NATS check', () => {
     const healthyBus = await connectToNats(fakeDb, {
       connectBus: async () => fakeEventBus(true) as never,
       setupListeners: async () => {},
+      onConnected: (bus) => {
+        connectedBus = bus;
+      },
     });
     expect(healthyBus).not.toBeNull();
+    expect(connectedBus).toBe(healthyBus);
     expect(hasNatsBootFailed()).toBe(false);
 
     const { app: recoveredApp } = createRealApp(fakeDb, healthyBus, null, null);
@@ -132,5 +140,17 @@ describe('GET /health NATS check', () => {
     const okBody = (await okRes.json()) as HealthResponse;
     expect(okBody.status).toBe('healthy');
     expect(okBody.checks.nats.status).toBe('ok');
+  });
+
+  test('server entrypoint wires connectToNats into createApp and starts unconditionally for bundled imports', () => {
+    const indexSource = readFileSync(resolve(import.meta.dir, '../index.ts'), 'utf8');
+    // index.ts must wire connectToNats from ./nats-bootstrap and pass eventBus into createApp
+    expect(indexSource).toMatch(/import\s*\{[^}]*\bconnectToNats\b[^}]*\}\s*from\s*['"]\.\/nats-bootstrap['"]/);
+    expect(indexSource).toMatch(/const\s+eventBus\s*=\s*await\s+connectToNats\(/);
+    expect(indexSource).toMatch(/createApp\(\s*db,\s*eventBus,/);
+    // Packaged CLI entrypoint (`bundled-server-entry.ts`) boots via `await import('@omni/api')`,
+    // where `import.meta.main` is false — `main()` MUST run unconditionally on module load.
+    expect(indexSource).not.toContain('import.meta.main');
+    expect(indexSource).toMatch(/\nmain\(\)\.catch\(/);
   });
 });

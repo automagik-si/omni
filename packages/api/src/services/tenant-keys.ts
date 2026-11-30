@@ -39,7 +39,8 @@ import {
 } from '../tenancy/delegation';
 import { generateSecret, hashSecret, secretPrefix } from '../tenancy/hash';
 import { getRolePolicy, isPlatformOrWildcardScope, isTenantRole } from '../tenancy/role-policies';
-import { withTenantTransaction } from '../tenancy/tenant-transaction';
+import { currentTenantScope } from '../tenancy/tenant-scope';
+import { TenantContextError, resolveTransactionTenantId, withTenantTransaction } from '../tenancy/tenant-transaction';
 import { type PlatformMutationActor, platformActorFreshnessFailure } from '../tenancy/transactional-auth';
 
 const log = createLogger('tenant-keys');
@@ -207,7 +208,7 @@ export class TenantKeyService {
     const keyHash = await hashSecret(plainTextKey);
     const keyPrefix = secretPrefix(plainTextKey);
 
-    return this.db.transaction(async (tx): Promise<CreateChildKeyResult> => {
+    return this.runInScopedOrNewTx(options.actor, async (tx): Promise<CreateChildKeyResult> => {
       const [parent] = await tx
         .select()
         .from(tenantKeyLineage)
@@ -346,7 +347,7 @@ export class TenantKeyService {
     const reason = options.reason.trim();
     if (reason.length < 3) throw new Error('tenant key revocation reason is required');
 
-    return this.db.transaction(async (tx): Promise<RevokeTenantKeyResult> => {
+    return this.runInScopedOrNewTx(options.actor, async (tx): Promise<RevokeTenantKeyResult> => {
       const [lineage] = await tx
         .select()
         .from(tenantKeyLineage)
@@ -432,19 +433,21 @@ export class TenantKeyService {
   /**
    * Atomically reserve 1 mutating/action budget unit for a tenant key lineage.
    *
-   * Runs in its own short, RLS-stamped `withTenantTransaction` so:
-   *  - the conditional UPDATE (`budget_used < limit`) executes as a single
-   *    atomic SQL operation durable across API restarts and multiple processes;
-   *  - the row lock on `tenant_key_lineage` is released BEFORE the request
-   *    handler runs (avoiding self-deadlock on routes like `POST /keys` that
-   *    subsequently lock the parent lineage row `FOR UPDATE`).
+   * - When invoked inside an active request tenant scope on the same pool
+   *   (`tenancyMiddleware`), executes directly on the already-open, RLS-stamped
+   *   request transaction so every tenant mutation holds at most ONE pooled
+   *   connection (preventing pool exhaustion / self-deadlock under small pools).
+   *   Downstream `createChildKey` / `revokeKey` calls on the same pool nest via
+   *   SAVEPOINT on that same transaction, so PostgreSQL row locks never deadlock.
+   * - When invoked standalone (outside a request scope) or against a distinct
+   *   pool, opens its own short RLS-stamped `withTenantTransaction`.
    */
   async reserveBudgetUnit(actor: TenantAuthContext, budgetLimit: number): Promise<BudgetReservationResult> {
     const limit = Number.isFinite(budgetLimit) ? Math.max(0, Math.floor(budgetLimit)) : 0;
     if (limit <= 0) {
       return { allowed: false, used: 0, limit: 0 };
     }
-    return withTenantTransaction(this.db, actor, async (tx, tenantId) => {
+    return this.runInBudgetTx(actor, async (tx, tenantId) => {
       const [updated] = await tx
         .update(tenantKeyLineage)
         .set({
@@ -479,11 +482,12 @@ export class TenantKeyService {
   }
 
   /**
-   * Read the latest committed `budget_used` count for a tenant key lineage so
-   * post-handler `X-Budget-Remaining` headers reflect concurrent reservations.
+   * Read the latest `budget_used` count for a tenant key lineage so post-handler
+   * `X-Budget-Remaining` headers reflect reservations without checking out a
+   * second pooled connection when running inside an active tenant scope.
    */
   async getBudgetUsed(actor: TenantAuthContext): Promise<number | null> {
-    return withTenantTransaction(this.db, actor, async (tx, tenantId) => {
+    return this.runInBudgetTx(actor, async (tx, tenantId) => {
       const [row] = await tx
         .select({ budgetUsed: tenantKeyLineage.budgetUsed })
         .from(tenantKeyLineage)
@@ -491,6 +495,33 @@ export class TenantKeyService {
         .limit(1);
       return row?.budgetUsed ?? null;
     });
+  }
+
+  private async runInBudgetTx<T>(actor: TenantAuthContext, fn: (tx: Tx, tenantId: string) => Promise<T>): Promise<T> {
+    const tenantId = resolveTransactionTenantId(actor);
+    const scope = currentTenantScope();
+    if (scope) {
+      if (scope.tenantId !== tenantId) {
+        throw new TenantContextError('invalid_tenant');
+      }
+      if (scope.pool === this.db) {
+        return fn(scope.tx, tenantId);
+      }
+    }
+    return withTenantTransaction(this.db, actor, fn);
+  }
+
+  private async runInScopedOrNewTx<T>(actor: TenantAuthContext, fn: (tx: Tx) => Promise<T>): Promise<T> {
+    const scope = currentTenantScope();
+    if (scope) {
+      if (scope.tenantId !== actor.tenantId) {
+        throw new TenantContextError('invalid_tenant');
+      }
+      if (scope.pool === this.db) {
+        return scope.tx.transaction(fn);
+      }
+    }
+    return this.db.transaction(fn);
   }
 
   private async subjectBindingFailure(
