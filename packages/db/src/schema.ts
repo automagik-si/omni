@@ -4714,6 +4714,8 @@ export const tenantKeyLineage = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true }),
     rateLimit: integer('rate_limit'),
     budget: integer('budget'),
+    /** Durable cumulative count of mutating/action requests consumed against `budget`. */
+    budgetUsed: integer('budget_used').notNull().default(0),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokeReason: text('revoke_reason'),
     revocationEpoch: integer('revocation_epoch').notNull().default(0),
@@ -4746,6 +4748,10 @@ export const tenantKeyLineage = pgTable(
     positiveLimitsCheck: check(
       'tenant_key_lineage_positive_limits_check',
       sql`(${table.rateLimit} IS NULL OR ${table.rateLimit} > 0) AND (${table.budget} IS NULL OR ${table.budget} > 0)`,
+    ),
+    budgetUsedNonnegativeCheck: check(
+      'tenant_key_lineage_budget_used_nonnegative_check',
+      sql`${table.budgetUsed} >= 0`,
     ),
     principalMembershipPairCheck: check(
       'tenant_key_lineage_principal_membership_pair_check',
