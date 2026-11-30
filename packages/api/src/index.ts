@@ -24,16 +24,7 @@ import './tracing';
  */
 
 import { type ChannelRegistry, isVoiceCapable } from '@omni/channel-sdk';
-import {
-  type ConnectorEventPublisher,
-  type EventBus,
-  configureLogging,
-  connectEventBus,
-  createLogger,
-  enableDefaultMetrics,
-  setEnvelopeProducerResolver,
-  setEnvelopeTenantResolver,
-} from '@omni/core';
+import { type EventBus, configureLogging, createLogger, enableDefaultMetrics } from '@omni/core';
 import type { Database, DbEnforcementMode, EnforcedBootIdentities } from '@omni/db';
 import {
   API_CRITICAL_COLUMNS,
@@ -62,33 +53,25 @@ configureLogging({
 
 // Create module-specific loggers
 const log = createLogger('api:startup');
-const natsLog = createLogger('api:nats');
 const pluginLog = createLogger('api:plugins');
 const shutdownLog = createLogger('api:shutdown');
 import packageJson from '../package.json';
 import { runStartupAgentKeyRepair } from './agent-key-repair-state';
 import { type App, createApp } from './app';
-import { currentProducingKeyId } from './lib/producer-scope';
 import { type Login, announceClaim } from './login';
 import { resolveLoginDefaults } from './login/secret';
+import { connectToNats } from './nats-bootstrap';
 import { markPluginsDegraded } from './plugin-state';
 import {
   InstanceMonitor,
   loadChannelPlugins,
   reconnectWithPool,
   setupAgentResponder,
-  setupChatUnreadListener,
-  setupConnectionListener,
-  setupContactNamesListener,
-  setupEventPersistence,
   setupFollowUpHooks,
   setupHistoryPushTracker,
   setupHumanTakeoverHooks,
-  setupLidMappingListener,
   setupMediaProcessor,
-  setupMessageListener,
   setupMessagePersistence,
-  setupQrCodeListener,
   setupSessionCleaner,
   setupSyncWorker,
 } from './plugins';
@@ -105,8 +88,6 @@ import type { SystemUpdater } from './system/update';
 import { resolveAuthPlaneConnection } from './tenancy/auth-plane-connection';
 import { warnOnMixedTenancyState } from './tenancy/enforcement-posture';
 import { pairedAgentFlagState } from './tenancy/feature-flag';
-import { installInstanceOwnerResolver } from './tenancy/instance-owner-registry';
-import { currentTenantScope } from './tenancy/tenant-scope';
 import { startStreamRevocationSweeper } from './tenancy/tenant-stream-subscriptions';
 import { printStartupBanner } from './utils/startup-banner';
 import { resolveInstanceTenantId } from './ws/voice-instance-ownership';
@@ -152,55 +133,6 @@ export function getEventBus(): EventBus | null {
  */
 export function getInstanceMonitor(): InstanceMonitor | null {
   return globalInstanceMonitor;
-}
-
-/**
- * Connect to NATS event bus and set up listeners
- */
-async function connectToNats(db: Database): Promise<(EventBus & ConnectorEventPublisher) | null> {
-  try {
-    natsLog.info('Connecting to NATS', { url: NATS_URL });
-    const eventBus = await connectEventBus({
-      url: NATS_URL,
-      serviceName: 'omni-api',
-    });
-    globalEventBus = eventBus;
-    natsLog.info('Connected to NATS');
-
-    // Versioned tenant-aware envelope (G5, ADR-0008): stamp the request's tenant
-    // onto every request-originated publish, so consumers can validate it. Reads
-    // the per-request tenant scope; returns null off-scope (workers, flag-off),
-    // where nothing is stamped and publishes stay legacy/byte-identical. A worker
-    // republish must pass an explicit `metadata.tenantId` — this resolver never
-    // lends an ambient tenant across the request→worker boundary.
-    setEnvelopeTenantResolver(() => currentTenantScope()?.tenantId ?? null);
-    setEnvelopeProducerResolver(() => (pairedAgentFlagState('consumers').enabled ? currentProducingKeyId() : null));
-
-    // ...and the PRODUCER-side derivation for publishes that have no request at
-    // all — every channel-plugin emit (`message.received`, `instance.connected`,
-    // `reaction.*`). Those name an instanceId, and `instances` is the ownership
-    // root, so the tenant comes from the instance's PERSISTED row via the
-    // ownership registry the instance-loading paths populate. Without this the
-    // dominant traffic path stamps nothing and every consumer G5 converted stays
-    // on its legacy branch. Flag-off the registry is empty (NULL tenants teach
-    // it nothing), so publishes remain byte-identical.
-    installInstanceOwnerResolver();
-
-    // Set up event listeners
-    await setupQrCodeListener(eventBus);
-    await setupConnectionListener(eventBus, db);
-    await setupLidMappingListener(eventBus, db);
-    await setupContactNamesListener(eventBus, db);
-    await setupChatUnreadListener(eventBus, db);
-    await setupMessageListener(eventBus);
-    await setupEventPersistence(eventBus, db);
-
-    return eventBus;
-  } catch (error) {
-    natsLog.warn('Failed to connect to NATS, running without event bus', { error: String(error) });
-    natsLog.warn('Channel plugins will not be able to publish events');
-    return null;
-  }
 }
 
 /**
@@ -995,7 +927,12 @@ async function main() {
   }
 
   // Connect to NATS
-  const eventBus = await connectToNats(db);
+  const eventBus = await connectToNats(db, {
+    natsUrl: NATS_URL,
+    onConnected: (bus) => {
+      globalEventBus = bus;
+    },
+  });
 
   // Load channel plugins (if NATS is available)
   if (eventBus) {
