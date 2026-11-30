@@ -1230,8 +1230,9 @@ function fixOrphanedDataDirs(deps: DoctorDeps): string {
  *   - Locked instances + key present → OK (signed admin works).
  *   - Locked instances + no key → WARN with the exact recovery command.
  *
- * The kill-switch unlock PATCH (omni#568) still works without a key,
- * so this is genuinely a WARN (operator can recover) rather than FAIL.
+ * Recovery without a local signing key requires signing from an
+ * already-trusted host or resetting `require_genie_signature = false`
+ * directly in the database.
  */
 async function checkSigningKeyForLockedInstances(deps: DoctorDeps): Promise<CheckResult> {
   const locked = await deps.listLockedInstances();
@@ -1258,7 +1259,7 @@ async function checkSigningKeyForLockedInstances(deps: DoctorDeps): Promise<Chec
   return {
     id: 'cli-signing-key-for-locked-instances',
     level: 'WARN',
-    detail: `${locked.length} instance(s) require signing (${names}${more}) but this CLI has no key in ~/.omni/keys/. Bearer-only admin against these instances will fail with 401 GENIE_SIGNATURE_REQUIRED. Run \`omni trust handshake\` to enable signed requests. (The unlock-only PATCH escape from omni#568 still works without a key.)`,
+    detail: `${locked.length} instance(s) require signing (${names}${more}) but this CLI has no key in ~/.omni/keys/. Bearer-only admin against these instances will fail with 401 GENIE_SIGNATURE_REQUIRED. Run \`omni trust handshake\` to enable signed requests, sign from an already-trusted host, or reset require_genie_signature = false directly in the database if no signing key remains.`,
   };
 }
 
