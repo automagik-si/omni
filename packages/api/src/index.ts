@@ -158,11 +158,30 @@ export function getInstanceMonitor(): InstanceMonitor | null {
 /**
  * Connect to NATS event bus and set up listeners
  */
-async function connectToNats(db: Database): Promise<(EventBus & ConnectorEventPublisher) | null> {
+export async function connectToNats(
+  db: Database,
+  deps?: {
+    connectBus?: typeof connectEventBus;
+    setupListeners?: (eventBus: EventBus & ConnectorEventPublisher, db: Database) => Promise<void>;
+  },
+): Promise<(EventBus & ConnectorEventPublisher) | null> {
+  const connectBus = deps?.connectBus ?? connectEventBus;
+  const setupListeners =
+    deps?.setupListeners ??
+    (async (eventBus: EventBus & ConnectorEventPublisher, database: Database) => {
+      await setupQrCodeListener(eventBus);
+      await setupConnectionListener(eventBus, database);
+      await setupLidMappingListener(eventBus, database);
+      await setupContactNamesListener(eventBus, database);
+      await setupChatUnreadListener(eventBus, database);
+      await setupMessageListener(eventBus);
+      await setupEventPersistence(eventBus, database);
+    });
+
   return connectNatsAtBoot(
     async () => {
       natsLog.info('Connecting to NATS', { url: NATS_URL });
-      const eventBus = await connectEventBus({
+      const eventBus = await connectBus({
         url: NATS_URL,
         serviceName: 'omni-api',
       });
@@ -189,13 +208,7 @@ async function connectToNats(db: Database): Promise<(EventBus & ConnectorEventPu
       installInstanceOwnerResolver();
 
       // Set up event listeners
-      await setupQrCodeListener(eventBus);
-      await setupConnectionListener(eventBus, db);
-      await setupLidMappingListener(eventBus, db);
-      await setupContactNamesListener(eventBus, db);
-      await setupChatUnreadListener(eventBus, db);
-      await setupMessageListener(eventBus);
-      await setupEventPersistence(eventBus, db);
+      await setupListeners(eventBus, db);
 
       return eventBus;
     },
@@ -1101,11 +1114,13 @@ async function main() {
   setupShutdownHandlers(server, earlyShutdown);
 }
 
-// Run
-main().catch((error) => {
-  log.error('Failed to start API server', { error: String(error) });
-  process.exit(1);
-});
+// Run only when executed directly as the server entrypoint (safe for tests & library imports)
+if (import.meta.main) {
+  main().catch((error) => {
+    log.error('Failed to start API server', { error: String(error) });
+    process.exit(1);
+  });
+}
 
 // Re-exports for library usage
 export { createApp } from './app';

@@ -553,6 +553,49 @@ async function sendTypingPresence(
   }
 }
 
+/**
+ * Raised when outbound channel delivery fails after an agent has already
+ * generated its reply.
+ *
+ * Partial-delivery policy (explicit):
+ *   - **Fail-fast, no replay**: once outbound delivery fails on chunk `i`,
+ *     stop immediately without sending later chunks, do NOT fall back to
+ *     `dispatchViaLegacy()`, and do NOT retry the entire agent turn via
+ *     `runWithTransientDispatchRetry`. Earlier chunks (`0..i-1`) remain
+ *     delivered and are never re-sent; the failure surfaces with delivery
+ *     progress metadata (`deliveredCount`, `failedPartIndex`, `totalParts`).
+ */
+export class OutboundDeliveryError extends Error {
+  readonly channel: ChannelType;
+  readonly instanceId: string;
+  readonly chatId: string;
+  readonly deliveredCount: number;
+  readonly failedPartIndex: number;
+  readonly totalParts: number;
+
+  constructor(
+    message: string,
+    details: {
+      channel: ChannelType;
+      instanceId: string;
+      chatId: string;
+      deliveredCount?: number;
+      failedPartIndex?: number;
+      totalParts?: number;
+      cause?: unknown;
+    },
+  ) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = 'OutboundDeliveryError';
+    this.channel = details.channel;
+    this.instanceId = details.instanceId;
+    this.chatId = details.chatId;
+    this.deliveredCount = details.deliveredCount ?? 0;
+    this.failedPartIndex = details.failedPartIndex ?? 0;
+    this.totalParts = details.totalParts ?? 1;
+  }
+}
+
 async function sendTextMessage(
   channel: ChannelType,
   instanceId: string,
@@ -567,7 +610,16 @@ async function sendTextMessage(
   outboundPacing?: 'humanized' | 'immediate' | null,
 ): Promise<void> {
   const plugin = await getPlugin(channel);
-  if (!plugin) throw new Error(`Channel plugin not found: ${channel}`);
+  if (!plugin) {
+    throw new OutboundDeliveryError(`Channel plugin not found: ${channel}`, {
+      channel,
+      instanceId,
+      chatId,
+      deliveredCount: part?.index ?? 0,
+      failedPartIndex: part?.index ?? 0,
+      totalParts: part?.count ?? 1,
+    });
+  }
 
   // Strip internal routing headers and agent directives (GH #300)
   const sanitized = sanitizeOutboundText(text);
@@ -588,7 +640,14 @@ async function sendTextMessage(
     },
   });
   if (!sendResult?.success) {
-    throw new Error(sendResult?.error ?? 'Channel sendMessage failed');
+    throw new OutboundDeliveryError(sendResult?.error ?? 'Channel sendMessage failed', {
+      channel,
+      instanceId,
+      chatId,
+      deliveredCount: part?.index ?? 0,
+      failedPartIndex: part?.index ?? 0,
+      totalParts: part?.count ?? 1,
+    });
   }
 }
 
@@ -839,6 +898,21 @@ async function handleDispatchFailure(
   error: unknown,
   trustedTenantId?: string,
 ): Promise<void> {
+  // Partial outbound delivery: earlier chunks were already delivered to the
+  // user. Do not trigger handoff or send a generic "please resend" apology on
+  // top of an already-partial reply.
+  if (error instanceof OutboundDeliveryError && error.deliveredCount > 0) {
+    log.warn('partial_outbound_delivery_skip_error_feedback', {
+      instanceId: instance.id,
+      chatId,
+      channel: error.channel,
+      deliveredCount: error.deliveredCount,
+      failedPartIndex: error.failedPartIndex,
+      totalParts: error.totalParts,
+      error: error.message,
+    });
+    return;
+  }
   const handedOff = await triggerErrorHandoff(
     services,
     db,
@@ -902,6 +976,9 @@ function extractErrorFields(error: unknown): { msg: string; code?: string; statu
 }
 
 export function isTransientDispatchError(error: unknown): boolean {
+  // Never retry the entire agent turn once outbound delivery has started/failed:
+  // retrying would re-execute the agent and re-send already delivered chunks.
+  if (error instanceof OutboundDeliveryError) return false;
   const { msg, code, status } = extractErrorFields(error);
   // 5xx via numeric status (HTTP clients that surface it as a property).
   if (typeof status === 'number' && status >= 500 && status < 600) return true;
@@ -1640,22 +1717,37 @@ async function sendResponseParts(
 
   for (const [index, chunk] of allChunks.entries()) {
     const chunkReplyTo = isSlack || index === 0 ? replyTo : undefined;
-    await sendTextMessage(
-      channel,
-      instanceId,
-      chatId,
-      chunk,
-      messageFormatMode,
-      chunkReplyTo,
-      correlationId,
-      senderAgentId,
-      undefined,
-      // ONE agent reply, many sends. Every channel but one wants exactly that;
-      // asc-flow needs to know where the reply ENDS, because its transport
-      // carries a single answer per polled turn.
-      { index, count: allChunks.length },
-      outboundPacing,
-    );
+    try {
+      await sendTextMessage(
+        channel,
+        instanceId,
+        chatId,
+        chunk,
+        messageFormatMode,
+        chunkReplyTo,
+        correlationId,
+        senderAgentId,
+        undefined,
+        // ONE agent reply, many sends. Every channel but one wants exactly that;
+        // asc-flow needs to know where the reply ENDS, because its transport
+        // carries a single answer per polled turn.
+        { index, count: allChunks.length },
+        outboundPacing,
+      );
+    } catch (sendError) {
+      if (sendError instanceof OutboundDeliveryError) {
+        throw sendError;
+      }
+      throw new OutboundDeliveryError(sendError instanceof Error ? sendError.message : String(sendError), {
+        channel,
+        instanceId,
+        chatId,
+        deliveredCount: index,
+        failedPartIndex: index,
+        totalParts: allChunks.length,
+        cause: sendError,
+      });
+    }
     const isLastChunk = index === allChunks.length - 1;
     if (!isLastChunk) {
       const delay = calculateSplitDelay(splitConfig);
@@ -4226,6 +4318,23 @@ async function dispatchToAgent(
       );
     }
   } catch (providerError) {
+    // Outbound delivery failed AFTER the provider already produced a reply
+    // (and possibly delivered earlier chunks). Surface the delivery failure
+    // directly without falling back to legacy, which would re-run the agent
+    // and replay already-delivered chunks.
+    if (providerError instanceof OutboundDeliveryError) {
+      log.error('Outbound delivery failed after provider response; skipping legacy fallback', {
+        instanceId: instance.id,
+        chatId,
+        channel: providerError.channel,
+        deliveredCount: providerError.deliveredCount,
+        failedPartIndex: providerError.failedPartIndex,
+        totalParts: providerError.totalParts,
+        error: providerError.message,
+        traceId,
+      });
+      throw providerError;
+    }
     log.error('Provider dispatch failed, falling back to legacy', {
       instanceId: instance.id,
       chatId,

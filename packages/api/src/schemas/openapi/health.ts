@@ -124,13 +124,24 @@ export function registerHealthSchemas(registry: OpenAPIRegistry): void {
     operationId: 'getInternalHealth',
     tags: ['System'],
     summary: 'Internal health check',
-    description: 'Detailed health information for internal monitoring. Only accessible from localhost.',
+    description:
+      'Detailed process diagnostics for internal monitoring. Requires a direct loopback peer (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`) and rejects any request carrying proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), even from a loopback peer.',
     security: [],
     responses: {
       200: {
         description: 'Internal health status',
         content: {
           'application/json': { schema: InternalHealthResponseSchema },
+        },
+      },
+      403: {
+        description: 'Forbidden — request did not originate from a direct loopback peer or included forwarding headers',
+        content: {
+          'application/json': {
+            schema: z.object({
+              error: z.string().openapi({ description: 'Access denial reason' }),
+            }),
+          },
         },
       },
     },

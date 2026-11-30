@@ -43,6 +43,7 @@ import { PairingRequestConsumedError, PairingRequestExpiredError } from '../../s
 import { syncLockedAgentKey } from '../../services/agent-key-bindings';
 import { AgentReplayService } from '../../services/agent-replay';
 import { ApiKeyService } from '../../services/api-keys';
+import { decodeIdentityCursor } from '../../services/persons';
 import {
   readOwnedChats,
   readOwnedHistory,
@@ -3015,7 +3016,10 @@ async function enrichContactNames(
 }
 
 const offsetCursorSchema = z.object({ offset: z.number().int().nonnegative() });
-const isoCursorSchema = z.string().datetime();
+
+function normalizeCursor(cursor: string | undefined): string | undefined {
+  return cursor === '' ? undefined : cursor;
+}
 
 function encodeOffsetCursor(offset: number): string {
   return Buffer.from(JSON.stringify({ offset })).toString('base64url');
@@ -3032,8 +3036,9 @@ function decodeOffsetCursor(raw: string): number | null {
 }
 
 function resolveOffsetOrNull(cursor: string | undefined): number | null {
-  if (cursor === undefined) return 0;
-  return decodeOffsetCursor(cursor);
+  const normalized = normalizeCursor(cursor);
+  if (normalized === undefined) return 0;
+  return decodeOffsetCursor(normalized);
 }
 
 type PluginContact = {
@@ -3130,7 +3135,8 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
     };
 
     // Build options based on channel type
-    const decodedOffset = resolveOffsetOrNull(cursor);
+    const normalizedCursor = normalizeCursor(cursor);
+    const decodedOffset = resolveOffsetOrNull(normalizedCursor);
     const fetchOptions: Record<string, unknown> = {};
     if (instance.channel === 'discord') {
       if (!guildId) {
@@ -3140,6 +3146,9 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
         );
       }
       fetchOptions.guildId = guildId;
+      // Fetch one extra member (`offset + limit + 1`) so page 1 detects `hasMore`
+      // without fetching all 1000 members unnecessarily; Discord's single-call
+      // `guild.members.fetch({ limit })` caps at 1000 members per request.
       fetchOptions.limit =
         search || excludeGroups || decodedOffset === null ? 1000 : Math.min(1000, decodedOffset + limit + 1);
     }
@@ -3173,12 +3182,12 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
       });
     }
 
-    if (cursor !== undefined && !isoCursorSchema.safeParse(cursor).success) {
+    if (normalizedCursor !== undefined && decodeIdentityCursor(normalizedCursor) === null) {
       return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
     }
 
     // Fallback: get contacts from stored platform identities
-    const identitiesResult = await services.persons.listIdentitiesByInstance(id, { limit, cursor });
+    const identitiesResult = await services.persons.listIdentitiesByInstance(id, { limit, cursor: normalizedCursor });
 
     return c.json({
       items: identitiesResult.items.map((identity) => ({
@@ -3217,9 +3226,10 @@ const listGroupsQuerySchema = z.object({
 instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroupsQuerySchema), async (c) => {
   const id = c.req.param('id');
   const { limit, cursor, search } = c.req.valid('query');
+  const normalizedCursor = normalizeCursor(cursor);
   let offset = 0;
-  if (cursor !== undefined) {
-    const decoded = decodeOffsetCursor(cursor);
+  if (normalizedCursor !== undefined) {
+    const decoded = decodeOffsetCursor(normalizedCursor);
     if (decoded === null) {
       return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
     }

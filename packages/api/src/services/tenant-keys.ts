@@ -28,7 +28,7 @@ import {
   tenantMemberships,
   tenants,
 } from '@omni/db';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { PlatformAuthContext, TenantAuthContext } from '../tenancy/auth-context';
 import {
   type DelegationRequest,
@@ -39,6 +39,7 @@ import {
 } from '../tenancy/delegation';
 import { generateSecret, hashSecret, secretPrefix } from '../tenancy/hash';
 import { getRolePolicy, isPlatformOrWildcardScope, isTenantRole } from '../tenancy/role-policies';
+import { withTenantTransaction } from '../tenancy/tenant-transaction';
 import { type PlatformMutationActor, platformActorFreshnessFailure } from '../tenancy/transactional-auth';
 
 const log = createLogger('tenant-keys');
@@ -89,6 +90,12 @@ export type RevokeTenantKeyResult =
   | { status: 'revoked'; lineageId: string; tenantId: string }
   | { status: 'not_found' }
   | { status: 'already_revoked' };
+
+export interface BudgetReservationResult {
+  readonly allowed: boolean;
+  readonly used: number;
+  readonly limit: number;
+}
 
 export class TenantKeyService {
   constructor(private db: Database) {}
@@ -419,6 +426,70 @@ export class TenantKeyService {
 
       log.info('tenant key revoked', { tenantId: lineage.tenantId, lineageId: lineage.id });
       return { status: 'revoked', lineageId: lineage.id, tenantId: lineage.tenantId };
+    });
+  }
+
+  /**
+   * Atomically reserve 1 mutating/action budget unit for a tenant key lineage.
+   *
+   * Runs in its own short, RLS-stamped `withTenantTransaction` so:
+   *  - the conditional UPDATE (`budget_used < limit`) executes as a single
+   *    atomic SQL operation durable across API restarts and multiple processes;
+   *  - the row lock on `tenant_key_lineage` is released BEFORE the request
+   *    handler runs (avoiding self-deadlock on routes like `POST /keys` that
+   *    subsequently lock the parent lineage row `FOR UPDATE`).
+   */
+  async reserveBudgetUnit(actor: TenantAuthContext, budgetLimit: number): Promise<BudgetReservationResult> {
+    const limit = Number.isFinite(budgetLimit) ? Math.max(0, Math.floor(budgetLimit)) : 0;
+    if (limit <= 0) {
+      return { allowed: false, used: 0, limit: 0 };
+    }
+    return withTenantTransaction(this.db, actor, async (tx, tenantId) => {
+      const [updated] = await tx
+        .update(tenantKeyLineage)
+        .set({
+          budgetUsed: sql`${tenantKeyLineage.budgetUsed} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(tenantKeyLineage.id, actor.tenantKeyLineageId),
+            eq(tenantKeyLineage.tenantId, tenantId),
+            sql`${tenantKeyLineage.budgetUsed} < ${limit}`,
+          ),
+        )
+        .returning({ budgetUsed: tenantKeyLineage.budgetUsed });
+
+      if (updated) {
+        return { allowed: true, used: updated.budgetUsed, limit };
+      }
+
+      const [existing] = await tx
+        .select({ budgetUsed: tenantKeyLineage.budgetUsed })
+        .from(tenantKeyLineage)
+        .where(and(eq(tenantKeyLineage.id, actor.tenantKeyLineageId), eq(tenantKeyLineage.tenantId, tenantId)))
+        .limit(1);
+
+      return {
+        allowed: false,
+        used: existing?.budgetUsed ?? limit,
+        limit,
+      };
+    });
+  }
+
+  /**
+   * Read the latest committed `budget_used` count for a tenant key lineage so
+   * post-handler `X-Budget-Remaining` headers reflect concurrent reservations.
+   */
+  async getBudgetUsed(actor: TenantAuthContext): Promise<number | null> {
+    return withTenantTransaction(this.db, actor, async (tx, tenantId) => {
+      const [row] = await tx
+        .select({ budgetUsed: tenantKeyLineage.budgetUsed })
+        .from(tenantKeyLineage)
+        .where(and(eq(tenantKeyLineage.id, actor.tenantKeyLineageId), eq(tenantKeyLineage.tenantId, tenantId)))
+        .limit(1);
+      return row?.budgetUsed ?? null;
     });
   }
 

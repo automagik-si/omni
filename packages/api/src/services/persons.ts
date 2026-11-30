@@ -15,10 +15,38 @@ import {
   persons,
   platformIdentities,
 } from '@omni/db';
-import { and, desc, eq, isNotNull, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, lt, ne, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { canonicalizeHandle } from '../utils/canonical-handle';
+
+const identityCompositeCursorSchema = z.object({
+  createdAt: z.string().datetime(),
+  id: z.string().min(1),
+});
+const identityIsoCursorSchema = z.string().datetime();
+
+export function encodeIdentityCursor(createdAt: Date, id: string): string {
+  return Buffer.from(JSON.stringify({ createdAt: createdAt.toISOString(), id })).toString('base64url');
+}
+
+export function decodeIdentityCursor(raw: string): { createdAt: Date; id?: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const composite = identityCompositeCursorSchema.safeParse(parsed);
+    if (composite.success) {
+      return { createdAt: new Date(composite.data.createdAt), id: composite.data.id };
+    }
+  } catch {
+    // Fall through to check legacy ISO datetime cursor format
+  }
+  const iso = identityIsoCursorSchema.safeParse(raw);
+  if (iso.success) {
+    return { createdAt: new Date(iso.data) };
+  }
+  return null;
+}
 
 export interface PersonWithIdentities extends Person {
   identities: PlatformIdentity[];
@@ -720,19 +748,31 @@ export class PersonService {
     instanceId: string,
     options: { limit?: number; cursor?: string } = {},
   ): Promise<{ items: PlatformIdentity[]; hasMore: boolean; cursor?: string }> {
-    const { limit = 100, cursor } = options;
+    const { limit = 100 } = options;
+    const normalizedCursor = options.cursor === '' ? undefined : options.cursor;
     const fetchLimit = limit + 1;
 
     const conditions = [eq(platformIdentities.instanceId, instanceId)];
-    if (cursor) {
-      conditions.push(sql`${platformIdentities.createdAt} < ${cursor}`);
+    if (normalizedCursor) {
+      const decoded = decodeIdentityCursor(normalizedCursor);
+      if (decoded?.id) {
+        const tieBreak = or(
+          lt(platformIdentities.createdAt, decoded.createdAt),
+          and(eq(platformIdentities.createdAt, decoded.createdAt), lt(platformIdentities.id, decoded.id)),
+        );
+        if (tieBreak) conditions.push(tieBreak);
+      } else if (decoded) {
+        conditions.push(lt(platformIdentities.createdAt, decoded.createdAt));
+      } else {
+        conditions.push(sql`${platformIdentities.createdAt} < ${normalizedCursor}`);
+      }
     }
 
     const items = await this.db
       .select()
       .from(platformIdentities)
       .where(and(...conditions))
-      .orderBy(desc(platformIdentities.createdAt))
+      .orderBy(desc(platformIdentities.createdAt), desc(platformIdentities.id))
       .limit(fetchLimit);
 
     const hasMore = items.length > limit;
@@ -744,7 +784,7 @@ export class PersonService {
     return {
       items,
       hasMore,
-      cursor: hasMore ? lastItem?.createdAt.toISOString() : undefined,
+      cursor: hasMore && lastItem ? encodeIdentityCursor(lastItem.createdAt, lastItem.id) : undefined,
     };
   }
 
