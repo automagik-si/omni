@@ -92,6 +92,22 @@ export const PRICING_REGISTRY: Record<string, PricingRate> = {
   },
 
   // ============================================================================
+  // GEMINI AUDIO (Audio Transcription)
+  // ============================================================================
+  'gemini_audio:gemini-3.5-flash-lite': {
+    model: 'gemini-3.5-flash-lite',
+    provider: 'google',
+    unit: 'per_minute',
+    inputRate: 0.001, // $0.001 per minute estimated audio transcription
+  },
+  'gemini_audio:gemini-3-flash-preview': {
+    model: 'gemini-3-flash-preview',
+    provider: 'google',
+    unit: 'per_minute',
+    inputRate: 0.001, // $0.001 per minute estimated audio transcription
+  },
+
+  // ============================================================================
   // GEMINI VISION (Image Description - Primary)
   // ============================================================================
   'gemini_vision:gemini-3.5-flash-lite': {
@@ -238,4 +254,12 @@ export function calculateCost(
   // Return cost in fractional cents for sub-cent precision.
   // Callers that persist to integer DB columns must round before insert.
   return costUsd * 100;
+}
+
+/**
+ * Format fractional cents as a 6-decimal USD string for numeric(15, 6) DB columns.
+ */
+export function formatCostUsdFromCents(costCents: number | null | undefined): string | null {
+  if (costCents == null) return null;
+  return (costCents / 100).toFixed(6);
 }

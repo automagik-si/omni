@@ -104,7 +104,8 @@ export class AudioProcessor extends BaseProcessor {
   private applyDurationAndCost(result: ProcessingResult, durationSeconds: number | undefined): void {
     if (!result.success || !durationSeconds) return;
     result.duration = durationSeconds;
-    const pricingKey = result.provider === 'groq' ? 'groq_whisper' : 'openai_whisper';
+    const pricingKey =
+      result.provider === 'groq' ? 'groq_whisper' : result.provider === 'gemini' ? 'gemini_audio' : 'openai_whisper';
     result.costCents = calculateCost(pricingKey, result.model, { durationSeconds });
   }
 

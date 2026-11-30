@@ -3,6 +3,7 @@
  */
 
 import { describe, expect, it } from 'bun:test';
+import * as pricing from '../src/pricing';
 import { calculateCost, getPricingRate } from '../src/pricing';
 
 describe('pricing', () => {
@@ -108,6 +109,36 @@ describe('pricing', () => {
     it('returns 0 for unknown processor', () => {
       const costCents = calculateCost('unknown', 'model', { durationSeconds: 3600 });
       expect(costCents).toBe(0);
+    });
+
+    describe('per-minute pricing (Gemini audio)', () => {
+      it('calculates non-zero cost for gemini-3.5-flash-lite and gemini-3-flash-preview', () => {
+        const liteRate = getPricingRate('gemini_audio', 'gemini-3.5-flash-lite');
+        const previewRate = getPricingRate('gemini_audio', 'gemini-3-flash-preview');
+        expect(liteRate).toBeDefined();
+        expect(previewRate).toBeDefined();
+
+        const liteCents = calculateCost('gemini_audio', 'gemini-3.5-flash-lite', { durationSeconds: 120 });
+        const previewCents = calculateCost('gemini_audio', 'gemini-3-flash-preview', { durationSeconds: 120 });
+        expect(liteCents).toBeGreaterThan(0);
+        expect(previewCents).toBeGreaterThan(0);
+      });
+    });
+  });
+
+  describe('formatCostUsdFromCents (omni-F5)', () => {
+    it('converts fractional cents to 6-decimal USD strings and preserves null', () => {
+      const formatCostUsdFromCents = (pricing as Record<string, unknown>).formatCostUsdFromCents as
+        | ((costCents: number | null | undefined) => string | null)
+        | undefined;
+      expect(typeof formatCostUsdFromCents).toBe('function');
+      if (!formatCostUsdFromCents) return;
+
+      expect(formatCostUsdFromCents(1.2)).toBe('0.012000');
+      expect(formatCostUsdFromCents(0.027)).toBe('0.000270');
+      expect(formatCostUsdFromCents(0)).toBe('0.000000');
+      expect(formatCostUsdFromCents(null)).toBeNull();
+      expect(formatCostUsdFromCents(undefined)).toBeNull();
     });
   });
 });
