@@ -80,6 +80,7 @@ const createKeySchema = z
       .describe('Permission scopes (ignored when a profile is supplied — scopes derive from the profile)'),
     instanceIds: z.array(z.string().uuid()).optional().describe('Restrict key to specific instance IDs'),
     rateLimit: z.number().int().positive().optional().describe('Rate limit in requests per minute'),
+    budget: z.number().int().positive().optional().describe('Cumulative key budget (tenant delegated keys only)'),
     expiresAt: z.string().datetime().optional().describe('Expiration timestamp (ISO 8601)'),
     // Profile-based key creation. `admin` is rejected unconditionally below.
     profile: z
@@ -447,6 +448,18 @@ async function handleProfileCreate(
   data: CreateKeyData,
   services: CreateServices,
 ) {
+  if (data.budget !== undefined) {
+    return c.json(
+      {
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'budget is only supported for tenant delegated keys',
+        },
+      },
+      400,
+    );
+  }
+
   try {
     const resolved = resolveProfile({
       profile: data.profile as NonAdminProfile,
@@ -613,6 +626,7 @@ async function handleTenantChildCreate(
       ...(Object.keys(resourceConstraints).length > 0 ? { resourceConstraints } : {}),
       ...(data.expiresAt ? { expiresAt: new Date(data.expiresAt) } : {}),
       ...(data.rateLimit !== undefined ? { rateLimit: data.rateLimit } : {}),
+      ...(data.budget !== undefined ? { budget: data.budget } : {}),
       ...(data.role ? { role: data.role } : {}),
     },
   });
@@ -662,6 +676,18 @@ async function handleLegacyCreate(
   data: CreateKeyData,
   services: CreateServices,
 ) {
+  if (data.budget !== undefined) {
+    return c.json(
+      {
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'budget is only supported for tenant delegated keys',
+        },
+      },
+      400,
+    );
+  }
+
   if (!data.scopes || data.scopes.length === 0) {
     return c.json(
       { error: { code: 'VALIDATION_ERROR', message: 'scopes is required when no profile is supplied' } },

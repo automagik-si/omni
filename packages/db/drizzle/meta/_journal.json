@@ -708,6 +708,13 @@
       "when": 1789800000000,
       "tag": "0100_zenvia_connector_reopen",
       "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1789900000000,
+      "tag": "0101_tenant_key_budget_used",
+      "breakpoints": true
     }
   ]
 }
