@@ -43,6 +43,7 @@ import { PairingRequestConsumedError, PairingRequestExpiredError } from '../../s
 import { syncLockedAgentKey } from '../../services/agent-key-bindings';
 import { AgentReplayService } from '../../services/agent-replay';
 import { ApiKeyService } from '../../services/api-keys';
+import { decodeIdentityCursor } from '../../services/persons';
 import {
   readOwnedChats,
   readOwnedHistory,
@@ -3014,13 +3015,85 @@ async function enrichContactNames(
   }
 }
 
+const offsetCursorSchema = z.object({ offset: z.number().int().nonnegative() });
+
+function normalizeCursor(cursor: string | undefined): string | undefined {
+  return cursor === '' ? undefined : cursor;
+}
+
+function encodeOffsetCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ offset })).toString('base64url');
+}
+
+function decodeOffsetCursor(raw: string): number | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const validated = offsetCursorSchema.safeParse(parsed);
+    return validated.success ? validated.data.offset : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveOffsetOrNull(cursor: string | undefined): number | null {
+  const normalized = normalizeCursor(cursor);
+  if (normalized === undefined) return 0;
+  return decodeOffsetCursor(normalized);
+}
+
+type PluginContact = {
+  platformUserId: string;
+  name?: string;
+  phone?: string;
+  profilePicUrl?: string;
+  isGroup: boolean;
+  isBusiness?: boolean;
+  metadata?: Record<string, unknown>;
+};
+
+function filterAndPageContacts(
+  contacts: PluginContact[],
+  options: { limit: number; offset: number; search?: string; excludeGroups?: boolean },
+) {
+  let filtered = contacts;
+  if (options.search) {
+    const q = options.search.toLowerCase();
+    filtered = filtered.filter(
+      (c) => c.name?.toLowerCase().includes(q) || c.phone?.includes(q) || c.platformUserId.toLowerCase().includes(q),
+    );
+  }
+  if (options.excludeGroups) {
+    filtered = filtered.filter((c) => !c.isGroup);
+  }
+  const page = filtered.slice(options.offset, options.offset + options.limit);
+  const nextOffset = options.offset + page.length;
+  const hasMore = nextOffset < filtered.length;
+  return {
+    items: page.map((contact) => ({
+      platformUserId: contact.platformUserId,
+      displayName: contact.name,
+      phone: contact.phone,
+      avatarUrl: contact.profilePicUrl,
+      isGroup: contact.isGroup,
+      isBusiness: contact.isBusiness,
+      platformMetadata: contact.metadata,
+    })),
+    totalMatched: filtered.length,
+    hasMore,
+    cursor: hasMore ? encodeOffsetCursor(nextOffset) : undefined,
+  };
+}
+
 // List contacts query schema
 const listContactsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(1000).default(100),
   cursor: z.string().optional(),
   guildId: z.string().optional().describe('Guild ID (required for Discord)'),
   search: z.string().optional(),
-  excludeGroups: z.coerce.boolean().optional(),
+  excludeGroups: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
 });
 
 /**
@@ -3031,7 +3104,7 @@ const listContactsQuerySchema = z.object({
  */
 instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listContactsQuerySchema), async (c) => {
   const id = c.req.param('id');
-  const { limit, guildId, search, excludeGroups } = c.req.valid('query');
+  const { limit, cursor, guildId, search, excludeGroups } = c.req.valid('query');
   const services = c.get('services');
   const channelRegistry = c.get('channelRegistry');
 
@@ -3056,22 +3129,14 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
   }
 
   try {
-    type Contact = {
-      platformUserId: string;
-      name?: string;
-      phone?: string;
-      profilePicUrl?: string;
-      isGroup: boolean;
-      isBusiness?: boolean;
-      metadata?: Record<string, unknown>;
-    };
-
     type FetchContactsResult = {
       totalFetched: number;
-      contacts: Contact[];
+      contacts: PluginContact[];
     };
 
     // Build options based on channel type
+    const normalizedCursor = normalizeCursor(cursor);
+    const decodedOffset = resolveOffsetOrNull(normalizedCursor);
     const fetchOptions: Record<string, unknown> = {};
     if (instance.channel === 'discord') {
       if (!guildId) {
@@ -3081,7 +3146,11 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
         );
       }
       fetchOptions.guildId = guildId;
-      fetchOptions.limit = limit;
+      // Fetch one extra member (`offset + limit + 1`) so page 1 detects `hasMore`
+      // without fetching all 1000 members unnecessarily; Discord's single-call
+      // `guild.members.fetch({ limit })` caps at 1000 members per request.
+      fetchOptions.limit =
+        search || excludeGroups || decodedOffset === null ? 1000 : Math.min(1000, decodedOffset + limit + 1);
     }
 
     const result = await (
@@ -3092,48 +3161,33 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
 
     // If plugin returns contacts, use them
     if (result.contacts.length > 0) {
+      const offset = decodedOffset;
+      if (offset === null) {
+        return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
+      }
+
       // Enrich contacts that have no name from platform_identities (GH #307)
       await enrichContactNames(result.contacts, services, id);
 
-      let filtered = result.contacts;
-
-      // Server-side search filter
-      if (search) {
-        const q = search.toLowerCase();
-        filtered = filtered.filter(
-          (c) =>
-            c.name?.toLowerCase().includes(q) || c.phone?.includes(q) || c.platformUserId.toLowerCase().includes(q),
-        );
-      }
-
-      // Exclude groups if requested
-      if (excludeGroups) {
-        filtered = filtered.filter((c) => !c.isGroup);
-      }
-
-      const contacts = filtered.slice(0, limit);
+      const paged = filterAndPageContacts(result.contacts, { limit, offset, search, excludeGroups });
 
       return c.json({
-        items: contacts.map((contact) => ({
-          platformUserId: contact.platformUserId,
-          displayName: contact.name,
-          phone: contact.phone,
-          avatarUrl: contact.profilePicUrl,
-          isGroup: contact.isGroup,
-          isBusiness: contact.isBusiness,
-          platformMetadata: contact.metadata,
-        })),
+        items: paged.items,
         meta: {
           totalFetched: result.totalFetched,
-          totalMatched: filtered.length,
-          hasMore: contacts.length < filtered.length,
-          cursor: undefined,
+          totalMatched: paged.totalMatched,
+          hasMore: paged.hasMore,
+          cursor: paged.cursor,
         },
       });
     }
 
+    if (normalizedCursor !== undefined && decodeIdentityCursor(normalizedCursor) === null) {
+      return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
+    }
+
     // Fallback: get contacts from stored platform identities
-    const identitiesResult = await services.persons.listIdentitiesByInstance(id, { limit });
+    const identitiesResult = await services.persons.listIdentitiesByInstance(id, { limit, cursor: normalizedCursor });
 
     return c.json({
       items: identitiesResult.items.map((identity) => ({
@@ -3148,7 +3202,7 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
       meta: {
         totalFetched: identitiesResult.items.length,
         hasMore: identitiesResult.hasMore,
-        cursor: identitiesResult.cursor,
+        cursor: identitiesResult.hasMore ? identitiesResult.cursor : undefined,
       },
     });
   } catch (error) {
@@ -3171,7 +3225,17 @@ const listGroupsQuerySchema = z.object({
  */
 instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroupsQuerySchema), async (c) => {
   const id = c.req.param('id');
-  const { limit, search } = c.req.valid('query');
+  const { limit, cursor, search } = c.req.valid('query');
+  const normalizedCursor = normalizeCursor(cursor);
+  let offset = 0;
+  if (normalizedCursor !== undefined) {
+    const decoded = decodeOffsetCursor(normalizedCursor);
+    if (decoded === null) {
+      return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
+    }
+    offset = decoded;
+  }
+
   const services = c.get('services');
   const channelRegistry = c.get('channelRegistry');
 
@@ -3223,8 +3287,10 @@ instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroup
       filtered = filtered.filter((g) => g.name?.toLowerCase().includes(q) || g.externalId.toLowerCase().includes(q));
     }
 
-    // Apply limit
-    const groups = filtered.slice(0, limit);
+    // Apply offset and limit
+    const groups = filtered.slice(offset, offset + limit);
+    const nextOffset = offset + groups.length;
+    const hasMore = nextOffset < filtered.length;
 
     return c.json({
       items: groups.map((group) => ({
@@ -3240,8 +3306,8 @@ instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroup
       meta: {
         totalFetched: result.totalFetched,
         totalMatched: filtered.length,
-        hasMore: groups.length < filtered.length,
-        cursor: undefined, // TODO: implement pagination cursor
+        hasMore,
+        cursor: hasMore ? encodeOffsetCursor(nextOffset) : undefined,
       },
     });
   } catch (error) {
