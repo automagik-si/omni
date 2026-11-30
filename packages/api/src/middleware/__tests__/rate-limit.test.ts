@@ -16,7 +16,7 @@ import { currentTenantScope, runInTenantScope } from '../../tenancy/tenant-scope
 import { TenantContextError } from '../../tenancy/tenant-transaction';
 import type { AppVariables } from '../../types';
 import { budgetMiddleware, rateLimitMiddleware, resolveClientIp } from '../rate-limit';
-import { tenancyMiddleware } from '../tenancy';
+import { tenancyAuthMiddleware, tenancyScopeMiddleware } from '../tenancy';
 
 describe('resolveClientIp', () => {
   test('single-value (overwrite-style) header is used as-is', () => {
@@ -877,9 +877,14 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
       } as never);
       await next();
     });
-    app.use('/api/v2/*', tenancyMiddleware);
+    const handlerRowLockStateOnEntry: Array<number | null> = [];
+    app.use('/api/v2/*', tenancyAuthMiddleware);
     app.use('/api/v2/*', budgetMiddleware);
+    app.use('/api/v2/*', tenancyScopeMiddleware);
     app.post('/api/v2/keys', async (c) => {
+      // Budget reservation must already have committed and released the row lock
+      // before the route handler's tenant transaction executes.
+      handlerRowLockStateOnEntry.push(lockedByTxId);
       const actor = c.get('authContext') as TenantAuthContext;
       const result = await c.get('services').tenantKeys.createChildKey({
         actor,
@@ -904,10 +909,13 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
 
       const statuses = responses.map((r) => r.status).sort();
       expect(statuses).toEqual([201, 201, 402]);
+      // Strictly 1 pooled connection at any instant across reserve -> handler -> post-header refresh.
       expect(peakConnections).toBe(1);
-      expect(totalPoolCheckouts).toBe(3);
+      // 3 reserveBudgetUnit + 2 handler scopes + 2 post-handler getBudgetUsed = 7 sequential checkouts.
+      expect(totalPoolCheckouts).toBe(7);
       expect(savepointCount).toBe(2);
       expect(budgetUsed).toBe(2);
+      expect(handlerRowLockStateOnEntry).toEqual([null, null]);
 
       // Cross-tenant mismatch inside an active tenant scope fails closed
       await runInTenantScope(poolSize1Db as never, makeActor('req-scope'), async () => {
@@ -918,6 +926,172 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
           TenantContextError,
         );
       });
+    } finally {
+      if (prevFlag === undefined) {
+        Reflect.deleteProperty(process.env, 'OMNI_MULTITENANCY_ENABLED');
+      } else {
+        process.env.OMNI_MULTITENANCY_ENABLED = prevFlag;
+      }
+    }
+  });
+
+  test('two concurrent mutating requests on the same tenant key enter handlers simultaneously without holding a row lock across handlers', async () => {
+    const prevFlag = process.env.OMNI_MULTITENANCY_ENABLED;
+    process.env.OMNI_MULTITENANCY_ENABLED = 'true';
+
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const lineageId = '33333333-3333-4333-8333-333333333333';
+    const expiresAt = new Date(Date.now() + 3_600_000);
+
+    let budgetUsed = 0;
+    const budgetLimit = 2;
+    let lockedByTxId: number | null = null;
+    const rowLockWaiters: Array<() => void> = [];
+    let nextTxId = 1;
+    let activeHandlers = 0;
+    let peakConcurrentHandlers = 0;
+    const rowLockSeenInHandlers: Array<number | null> = [];
+    const activeConnsPerRequest = new Map<string, number>();
+    let peakConnsPerRequest = 0;
+
+    let releaseBarrier!: () => void;
+    const bothHandlersEntered = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const acquireRowLock = async (txId: number) => {
+      while (lockedByTxId !== null && lockedByTxId !== txId) {
+        await new Promise<void>((resolve) => rowLockWaiters.push(resolve));
+      }
+      lockedByTxId = txId;
+    };
+
+    const releaseRowLock = (txId: number) => {
+      if (lockedByTxId === txId) {
+        lockedByTxId = null;
+        rowLockWaiters.shift()?.();
+      }
+    };
+
+    const poolDb = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+        // Never open a 2nd pooled connection while already inside a request scope on this pool.
+        if (currentTenantScope()?.pool === (poolDb as unknown)) {
+          throw new Error('POOL_EXHAUSTED: attempted to acquire connection 2 while holding connection 1');
+        }
+        const txId = nextTxId++;
+        const tx = {
+          execute: async () => [],
+          update: (table: unknown) => ({
+            set: () => ({
+              where: () => ({
+                returning: async () => {
+                  if (table !== tenantKeyLineage) return [];
+                  await acquireRowLock(txId);
+                  if (budgetUsed >= budgetLimit) return [];
+                  budgetUsed += 1;
+                  return [{ budgetUsed }];
+                },
+              }),
+            }),
+          }),
+          select: () => ({
+            from: () => ({
+              where: () => ({
+                limit: async () => [{ budgetUsed }],
+              }),
+            }),
+          }),
+        };
+        try {
+          return await fn(tx);
+        } finally {
+          releaseRowLock(txId);
+        }
+      },
+    };
+
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.use('*', async (c, next) => {
+      const reqTag = crypto.randomUUID();
+      activeConnsPerRequest.set(reqTag, 0);
+      const origTx = poolDb.transaction;
+      const perReqDb = {
+        transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+          const cur = (activeConnsPerRequest.get(reqTag) ?? 0) + 1;
+          activeConnsPerRequest.set(reqTag, cur);
+          peakConnsPerRequest = Math.max(peakConnsPerRequest, cur);
+          try {
+            return await origTx(fn);
+          } finally {
+            activeConnsPerRequest.set(reqTag, (activeConnsPerRequest.get(reqTag) ?? 1) - 1);
+          }
+        },
+      };
+      c.set('db', perReqDb as never);
+      c.set('services', {
+        tenantKeys: new TenantKeyService(perReqDb as never),
+        requestAuthenticator: {
+          authenticate: async ({ requestId }: { requestId: string }) => ({
+            ok: true as const,
+            tenantSource: 'credential' as const,
+            context: {
+              credentialClass: 'tenant' as const,
+              requestId,
+              principalId: '44444444-4444-4444-8444-444444444444',
+              credentialId: '66666666-6666-4666-8666-666666666666',
+              tenantId,
+              actorRole: 'tenant-admin' as const,
+              scopes: ['tenant:*'],
+              membershipId: '55555555-5555-4555-8555-555555555555',
+              resourceConstraints: {},
+              expiresAt,
+              rateLimit: 100,
+              budget: budgetLimit,
+              delegationDepth: 0,
+              rootKeyId: lineageId,
+              policyVersion: 1,
+              revocationEpoch: 1,
+              tenantKeyLineageId: lineageId,
+            },
+          }),
+          release: () => {},
+        },
+      } as never);
+      await next();
+    });
+
+    app.use('/api/v2/*', tenancyAuthMiddleware);
+    app.use('/api/v2/*', budgetMiddleware);
+    app.use('/api/v2/*', tenancyScopeMiddleware);
+    app.post('/api/v2/instances', async (c) => {
+      rowLockSeenInHandlers.push(lockedByTxId);
+      activeHandlers += 1;
+      peakConcurrentHandlers = Math.max(peakConcurrentHandlers, activeHandlers);
+      if (activeHandlers === 2) {
+        releaseBarrier();
+      }
+      await Promise.race([
+        bothHandlersEntered,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Barrier timeout: handlers serialized on row lock')), 2_000),
+        ),
+      ]);
+      activeHandlers -= 1;
+      return c.json({ ok: true, scopedTenant: currentTenantScope()?.tenantId ?? null }, 201);
+    });
+
+    try {
+      const [r1, r2] = await Promise.all([
+        app.request('/api/v2/instances', { method: 'POST', headers: { 'x-api-key': 'tenant-key' } }),
+        app.request('/api/v2/instances', { method: 'POST', headers: { 'x-api-key': 'tenant-key' } }),
+      ]);
+      expect(r1.status).toBe(201);
+      expect(r2.status).toBe(201);
+      expect(peakConcurrentHandlers).toBe(2);
+      expect(rowLockSeenInHandlers).toEqual([null, null]);
+      expect(peakConnsPerRequest).toBe(1);
+      expect(budgetUsed).toBe(2);
     } finally {
       if (prevFlag === undefined) {
         Reflect.deleteProperty(process.env, 'OMNI_MULTITENANCY_ENABLED');

@@ -433,14 +433,18 @@ export class TenantKeyService {
   /**
    * Atomically reserve 1 mutating/action budget unit for a tenant key lineage.
    *
-   * - When invoked inside an active request tenant scope on the same pool
-   *   (`tenancyMiddleware`), executes directly on the already-open, RLS-stamped
-   *   request transaction so every tenant mutation holds at most ONE pooled
-   *   connection (preventing pool exhaustion / self-deadlock under small pools).
-   *   Downstream `createChildKey` / `revokeKey` calls on the same pool nest via
-   *   SAVEPOINT on that same transaction, so PostgreSQL row locks never deadlock.
-   * - When invoked standalone (outside a request scope) or against a distinct
-   *   pool, opens its own short RLS-stamped `withTenantTransaction`.
+   * - In the production HTTP chain (`tenancyAuthMiddleware` → `budgetMiddleware`
+   *   → `tenancyScopeMiddleware`), no request scope is open yet, so this runs
+   *   in its own short RLS-stamped `withTenantTransaction` that commits and
+   *   releases BOTH its pooled connection and the `tenant_key_lineage` row lock
+   *   in <1ms BEFORE the route handler's request transaction begins. Concurrent
+   *   mutations on the same key therefore enter their handlers simultaneously
+   *   while each request still holds strictly <= 1 pooled connection at any
+   *   instant.
+   * - When invoked directly inside an already-open request tenant scope on the
+   *   same pool, reuses the active scoped transaction so a direct caller cannot
+   *   check out a second pooled connection (and fails closed on cross-tenant
+   *   mismatch).
    */
   async reserveBudgetUnit(actor: TenantAuthContext, budgetLimit: number): Promise<BudgetReservationResult> {
     const limit = Number.isFinite(budgetLimit) ? Math.max(0, Math.floor(budgetLimit)) : 0;

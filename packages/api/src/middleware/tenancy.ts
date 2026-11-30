@@ -48,14 +48,14 @@
  * and credential state.
  */
 
-import type { Context } from 'hono';
+import type { Context, Next } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { matchedRoutes } from 'hono/route';
 import type { AuthContext, TenantAuthContext } from '../tenancy/auth-context';
 import { isMultitenancyEnabled } from '../tenancy/feature-flag';
 import { isTenantAddressableRoute } from '../tenancy/route-ownership';
 import { projectTenantScopes } from '../tenancy/scope-projection';
-import { runInTenantScope, scopedHandle } from '../tenancy/tenant-scope';
+import { currentTenantScope, runInTenantScope, scopedHandle } from '../tenancy/tenant-scope';
 import type { ApiKeyData, AppVariables } from '../types';
 
 /**
@@ -182,14 +182,20 @@ function refuseUnaddressableRoute(c: Context<{ Variables: AppVariables }>): Resp
   );
 }
 
-export const tenancyMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
+async function authenticateAndRun(
+  c: Context<{ Variables: AppVariables }>,
+  runDownstream: () => Promise<void>,
+): Promise<Response | undefined> {
   const secret = presentedSecret(
     (name) => c.req.header(name),
     (name) => c.req.query(name),
   );
   // No credential at all: not our decision. `authMiddleware` returns the 401,
   // with the message it has always returned.
-  if (!secret) return next();
+  if (!secret) {
+    await runDownstream();
+    return undefined;
+  }
 
   // Flag off: the tenant control plane that issues tenant credentials is not
   // mounted (feature-flag.ts / app.ts), so no tenant credential can exist and
@@ -198,10 +204,16 @@ export const tenancyMiddleware = createMiddleware<{ Variables: AppVariables }>(a
   // its pre-G4 behaviour, so legacy traffic stays byte-for-byte legacy. The
   // flag-on path is unchanged: enabling it is what makes tenant credentials
   // possible, and only then is the lookup meaningful.
-  if (!isMultitenancyEnabled()) return next();
+  if (!isMultitenancyEnabled()) {
+    await runDownstream();
+    return undefined;
+  }
 
   const authenticator = c.get('services')?.requestAuthenticator;
-  if (!authenticator) return next();
+  if (!authenticator) {
+    await runDownstream();
+    return undefined;
+  }
 
   // NOT `c.get('requestId')`. That value is caller-controlled — the context
   // middleware honours an inbound `x-request-id` header — and the authenticator
@@ -223,46 +235,122 @@ export const tenancyMiddleware = createMiddleware<{ Variables: AppVariables }>(a
     // Unrecognised, or undeterminable: fall through to the legacy world. These
     // are the only two reasons that are not fatal, and neither can result in a
     // tenant scope being established.
-    if (result.reason === 'not_found' || result.reason === 'auth_plane_error') return next();
+    if (result.reason === 'not_found' || result.reason === 'auth_plane_error') {
+      await runDownstream();
+      return undefined;
+    }
 
     return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid API key' } }, 401);
   }
-
-  const context: AuthContext = result.context;
-  // Platform credentials reach the control plane through `platformAuthMiddleware`
-  // and are never admissible on the tenant data-plane surface (ADR-0005): their
-  // target tenant is route-bound, and no route under this chain binds one.
-  if (context.credentialClass !== 'tenant') {
-    return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid API key' } }, 401);
-  }
-
-  // Ownership gate. Runs BEFORE the context is published and before the tenant
-  // transaction is opened: a refusal must not leave a scoped handle, an audited
-  // context, or an open transaction behind for a route the credential was never
-  // allowed to name.
-  const refusal = refuseUnaddressableRoute(c);
-  if (refusal) return refusal;
-
-  c.set('authContext', context);
-  c.set('tenantSource', result.tenantSource);
-  c.set('apiKey', projectTenantApiKey(context));
 
   try {
-    // The whole remaining chain — authorization, the handler, serialization —
-    // runs inside ONE tenant-stamped transaction.
-    await runInTenantScope(c.get('db'), context, async () => {
-      // Route handlers that reach for the database directly read it from the
-      // Hono context rather than from a service. Rebinding it here means those
-      // handlers are scoped by the same act that scopes the services, instead
-      // of each one having to remember to ask for the transaction — a rule that
-      // would be enforced only by review, and only until someone forgot.
-      // Legacy requests never reach this line, so `db` stays the ambient pool.
-      c.set('db', scopedHandle(c.get('db')));
-      await next();
-    });
+    const context: AuthContext = result.context;
+    // Platform credentials reach the control plane through `platformAuthMiddleware`
+    // and are never admissible on the tenant data-plane surface (ADR-0005): their
+    // target tenant is route-bound, and no route under this chain binds one.
+    if (context.credentialClass !== 'tenant') {
+      return c.json({ error: { code: 'UNAUTHORIZED', message: 'Invalid API key' } }, 401);
+    }
+
+    // Ownership gate. Runs BEFORE the context is published and before the tenant
+    // transaction is opened: a refusal must not leave a scoped handle, an audited
+    // context, or an open transaction behind for a route the credential was never
+    // allowed to name.
+    const refusal = refuseUnaddressableRoute(c);
+    if (refusal) return refusal;
+
+    c.set('authContext', context);
+    c.set('tenantSource', result.tenantSource);
+    c.set('apiKey', projectTenantApiKey(context));
+
+    await runDownstream();
+    return undefined;
   } finally {
     // The authenticator refuses a second construction per request id; releasing
     // here keeps that guard from leaking memory across a long-lived process.
     authenticator.release(authRequestId);
   }
+}
+
+async function enterTenantScope(c: Context<{ Variables: AppVariables }>, next: Next): Promise<void> {
+  const context = c.get('authContext');
+  if (!context || context.credentialClass !== 'tenant') {
+    await next();
+    return;
+  }
+
+  const rawDb = c.get('db');
+  // The whole remaining chain — route handlers and services — runs inside ONE
+  // tenant-stamped transaction.
+  await runInTenantScope(rawDb, context, async () => {
+    // Route handlers that reach for the database directly read it from the
+    // Hono context rather than from a service. Rebinding it here means those
+    // handlers are scoped by the same act that scopes the services, instead
+    // of each one having to remember to ask for the transaction — a rule that
+    // would be enforced only by review, and only until someone forgot.
+    // Legacy requests never reach this line, so `db` stays the ambient pool.
+    c.set('db', scopedHandle(rawDb));
+    try {
+      await next();
+    } finally {
+      c.set('db', rawDb);
+    }
+  });
+}
+
+/**
+ * Run a short middleware-layer DB lookup inside the authenticated tenant's RLS
+ * scope when executing between `tenancyAuthMiddleware` and
+ * `tenancyScopeMiddleware`. No-op for legacy requests or when a tenant scope
+ * is already active.
+ */
+export async function runWithRequestTenantScope<T>(
+  c: Context<{ Variables: AppVariables }>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const context = c.get('authContext');
+  if (!context || context.credentialClass !== 'tenant' || currentTenantScope()) {
+    return fn();
+  }
+  const rawDb = c.get('db');
+  if (!rawDb || typeof rawDb.transaction !== 'function') {
+    return fn();
+  }
+  return runInTenantScope(rawDb, context, async () => {
+    c.set('db', scopedHandle(rawDb));
+    try {
+      return await fn();
+    } finally {
+      c.set('db', rawDb);
+    }
+  });
+}
+
+/**
+ * Phase 1 of the tenancy edge: authenticate tenant credentials against the auth
+ * plane, enforce route ownership, and populate `authContext`/`apiKey` WITHOUT
+ * opening the request-scoped DB transaction yet. Pair with
+ * `tenancyScopeMiddleware` after `budgetMiddleware` so budget reservations
+ * commit and release their row lock + connection before the handler transaction
+ * begins.
+ */
+export const tenancyAuthMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
+  return authenticateAndRun(c, next);
+});
+
+/**
+ * Phase 2 of the tenancy edge: open the single request-scoped tenant-stamped
+ * transaction for the route handler chain. No-op for legacy requests.
+ */
+export const tenancyScopeMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
+  await enterTenantScope(c, next);
+});
+
+/**
+ * Combined tenancy edge (`tenancyAuthMiddleware` + `tenancyScopeMiddleware`).
+ * Retained for callers and test harnesses that do not interleave
+ * `budgetMiddleware` between auth and the request transaction.
+ */
+export const tenancyMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
+  return authenticateAndRun(c, () => enterTenantScope(c, next));
 });

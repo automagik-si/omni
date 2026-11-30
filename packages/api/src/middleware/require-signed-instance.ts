@@ -34,6 +34,7 @@ import { createMiddleware } from 'hono/factory';
 import { safeReadJsonBody } from '../lib/json-body';
 import type { AppVariables } from '../types';
 import { extractLockTargets, readHeaderTargets } from './scope-enforcer';
+import { runWithRequestTenantScope } from './tenancy';
 
 const log = createLogger('api:require-signed-instance');
 
@@ -56,9 +57,10 @@ export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: App
     return next();
   }
 
+  const targetInstance = targets.instance;
   let instance: { id: string; requireGenieSignature: boolean } | null = null;
   try {
-    const row = await services.instances.getById(targets.instance);
+    const row = await runWithRequestTenantScope(c, () => services.instances.getById(targetInstance));
     instance = { id: row.id, requireGenieSignature: row.requireGenieSignature };
   } catch {
     // Unknown instance → defer to the route handler (it will 404). Don't
