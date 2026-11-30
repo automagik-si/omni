@@ -96,3 +96,6 @@ export { markdownToWhatsApp } from './markdown-to-whatsapp';
 // WhatsApp id (nono dígito brasileiro) — também compartilhado pelos dois canais,
 // que precisam chavear o mesmo número igual (#1279).
 export { computeWaid } from './whatsapp-waid';
+
+// Constant-time string comparison for webhook tokens and shared secrets.
+export { timingSafeEqualStrings } from './timing-safe';

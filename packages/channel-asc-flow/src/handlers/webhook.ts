@@ -36,6 +36,7 @@
  */
 
 import type { DedupeCache } from '@omni/channel-sdk';
+import { timingSafeEqualStrings } from '@omni/core';
 
 import { type AscFlowPlugin, TURN_PENDING } from '../plugin';
 import type { AscFlowInboundBody } from '../types';
@@ -265,6 +266,21 @@ function logUnparsedTurn(
   logger.warn('[asc-flow] webhook missing codAtendimento or chatInput', { instanceId });
 }
 
+function isAuthorizedAscFlowWebhook(
+  request: Request,
+  verifyToken: string | undefined,
+  instanceId: string,
+  logger: ReturnType<AscFlowPlugin['getLogger']>,
+): boolean {
+  if (!verifyToken) return true;
+  const supplied = new URL(request.url).searchParams.get('token') ?? request.headers.get('x-webhook-token');
+  if (!supplied || !timingSafeEqualStrings(supplied, verifyToken)) {
+    logger.warn('[asc-flow] webhook token mismatch — rejecting', { instanceId });
+    return false;
+  }
+  return true;
+}
+
 /**
  * Full HTTP entry point used by `plugin.handleWebhook`.
  */
@@ -289,12 +305,8 @@ export async function handleAscFlowWebhookRequest(
   // made the check bypassable by simply not sending it — and this route is
   // mounted auth-exempt, so anyone holding the instance UUID could inject
   // turns (billed agent runs) and drain parked answers.
-  if (verifyToken) {
-    const supplied = new URL(request.url).searchParams.get('token') ?? request.headers.get('x-webhook-token');
-    if (supplied !== verifyToken) {
-      logger.warn('[asc-flow] webhook token mismatch — rejecting', { instanceId });
-      return new Response('Unauthorized', { status: 401 });
-    }
+  if (!isAuthorizedAscFlowWebhook(request, verifyToken, instanceId, logger)) {
+    return new Response('Unauthorized', { status: 401 });
   }
 
   let raw: string;

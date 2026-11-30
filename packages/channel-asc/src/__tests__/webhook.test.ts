@@ -248,23 +248,56 @@ describe('ASC webhook', () => {
       eventBus.published = [];
     });
 
-    it('accepts a POST without a token (ASC does not document echoing the chave)', async () => {
+    it('rejects a POST without a token when webhookVerifyToken is configured (omni-F4)', async () => {
       const res = await plugin.handleWebhook(post(textPayload('wamid.nokey', 'hi')));
-      expect(res.status).toBe(200);
-      expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(1);
+      expect(res.status).toBe(401);
+      expect(eventBus.published).toHaveLength(0);
     });
 
-    it('accepts a POST with the matching ?token=', async () => {
+    it('rejects a POST with an empty ?token= or empty x-webhook-token header (omni-F4)', async () => {
+      const rQuery = await plugin.handleWebhook(post(textPayload('wamid.emptyq', 'hi'), `${WEBHOOK_URL}?token=`));
+      expect(rQuery.status).toBe(401);
+
+      const rHeader = await plugin.handleWebhook(
+        new Request(WEBHOOK_URL, {
+          method: 'POST',
+          body: JSON.stringify(textPayload('wamid.emptyh', 'hi')),
+          headers: { 'content-type': 'application/json', 'x-webhook-token': '' },
+        }),
+      );
+      expect(rHeader.status).toBe(401);
+      expect(eventBus.published).toHaveLength(0);
+    });
+
+    it('accepts a POST with the matching ?token= or x-webhook-token header', async () => {
       const res = await plugin.handleWebhook(
         post(textPayload('wamid.goodkey', 'hi'), `${WEBHOOK_URL}?token=${VERIFY_TOKEN}`),
       );
       expect(res.status).toBe(200);
       expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(1);
+
+      const resHeader = await plugin.handleWebhook(
+        new Request(WEBHOOK_URL, {
+          method: 'POST',
+          body: JSON.stringify(textPayload('wamid.goodheader', 'hi')),
+          headers: { 'content-type': 'application/json', 'x-webhook-token': VERIFY_TOKEN },
+        }),
+      );
+      expect(resHeader.status).toBe(200);
+      expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(2);
     });
 
-    it('rejects a POST with a mismatching token', async () => {
-      const res = await plugin.handleWebhook(post(textPayload('wamid.badkey', 'hi'), `${WEBHOOK_URL}?token=wrong`));
-      expect(res.status).toBe(401);
+    it('rejects a POST with a mismatching token (same-length and different-length) (omni-F8)', async () => {
+      const sameLenMismatch = `${VERIFY_TOKEN.slice(0, -1)}X`;
+      const r1 = await plugin.handleWebhook(
+        post(textPayload('wamid.badlen1', 'hi'), `${WEBHOOK_URL}?token=${sameLenMismatch}`),
+      );
+      expect(r1.status).toBe(401);
+
+      const r2 = await plugin.handleWebhook(
+        post(textPayload('wamid.badlen2', 'hi'), `${WEBHOOK_URL}?token=${VERIFY_TOKEN}-extra`),
+      );
+      expect(r2.status).toBe(401);
       expect(eventBus.published).toHaveLength(0);
     });
   });
