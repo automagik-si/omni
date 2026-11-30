@@ -1410,6 +1410,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
         maxRetries: 3,
         retryDelayMs: 1000,
         startFrom: 'first',
+        ackWaitMs: 15 * 60_000,
         concurrency: 1, // serial (#1200): a message row must exist before edits/deletes/receipts for it apply
       },
     );
@@ -1528,6 +1529,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
         maxRetries: 3,
         retryDelayMs: 1000,
         startFrom: 'first',
+        ackWaitMs: 15 * 60_000,
         concurrency: 1, // serial (#1200): sent-message row must exist before its edits/receipts apply
       },
     );
