@@ -7,10 +7,12 @@
  * forged header lets a client pick its own bucket or evict a victim's.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Hono } from 'hono';
+import { TenantKeyService } from '../../services/tenant-keys';
+import type { TenantAuthContext } from '../../tenancy/auth-context';
 import type { AppVariables } from '../../types';
-import { rateLimitMiddleware, resolveClientIp } from '../rate-limit';
+import { budgetMiddleware, rateLimitMiddleware, resolveClientIp } from '../rate-limit';
 
 describe('resolveClientIp', () => {
   test('single-value (overwrite-style) header is used as-is', () => {
@@ -302,82 +304,367 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
     expect(msgBlocked.headers.get('X-RateLimit-Remaining')).toBe('0');
   });
 
-  test('createApp enforces cumulative tenant key budget and fails closed with 402 BUDGET_EXCEEDED', async () => {
+  test('createApp enforces durable cumulative tenant key budget on mutations, exempts reads, and survives restarts', async () => {
     process.env.OMNI_MULTITENANCY_ENABLED = 'true';
     const { createApp } = await import('../../app');
-    const fakeDb = {
-      transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute: async () => [] }),
-    } as never;
-    const { app, services } = createApp(fakeDb, null, null, null);
-    (services.audit as unknown as { log: () => Promise<void> }).log = async () => {};
-    (services.turns as unknown as { getOpenByApiKey: () => Promise<null> }).getOpenByApiKey = async () => null;
 
+    // Shared durable store backing two separate createApp() instances (simulates API restart / multi-process)
+    const durableUsage = new Map<string, number>();
     const lineageBudget2 = `lin-${crypto.randomUUID()}`;
     const lineageBudget0 = `lin-${crypto.randomUUID()}`;
+    const lineageFailing = `lin-${crypto.randomUUID()}`;
+    let createCalls = 0;
     let listCalls = 0;
 
-    (services.instances as unknown as { list: () => Promise<unknown> }).list = async () => {
-      listCalls++;
-      return { items: [], hasMore: false, cursor: undefined };
-    };
-    (
-      services.requestAuthenticator as unknown as {
-        authenticate: (input: { secret: string; requestId: string }) => Promise<unknown>;
-        release: () => void;
-      }
-    ).authenticate = async ({ secret, requestId }) => {
-      const isZero = secret === 'tenant-zero-budget';
-      const lineageId = isZero ? lineageBudget0 : lineageBudget2;
-      return {
-        ok: true,
-        tenantSource: 'credential',
-        context: {
-          credentialClass: 'tenant',
-          requestId,
-          principalId: 'p-1',
-          credentialId: `cred-${lineageId}`,
-          tenantId: '11111111-1111-4111-8111-111111111111',
-          tenantSlug: 'tenant-a',
-          actorRole: 'tenant-admin',
-          scopes: ['tenant:read'],
-          membershipId: 'm-1',
-          resourceConstraints: {},
-          expiresAt: null,
-          rateLimit: null,
-          budget: isZero ? 0 : 2,
-          delegationDepth: 0,
-          rootKeyId: lineageId,
-          policyVersion: 1,
-          revocationEpoch: 1,
-          tenantKeyLineageId: lineageId,
-        },
+    function buildTestApp() {
+      const txStub = {
+        execute: async () => [],
+        insert: () => ({ values: async () => [] }),
       };
-    };
+      const fakeDb = {
+        transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(txStub),
+        insert: () => ({ values: async () => [] }),
+      } as never;
+      const { app, services } = createApp(fakeDb, null, null, null);
+      (services.audit as unknown as { log: () => Promise<void> }).log = async () => {};
+      (services.turns as unknown as { getOpenByApiKey: () => Promise<null> }).getOpenByApiKey = async () => null;
+      (services.instances as unknown as { list: () => Promise<unknown>; create: () => Promise<unknown> }).list =
+        async () => {
+          listCalls++;
+          return { items: [], hasMore: false, cursor: undefined };
+        };
+      (services.instances as unknown as { create: () => Promise<unknown> }).create = async () => {
+        createCalls++;
+        return {
+          id: '22222222-2222-4222-8222-222222222222',
+          name: 'created',
+          channel: 'whatsapp-baileys',
+          isActive: true,
+        };
+      };
+      (
+        services.tenantKeys as unknown as {
+          reserveBudgetUnit: (
+            actor: TenantAuthContext,
+            limit: number,
+          ) => Promise<{ allowed: boolean; used: number; limit: number }>;
+          getBudgetUsed: (actor: TenantAuthContext) => Promise<number | null>;
+        }
+      ).reserveBudgetUnit = async (actor, limit) => {
+        if (actor.tenantKeyLineageId === lineageFailing) {
+          throw new Error('database unavailable');
+        }
+        const current = durableUsage.get(actor.tenantKeyLineageId) ?? 0;
+        if (current >= limit) {
+          return { allowed: false, used: current, limit };
+        }
+        const next = current + 1;
+        durableUsage.set(actor.tenantKeyLineageId, next);
+        return { allowed: true, used: next, limit };
+      };
+      (
+        services.tenantKeys as unknown as {
+          getBudgetUsed: (actor: TenantAuthContext) => Promise<number | null>;
+        }
+      ).getBudgetUsed = async (actor) => durableUsage.get(actor.tenantKeyLineageId) ?? 0;
 
-    const r1 = await app.request('/api/v2/instances', { headers: { 'x-api-key': 'tenant-budget-2' } });
-    expect(r1.status).toBe(200);
+      (
+        services.requestAuthenticator as unknown as {
+          authenticate: (input: { secret: string; requestId: string }) => Promise<unknown>;
+          release: () => void;
+        }
+      ).authenticate = async ({ secret, requestId }) => {
+        const isZero = secret === 'tenant-zero-budget';
+        const isFailing = secret === 'tenant-db-fail';
+        const lineageId = isZero ? lineageBudget0 : isFailing ? lineageFailing : lineageBudget2;
+        return {
+          ok: true,
+          tenantSource: 'credential',
+          context: {
+            credentialClass: 'tenant',
+            requestId,
+            principalId: 'p-1',
+            credentialId: `cred-${lineageId}`,
+            tenantId: '11111111-1111-4111-8111-111111111111',
+            tenantSlug: 'tenant-a',
+            actorRole: 'tenant-admin',
+            scopes: ['tenant:*'],
+            membershipId: 'm-1',
+            resourceConstraints: {},
+            expiresAt: null,
+            rateLimit: null,
+            budget: isZero ? 0 : 2,
+            delegationDepth: 0,
+            rootKeyId: lineageId,
+            policyVersion: 1,
+            revocationEpoch: 1,
+            tenantKeyLineageId: lineageId,
+          },
+        };
+      };
+      return app;
+    }
+
+    const appProcess1 = buildTestApp();
+    const postInstance = (app: typeof appProcess1, key: string) =>
+      app.request('/api/v2/instances', {
+        method: 'POST',
+        headers: { 'x-api-key': key, 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'test-inst', channel: 'whatsapp-baileys' }),
+      });
+
+    // Safe read requests (GET) and read-only /auth/validate do NOT consume budget
+    for (let i = 0; i < 5; i++) {
+      const readRes = await appProcess1.request('/api/v2/instances', { headers: { 'x-api-key': 'tenant-budget-2' } });
+      expect(readRes.status).toBe(200);
+    }
+    const validateRes = await appProcess1.request('/api/v2/auth/validate', {
+      method: 'POST',
+      headers: { 'x-api-key': 'tenant-budget-2' },
+    });
+    expect(validateRes.status).toBe(200);
+    expect(listCalls).toBe(5);
+    expect(durableUsage.get(lineageBudget2) ?? 0).toBe(0);
+
+    // Mutating request #1 on process 1 consumes unit 1/2
+    const r1 = await postInstance(appProcess1, 'tenant-budget-2');
+    expect(r1.status).toBe(201);
     expect(r1.headers.get('X-Budget-Limit')).toBe('2');
     expect(r1.headers.get('X-Budget-Remaining')).toBe('1');
 
-    const r2 = await app.request('/api/v2/instances', { headers: { 'x-api-key': 'tenant-budget-2' } });
-    expect(r2.status).toBe(200);
+    // Simulate API restart (brand new createApp instance reading the same durable store)
+    const appProcess2 = buildTestApp();
+
+    // Mutating request #2 on process 2 consumes unit 2/2
+    const r2 = await postInstance(appProcess2, 'tenant-budget-2');
+    expect(r2.status).toBe(201);
     expect(r2.headers.get('X-Budget-Limit')).toBe('2');
     expect(r2.headers.get('X-Budget-Remaining')).toBe('0');
 
-    const callsBeforeBlocked = listCalls;
-    const r3 = await app.request('/api/v2/instances', { headers: { 'x-api-key': 'tenant-budget-2' } });
+    // Mutating request #3 on process 2 fails closed with 402 BUDGET_EXCEEDED
+    const callsBeforeBlocked = createCalls;
+    const r3 = await postInstance(appProcess2, 'tenant-budget-2');
     expect(r3.status).toBe(402);
     expect(r3.headers.get('X-Budget-Limit')).toBe('2');
     expect(r3.headers.get('X-Budget-Remaining')).toBe('0');
     const body3 = (await r3.json()) as { error: { code: string } };
     expect(body3.error.code).toBe('BUDGET_EXCEEDED');
-    expect(listCalls).toBe(callsBeforeBlocked);
+    expect(createCalls).toBe(callsBeforeBlocked);
 
-    // budget <= 0 fails closed immediately on request 1
-    const rZero = await app.request('/api/v2/instances', { headers: { 'x-api-key': 'tenant-zero-budget' } });
+    // Ordinary GET reads STILL succeed even after mutating budget is exhausted
+    const readAfterExhausted = await appProcess2.request('/api/v2/instances', {
+      headers: { 'x-api-key': 'tenant-budget-2' },
+    });
+    expect(readAfterExhausted.status).toBe(200);
+
+    // budget <= 0 fails closed immediately on mutating request 1
+    const rZero = await postInstance(appProcess2, 'tenant-zero-budget');
     expect(rZero.status).toBe(402);
     expect(rZero.headers.get('X-Budget-Limit')).toBe('0');
     expect(rZero.headers.get('X-Budget-Remaining')).toBe('0');
-    expect(listCalls).toBe(callsBeforeBlocked);
+    expect(createCalls).toBe(callsBeforeBlocked);
+
+    // DB/reservation failure fails closed (503) WITHOUT admitting the request
+    const rDbFail = await postInstance(appProcess2, 'tenant-db-fail');
+    expect(rDbFail.status).toBe(503);
+    const bodyDbFail = (await rDbFail.json()) as { error: { code: string } };
+    expect(bodyDbFail.error.code).toBe('BUDGET_CHECK_FAILED');
+    expect(createCalls).toBe(callsBeforeBlocked);
+  });
+
+  test('budgetMiddleware reports live X-Budget-Remaining after concurrent reservations', async () => {
+    let used = 0;
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let resumeFirst!: () => void;
+    const holdFirst = new Promise<void>((resolve) => {
+      resumeFirst = resolve;
+    });
+
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.use('*', async (c, next) => {
+      c.set('authContext', {
+        credentialClass: 'tenant',
+        requestId: crypto.randomUUID(),
+        principalId: 'p-1',
+        credentialId: 'cred-1',
+        tenantId: '11111111-1111-4111-8111-111111111111',
+        actorRole: 'tenant-admin',
+        scopes: ['tenant:*'],
+        membershipId: 'm-1',
+        resourceConstraints: {},
+        expiresAt: null,
+        rateLimit: null,
+        budget: 2,
+        delegationDepth: 0,
+        rootKeyId: 'lin-concurrent',
+        policyVersion: 1,
+        revocationEpoch: 1,
+        tenantKeyLineageId: 'lin-concurrent',
+      });
+      c.set('services', {
+        tenantKeys: {
+          reserveBudgetUnit: async (_actor: TenantAuthContext, limit: number) => {
+            if (used >= limit) return { allowed: false, used, limit };
+            used += 1;
+            return { allowed: true, used, limit };
+          },
+          getBudgetUsed: async () => used,
+        },
+      } as never);
+      await next();
+    });
+    app.use('*', budgetMiddleware);
+    app.post('/action/:slot', async (c) => {
+      if (c.req.param('slot') === 'a') {
+        releaseFirst();
+        await holdFirst;
+      }
+      return c.json({ ok: true });
+    });
+
+    const reqA = app.request('/action/a', { method: 'POST' });
+    await firstEntered;
+    const resB = await app.request('/action/b', { method: 'POST' });
+    expect(resB.status).toBe(200);
+    expect(resB.headers.get('X-Budget-Remaining')).toBe('0');
+
+    resumeFirst();
+    const resA = await reqA;
+    expect(resA.status).toBe(200);
+    // Request A must reflect B's concurrent reservation (0 remaining, not stale 1)
+    expect(resA.headers.get('X-Budget-Remaining')).toBe('0');
+
+    const resC = await app.request('/action/c', { method: 'POST' });
+    expect(resC.status).toBe(402);
+  });
+
+  test('rateLimitMiddleware does not publish an expired window after a slow handler finishes past resetAt', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => fakeNow);
+
+    let enteredSlow!: () => void;
+    const slowReady = new Promise<void>((resolve) => {
+      enteredSlow = resolve;
+    });
+    let releaseSlow!: () => void;
+    const holdSlow = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+
+    const keyId = `slow-window-${crypto.randomUUID()}`;
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.use('*', async (c, next) => {
+      c.set('apiKey', {
+        id: keyId,
+        name: 'slow-test',
+        scopes: ['*'],
+        instanceIds: null,
+        expiresAt: null,
+        rateLimit: 5,
+      });
+      await next();
+    });
+    app.use('*', rateLimitMiddleware);
+    app.post('/slow', async (c) => {
+      enteredSlow();
+      await holdSlow;
+      return c.json({ ok: true });
+    });
+    app.post('/fast', (c) => c.json({ ok: true }));
+
+    try {
+      const slowReq = app.request('/slow', { method: 'POST' });
+      await slowReady;
+
+      // Advance clock past the 60s window reset and open a fresh window with /fast
+      const oldResetSec = Math.ceil((fakeNow + 60_000) / 1000);
+      fakeNow += 65_000;
+      const newResetSec = Math.ceil((fakeNow + 60_000) / 1000);
+
+      const fastRes = await app.request('/fast', { method: 'POST' });
+      expect(fastRes.status).toBe(200);
+      expect(fastRes.headers.get('X-RateLimit-Reset')).toBe(String(newResetSec));
+      expect(fastRes.headers.get('X-RateLimit-Remaining')).toBe('4');
+
+      // Now let the slow request finish: it must publish the active window (not oldResetSec)
+      // and must NOT increment the new window's counter.
+      releaseSlow();
+      const slowRes = await slowReq;
+      expect(slowRes.status).toBe(200);
+      expect(slowRes.headers.get('X-RateLimit-Reset')).toBe(String(newResetSec));
+      expect(slowRes.headers.get('X-RateLimit-Reset')).not.toBe(String(oldResetSec));
+      expect(slowRes.headers.get('X-RateLimit-Remaining')).toBe('4');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  test('TenantKeyService.reserveBudgetUnit atomically enforces budget_used < limit and getBudgetUsed reads latest count', async () => {
+    let budgetUsed = 0;
+    const budgetLimit = 2;
+    const executedStatements: unknown[] = [];
+
+    const mockDb = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+        const tx = {
+          execute: async (stmt: unknown) => {
+            executedStatements.push(stmt);
+            return [];
+          },
+          update: () => ({
+            set: () => ({
+              where: () => ({
+                returning: async () => {
+                  if (budgetUsed < budgetLimit) {
+                    budgetUsed += 1;
+                    return [{ budgetUsed }];
+                  }
+                  return [];
+                },
+              }),
+            }),
+          }),
+          select: () => ({
+            from: () => ({
+              where: () => ({
+                limit: async () => [{ budgetUsed }],
+              }),
+            }),
+          }),
+        };
+        return fn(tx);
+      },
+    };
+
+    const svc = new TenantKeyService(mockDb as never);
+    const actor: TenantAuthContext = {
+      credentialClass: 'tenant',
+      requestId: 'req-1',
+      principalId: 'p-1',
+      credentialId: 'c-1',
+      tenantId: '11111111-1111-4111-8111-111111111111',
+      actorRole: 'tenant-admin',
+      scopes: ['tenant:*'],
+      membershipId: 'm-1',
+      resourceConstraints: {},
+      expiresAt: null,
+      rateLimit: null,
+      budget: 2,
+      delegationDepth: 0,
+      rootKeyId: 'lin-1',
+      policyVersion: 1,
+      revocationEpoch: 1,
+      tenantKeyLineageId: 'lin-1',
+    };
+
+    expect(await svc.reserveBudgetUnit(actor, 2)).toEqual({ allowed: true, used: 1, limit: 2 });
+    expect(await svc.getBudgetUsed(actor)).toBe(1);
+    expect(await svc.reserveBudgetUnit(actor, 2)).toEqual({ allowed: true, used: 2, limit: 2 });
+    expect(await svc.reserveBudgetUnit(actor, 2)).toEqual({ allowed: false, used: 2, limit: 2 });
+    // Confirms each operation opened an RLS-stamped tenant transaction (`set_config`)
+    expect(executedStatements.length).toBe(4);
   });
 });

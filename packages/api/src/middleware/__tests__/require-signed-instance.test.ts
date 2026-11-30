@@ -27,8 +27,12 @@ interface FakeInstance {
 function mountWithStub(opts: {
   instance?: FakeInstance | null;
   signedBy?: string;
+  /** Dynamic per-request signedBy resolver (overrides static signedBy when provided). */
+  getSignedBy?: (req: Request) => string | undefined;
   /** Throw on getById to simulate "instance not found". */
   notFound?: boolean;
+  /** Optional callback invoked when the downstream PATCH handler actually executes. */
+  onPatch?: (body: Record<string, unknown>) => void;
 }): Hono<{ Variables: AppVariables }> {
   const app = new Hono<{ Variables: AppVariables }>();
   app.use('*', async (c, next) => {
@@ -36,12 +40,13 @@ function mountWithStub(opts: {
       instances: {
         getById: async (id: string) => {
           if (opts.notFound) throw new Error('not found');
-          if (opts.instance && opts.instance.id === id) return opts.instance;
+          if (opts.instance && opts.instance.id === id) return { ...opts.instance };
           throw new Error('not found');
         },
       },
     } as never);
-    if (opts.signedBy) c.set('signedBy', opts.signedBy);
+    const resolvedSignedBy = opts.getSignedBy ? opts.getSignedBy(c.req.raw) : opts.signedBy;
+    if (resolvedSignedBy) c.set('signedBy', resolvedSignedBy);
     c.set('apiKey', {
       id: 'k1',
       name: 'test',
@@ -52,8 +57,17 @@ function mountWithStub(opts: {
     await next();
   });
   app.use('*', requireSignedInstanceMiddleware);
-  app.get('/api/v2/instances/:id', (c) => c.json({ ok: true }));
-  app.patch('/api/v2/instances/:id', async (c) => c.json({ ok: true, patched: await c.req.json() }));
+  app.get('/api/v2/instances/:id', (c) =>
+    c.json({ ok: true, requireGenieSignature: opts.instance?.requireGenieSignature }),
+  );
+  app.patch('/api/v2/instances/:id', async (c) => {
+    const body = (await c.req.json()) as Record<string, unknown>;
+    if (opts.instance && typeof body.requireGenieSignature === 'boolean') {
+      opts.instance.requireGenieSignature = body.requireGenieSignature;
+    }
+    opts.onPatch?.(body);
+    return c.json({ ok: true, patched: body, requireGenieSignature: opts.instance?.requireGenieSignature });
+  });
   app.post('/api/v2/messages/send', async (c) => c.json({ ok: true }));
   app.get('/api/v2/agents', (c) => c.json({ ok: true }));
   return app;
@@ -166,9 +180,15 @@ describe('require-signed-instance — defensive fallbacks', () => {
 });
 
 describe('require-signed-instance — unsigned PATCH unlock matrix rejected (omni-F3)', () => {
-  test('unsigned PATCH { requireGenieSignature: false } on locked instance → 401 GENIE_SIGNATURE_REQUIRED', async () => {
+  test('unsigned PATCH { requireGenieSignature: false } on locked instance leaves flag locked on re-read until signed PATCH unlocks it', async () => {
+    const instanceState: FakeInstance = { id: 'i1', requireGenieSignature: true };
+    let patchHandlerCalls = 0;
     const lockedApp = mountWithStub({
-      instance: { id: 'i1', requireGenieSignature: true },
+      instance: instanceState,
+      getSignedBy: (req) => req.headers.get('x-test-signed-by') ?? undefined,
+      onPatch: () => {
+        patchHandlerCalls += 1;
+      },
     });
     const res = await patchJson(lockedApp, '/api/v2/instances/i1', { requireGenieSignature: false });
     expect(res.status).toBe(401);
@@ -177,6 +197,13 @@ describe('require-signed-instance — unsigned PATCH unlock matrix rejected (omn
     expect(body.error.instance).toBe('i1');
     expect(body.error.message).toContain('omni trust handshake');
     expect(body.error.message).not.toContain('always allowed via bearer');
+
+    // Downstream handler MUST NOT have run and stored flag MUST still be true on re-read
+    expect(patchHandlerCalls).toBe(0);
+    expect(instanceState.requireGenieSignature).toBe(true);
+    const followUpGet = await lockedApp.request('/api/v2/instances/i1');
+    expect(followUpGet.status).toBe(401);
+
     for (const payload of [
       { requireGenieSignature: false, name: 'sneaky' },
       { requireGenieSignature: true },
@@ -209,6 +236,23 @@ describe('require-signed-instance — unsigned PATCH unlock matrix rejected (omn
     expect(res.headers.get('content-type')).toContain('application/json');
     expect(mergeRes.headers.get('content-type')).toContain('application/json');
     expect(rootRes.headers.get('content-type')).toContain('application/json');
+    expect(patchHandlerCalls).toBe(0);
+    expect(instanceState.requireGenieSignature).toBe(true);
+
+    // Only a signed PATCH can actually unlock the instance and update persisted state
+    const signedUnlock = await lockedApp.request('/api/v2/instances/i1', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-signed-by': 'host-uuid' },
+      body: JSON.stringify({ requireGenieSignature: false }),
+    });
+    expect(signedUnlock.status).toBe(200);
+    expect(patchHandlerCalls).toBe(1);
+    expect(instanceState.requireGenieSignature).toBe(false);
+
+    // Re-read after signed unlock now admits bearer-only request
+    const unlockedGet = await lockedApp.request('/api/v2/instances/i1');
+    expect(unlockedGet.status).toBe(200);
+    expect(await unlockedGet.json()).toEqual({ ok: true, requireGenieSignature: false });
   });
 
   test('unsigned PATCH with application/merge-patch+json unlock body → 401', async () => {

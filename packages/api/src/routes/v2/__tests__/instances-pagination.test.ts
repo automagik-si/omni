@@ -6,7 +6,7 @@
 
 import { describe, expect, mock, test } from 'bun:test';
 import { Hono } from 'hono';
-import { PersonService } from '../../../services/persons';
+import { PersonService, decodeIdentityCursor, encodeIdentityCursor } from '../../../services/persons';
 import type { AppVariables } from '../../../types';
 import { instancesRoutes } from '../instances';
 
@@ -278,7 +278,46 @@ describe('omni-F7: GET /instances/:id/groups and /contacts cursor pagination', (
     expect(fetchContactsCalls).toHaveLength(2);
   });
 
-  test('GET /instances/:id/contacts forwards ISO cursor to DB fallback and rejects invalid DB cursor', async () => {
+  test('empty cursor (?cursor=) is treated as first page on groups, plugin contacts, and DB fallback contacts', async () => {
+    const groups = [1, 2, 3].map((i) => ({ externalId: `g-${i}`, name: `Group ${i}` }));
+    const contacts = [1, 2, 3].map((i) => ({ platformUserId: `u-${i}`, name: `User ${i}`, isGroup: false }));
+
+    const { app: groupsApp } = mountInstancesApp({ groups });
+    const gRes = await groupsApp.request(`/instances/${INSTANCE_ID}/groups?limit=2&cursor=`);
+    expect(gRes.status).toBe(200);
+    const gBody = (await gRes.json()) as { items: Array<{ externalId: string }>; meta: { hasMore: boolean } };
+    expect(gBody.items.map((g) => g.externalId)).toEqual(['g-1', 'g-2']);
+    expect(gBody.meta.hasMore).toBe(true);
+
+    const { app: contactsApp } = mountInstancesApp({ contacts });
+    const cRes = await contactsApp.request(`/instances/${INSTANCE_ID}/contacts?limit=2&cursor=`);
+    expect(cRes.status).toBe(200);
+    const cBody = (await cRes.json()) as { items: Array<{ platformUserId: string }>; meta: { hasMore: boolean } };
+    expect(cBody.items.map((c) => c.platformUserId)).toEqual(['u-1', 'u-2']);
+    expect(cBody.meta.hasMore).toBe(true);
+
+    const { app: fallbackApp, listIdentitiesCalls } = mountInstancesApp({
+      contacts: [],
+      identitiesPage: {
+        items: [
+          {
+            platformUserId: '5511999999999@s.whatsapp.net',
+            platformUsername: 'Ana',
+            profilePicUrl: null,
+            profileData: {},
+          },
+        ],
+        hasMore: false,
+        cursor: undefined,
+      },
+    });
+    const fRes = await fallbackApp.request(`/instances/${INSTANCE_ID}/contacts?limit=2&cursor=`);
+    expect(fRes.status).toBe(200);
+    expect(listIdentitiesCalls).toEqual([{ instanceId: INSTANCE_ID, options: { limit: 2, cursor: undefined } }]);
+  });
+
+  test('GET /instances/:id/contacts forwards composite or ISO cursor to DB fallback and rejects invalid DB cursor', async () => {
+    const compositeCursor = encodeIdentityCursor(new Date('2026-11-20T10:00:00.000Z'), 'id-2');
     const isoCursor = '2026-11-20T10:00:00.000Z';
     const { app, listIdentitiesCalls } = mountInstancesApp({
       contacts: [],
@@ -296,44 +335,94 @@ describe('omni-F7: GET /instances/:id/groups and /contacts cursor pagination', (
       },
     });
 
-    const ok = await app.request(`/instances/${INSTANCE_ID}/contacts?limit=2&cursor=${encodeURIComponent(isoCursor)}`);
-    expect(ok.status).toBe(200);
-    expect(listIdentitiesCalls).toEqual([{ instanceId: INSTANCE_ID, options: { limit: 2, cursor: isoCursor } }]);
-    const okBody = (await ok.json()) as { meta: { hasMore: boolean; cursor?: string } };
+    const okComposite = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?limit=2&cursor=${encodeURIComponent(compositeCursor)}`,
+    );
+    expect(okComposite.status).toBe(200);
+
+    const okIso = await app.request(
+      `/instances/${INSTANCE_ID}/contacts?limit=2&cursor=${encodeURIComponent(isoCursor)}`,
+    );
+    expect(okIso.status).toBe(200);
+    expect(listIdentitiesCalls).toEqual([
+      { instanceId: INSTANCE_ID, options: { limit: 2, cursor: compositeCursor } },
+      { instanceId: INSTANCE_ID, options: { limit: 2, cursor: isoCursor } },
+    ]);
+    const okBody = (await okIso.json()) as { meta: { hasMore: boolean; cursor?: string } };
     expect(okBody.meta.hasMore).toBe(false);
     expect(okBody.meta.cursor).toBeUndefined();
 
-    const bad = await app.request(`/instances/${INSTANCE_ID}/contacts?limit=2&cursor=not-an-iso-date`);
+    const bad = await app.request(`/instances/${INSTANCE_ID}/contacts?limit=2&cursor=not-a-valid-cursor`);
     expect(bad.status).toBe(400);
     const badBody = (await bad.json()) as { error: { code: string } };
     expect(badBody.error.code).toBe('INVALID_CURSOR');
-    expect(listIdentitiesCalls).toHaveLength(1);
+    expect(listIdentitiesCalls).toHaveLength(2);
   });
 
-  test('PersonService.listIdentitiesByInstance returns cursor only when hasMore is true', async () => {
-    const rows = [
-      { id: '1', createdAt: new Date('2026-11-20T12:00:00.000Z') },
-      { id: '2', createdAt: new Date('2026-11-20T11:00:00.000Z') },
+  test('PersonService.listIdentitiesByInstance emits composite (createdAt, id) cursor and never skips equal timestamps', async () => {
+    const sameTs = new Date('2026-11-20T12:00:00.000Z');
+    const allRows = [
+      { id: 'id-c', createdAt: sameTs },
+      { id: 'id-b', createdAt: sameTs },
+      { id: 'id-a', createdAt: sameTs },
     ];
+
+    // Simulate PostgreSQL ORDER BY created_at DESC, id DESC with composite cursor predicate
+    let capturedOrderByArgs: unknown[] = [];
+    let capturedWhereSql = '';
+    const { PgDialect } = await import('drizzle-orm/pg-core');
+    const dialect = new PgDialect();
+
     const db = {
       select: () => ({
         from: () => ({
-          where: () => ({
-            orderBy: () => ({
-              limit: async () => [...rows],
-            }),
-          }),
+          where: (cond: unknown) => {
+            if (cond) {
+              capturedWhereSql = dialect.sqlToQuery(cond as never).sql;
+            }
+            return {
+              orderBy: (...orderArgs: unknown[]) => {
+                capturedOrderByArgs = orderArgs;
+                return {
+                  limit: async (lim: number) => {
+                    // Decode the last cursor via captured params if present
+                    const params = cond ? dialect.sqlToQuery(cond as never).params : [];
+                    let filtered = [...allRows];
+                    if (params.length >= 4) {
+                      const cursorDate = new Date(params[1] as string | Date);
+                      const cursorId = params[3] as string;
+                      filtered = filtered.filter(
+                        (r) =>
+                          r.createdAt.getTime() < cursorDate.getTime() ||
+                          (r.createdAt.getTime() === cursorDate.getTime() && r.id < cursorId),
+                      );
+                    }
+                    return filtered.slice(0, lim);
+                  },
+                };
+              },
+            };
+          },
         }),
       }),
     } as unknown as ConstructorParameters<typeof PersonService>[0];
 
     const personService = new PersonService(db, null);
-    const finalPage = await personService.listIdentitiesByInstance(INSTANCE_ID, { limit: 2 });
-    expect(finalPage.hasMore).toBe(false);
-    expect(finalPage.cursor).toBeUndefined();
 
-    const hasMorePage = await personService.listIdentitiesByInstance(INSTANCE_ID, { limit: 1 });
-    expect(hasMorePage.hasMore).toBe(true);
-    expect(hasMorePage.cursor).toBe('2026-11-20T12:00:00.000Z');
+    // Page 1 (limit=2): returns id-c, id-b and composite cursor pointing at (sameTs, 'id-b')
+    const page1 = await personService.listIdentitiesByInstance(INSTANCE_ID, { limit: 2 });
+    expect(page1.items.map((r) => r.id)).toEqual(['id-c', 'id-b']);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.cursor).toBeDefined();
+    expect(capturedOrderByArgs).toHaveLength(2);
+    expect(decodeIdentityCursor(page1.cursor as string)).toEqual({ createdAt: sameTs, id: 'id-b' });
+
+    // Page 2 (limit=2, cursor=page1.cursor): returns remaining equal-timestamp row 'id-a', clears cursor
+    const page2 = await personService.listIdentitiesByInstance(INSTANCE_ID, { limit: 2, cursor: page1.cursor });
+    expect(page2.items.map((r) => r.id)).toEqual(['id-a']);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.cursor).toBeUndefined();
+    expect(capturedWhereSql).toContain('"created_at" <');
+    expect(capturedWhereSql).toContain('"id" <');
   });
 });

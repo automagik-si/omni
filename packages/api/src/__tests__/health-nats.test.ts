@@ -82,19 +82,34 @@ describe('GET /health NATS check', () => {
     expect(body.checks.nats.details).toEqual({ connected: false, reason: 'Not configured' });
   });
 
-  test('reports 503 degraded when NATS fails to connect at boot and clears on next clean boot (omni-F6)', async () => {
-    const { clearNatsBootFailed, connectNatsAtBoot, hasNatsBootFailed } = await import('../nats-state');
+  test('connectToNats in index.ts marks boot failure so createApp /api/v2/health reports 503 degraded and recovers on clean boot (omni-F6)', async () => {
+    const { clearNatsBootFailed, hasNatsBootFailed } = await import('../nats-state');
+    const { connectToNats } = await import('../index');
+    const { createApp: createRealApp } = await import('../app');
+
     clearNatsBootFailedHook = clearNatsBootFailed;
     clearNatsBootFailed();
 
-    const failedBus = await connectNatsAtBoot(async () => {
-      throw new Error('ECONNREFUSED nats://user:secret@localhost:4222');
+    const fakeDb = {
+      execute: async () => [],
+      select: () => {
+        throw new Error('instance stats not available in tests');
+      },
+    } as unknown as AppVariables['db'];
+
+    // Exercise the actual `connectToNats` boot wiring in `packages/api/src/index.ts`
+    const failedBus = await connectToNats(fakeDb, {
+      connectBus: async () => {
+        throw new Error('ECONNREFUSED nats://user:secret@localhost:4222');
+      },
+      setupListeners: async () => {},
     });
     expect(failedBus).toBeNull();
     expect(hasNatsBootFailed()).toBe(true);
 
-    const app = createApp(null);
-    const failedRes = await app.request('/health');
+    // Mount through the real `createApp` health route wiring
+    const { app: failedApp } = createRealApp(fakeDb, failedBus, null, null);
+    const failedRes = await failedApp.request('/api/v2/health');
     expect(failedRes.status).toBe(503);
     const failedBody = (await failedRes.json()) as HealthResponse;
     expect(failedBody.status).toBe('degraded');
@@ -103,12 +118,16 @@ describe('GET /health NATS check', () => {
     expect(failedBody.checks.nats.error).toBe('NATS failed to connect at startup');
     expect(JSON.stringify(failedBody)).not.toContain('secret');
 
-    const healthyBus = await connectNatsAtBoot(async () => fakeEventBus(true));
+    // Clean subsequent boot via `connectToNats` clears boot-failure flag and restores 200 healthy
+    const healthyBus = await connectToNats(fakeDb, {
+      connectBus: async () => fakeEventBus(true) as never,
+      setupListeners: async () => {},
+    });
     expect(healthyBus).not.toBeNull();
     expect(hasNatsBootFailed()).toBe(false);
 
-    const recoveredApp = createApp(healthyBus);
-    const okRes = await recoveredApp.request('/health');
+    const { app: recoveredApp } = createRealApp(fakeDb, healthyBus, null, null);
+    const okRes = await recoveredApp.request('/api/v2/health');
     expect(okRes.status).toBe(200);
     const okBody = (await okRes.json()) as HealthResponse;
     expect(okBody.status).toBe('healthy');

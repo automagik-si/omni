@@ -19,7 +19,12 @@ import {
 import type { Database } from '@omni/db';
 import type { Services } from '../../services';
 import { AgentRunnerService } from '../../services/agent-runner';
-import { __test__ } from '../agent-dispatcher';
+import {
+  OutboundDeliveryError,
+  __test__,
+  isTransientDispatchError,
+  runWithTransientDispatchRetry,
+} from '../agent-dispatcher';
 import { buildAutomationEngineDeps } from '../automation-actions';
 import * as loader from '../loader';
 import type { BufferedMessage } from '../message-debouncer';
@@ -191,19 +196,31 @@ describe('omni-F1: SendResult.success enforcement across outbound callers', () =
     ).rejects.toThrow('rejected');
   });
 
-  test('agent-dispatcher dispatchToAgent rejects and skips T9 when primary plugin.sendMessage returns success:false', async () => {
+  test('agent-dispatcher dispatchToAgent rejects without legacy fallback and skips T9 when primary plugin.sendMessage returns success:false', async () => {
     const correlationId = 'corr-f1-primary-fail';
     getJourneyTracker().recordCheckpoint(correlationId, 'T0', 'inbound');
 
-    globalThis.fetch = (async () => Response.json({ reply: 'agent answer' })) as unknown as typeof fetch;
+    let fetchCalls = 0;
+    let sendCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return Response.json({ reply: 'agent answer' });
+    }) as unknown as typeof fetch;
     getPluginSpy = spyOn(loader, 'getPlugin').mockResolvedValue({
-      sendMessage: async () => ({ success: false, error: 'down', timestamp: 0 }),
+      sendMessage: async () => {
+        sendCalls += 1;
+        return { success: false, error: 'down', timestamp: 0 };
+      },
     } as never);
 
     const db = stubWebhookDb();
-    await expect(
-      __test__.dispatchToAgent(
-        makeDispatcherServices(db),
+    const services = makeDispatcherServices(db);
+    const legacyRunSpy = spyOn(services.agentRunner, 'run');
+
+    let caught: unknown;
+    try {
+      await __test__.dispatchToAgent(
+        services,
         makeDispatchInstance(),
         [makeBufferedMessage(correlationId)],
         'dm',
@@ -216,13 +233,98 @@ describe('omni-F1: SendResult.success enforcement across outbound callers', () =
         undefined,
         undefined,
         db,
-      ),
-    ).rejects.toThrow('down');
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(OutboundDeliveryError);
+    expect((caught as OutboundDeliveryError).message).toContain('down');
+    expect((caught as OutboundDeliveryError).deliveredCount).toBe(0);
+    expect((caught as OutboundDeliveryError).failedPartIndex).toBe(0);
+    expect(fetchCalls).toBe(1);
+    expect(sendCalls).toBe(1);
+    expect(legacyRunSpy).not.toHaveBeenCalled();
 
     const stages = getJourneyTracker()
       .getJourney(correlationId)
       ?.checkpoints.map((cp) => cp.stage);
     expect(stages).toBeDefined();
+    expect(stages).not.toContain('T9');
+  });
+
+  test('failed chunk #2 send does NOT invoke dispatchViaLegacy, re-run agent, re-send chunk #1, or trigger transient retry', async () => {
+    const correlationId = 'corr-f1-partial-chunk-fail';
+    getJourneyTracker().recordCheckpoint(correlationId, 'T0', 'inbound');
+
+    let agentRuns = 0;
+    const sentTexts: string[] = [];
+    // Multi-part reply: chunk 1 succeeds, chunk 2 fails
+    globalThis.fetch = (async () => {
+      agentRuns += 1;
+      return Response.json({ parts: ['First delivered chunk', 'Second failing chunk'] });
+    }) as unknown as typeof fetch;
+
+    getPluginSpy = spyOn(loader, 'getPlugin').mockResolvedValue({
+      sendMessage: async (_instanceId: string, msg: { content: { text: string } }) => {
+        sentTexts.push(msg.content.text);
+        if (sentTexts.length === 1) {
+          return { success: true, messageId: 'msg-1', timestamp: Date.now() };
+        }
+        // Include a transient-looking keyword ("ETIMEDOUT") to prove retry wrapper also refuses to replay
+        return { success: false, error: 'ETIMEDOUT sending chunk 2', timestamp: Date.now() };
+      },
+    } as never);
+
+    const db = stubWebhookDb();
+    const services = makeDispatcherServices(db);
+    const legacyRunSpy = spyOn(services.agentRunner, 'run');
+
+    let caught: unknown;
+    try {
+      await runWithTransientDispatchRetry(
+        () =>
+          __test__.dispatchToAgent(
+            services,
+            makeDispatchInstance({
+              enableAutoSplit: true,
+              messageSplitDelayMode: 'disabled',
+            }),
+            [makeBufferedMessage(correlationId)],
+            'dm',
+            'whatsapp-baileys',
+            'chat-1',
+            '5511999999999',
+            'person-1',
+            'Ana',
+            'trace-1',
+            undefined,
+            undefined,
+            db,
+          ),
+        { instanceId: 'inst-1', chatId: 'chat-1', traceId: 'trace-1' },
+        { delaysMs: [1, 1, 1], sleeper: async () => {} },
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(OutboundDeliveryError);
+    const deliveryErr = caught as OutboundDeliveryError;
+    expect(deliveryErr.message).toContain('ETIMEDOUT sending chunk 2');
+    expect(deliveryErr.deliveredCount).toBe(1);
+    expect(deliveryErr.failedPartIndex).toBe(1);
+    expect(deliveryErr.totalParts).toBe(2);
+    expect(isTransientDispatchError(deliveryErr)).toBe(false);
+
+    // Core invariants: NO legacy fallback, NO second agent run, NO chunk #1 replay
+    expect(legacyRunSpy).not.toHaveBeenCalled();
+    expect(agentRuns).toBe(1);
+    expect(sentTexts).toEqual(['First delivered chunk', 'Second failing chunk']);
+
+    const stages = getJourneyTracker()
+      .getJourney(correlationId)
+      ?.checkpoints.map((cp) => cp.stage);
     expect(stages).not.toContain('T9');
   });
 
