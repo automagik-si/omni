@@ -1,55 +1,69 @@
 -- media_content.cost_usd: convert the legacy rows from cents to USD (#1839 successor, F5 of #1834).
 -- no-schema-change: data-only backfill; cost_usd stays numeric(15, 6).
--- Hand-written following the 0043/0044/0052 precedent; same data-only shape as 0098.
+-- Hand-written following the 0043/0044/0052 precedent; data-only like 0098.
 --
--- WHY. Until this release both writers of media_content (plugins/media-processor.ts
--- and services/batch-jobs.ts) stored String(Math.round(costCents)): whole CENTS
--- in a column named USD. The writers shipped with this migration store
--- formatCostUsdFromCents(costCents) = costCents / 100 with six decimals. Without
--- this statement the column would hold two units with nothing to tell them apart.
+-- WHY. Since v2.260418.1 both writers of media_content (plugins/media-processor.ts,
+-- services/batch-jobs.ts) stored String(Math.round(costCents)): whole CENTS in a
+-- column named USD. The writers shipped with this migration store
+-- formatCostUsdFromCents(costCents) = costCents / 100 with six decimals.
+-- Earlier history of the same column:
+--   * v2.260303.1 .. v2.260418.1: costCents / 100, already USD (fractional).
+--   * before v2.260303.1 (dev-only era, see 0006): raw costCents, fractional
+--     after v2.20260216.1-dev. Those fractional rows cannot be told apart from
+--     USD and are left as they are.
 -- This supersedes the commented-out backfill in 0006_pr164_review_fixes.sql:
--- never run that one, it has no time bound and would divide the new USD rows too.
+-- never run that one, it has no time bound and would divide USD rows too.
 --
--- WHICH ROWS ARE LEGACY (all three conditions):
+-- WHICH ROWS ARE LEGACY (all of):
 --   * created_at < now(): now() is the start of the boot migration transaction,
---     and applyMigrations() completes before the API starts its writers, so a
---     row from the new writers cannot predate it.
+--     and applyMigrations() completes before the API starts its writers.
 --   * cost_usd = trunc(cost_usd): the legacy writers always rounded to whole
---     cents, so a legacy value has no fraction. A fractional value is already USD
---     and is left alone.
---   * cost_usd <> 0 (NULL excluded): 0 and NULL mean the same in both units.
--- The rows are insert-only (no code path updates media_content.cost_usd), so a
--- converted row is never rewritten in cents afterwards by the new code.
+--     cents; a fractional value is already USD. Edge: a pre-v2.260418.1 USD
+--     value of exactly whole dollars is divided too (per-media costs are far
+--     below $1).
+--   * cost_usd <> 0, NOT NULL: 0 and NULL mean the same in both units.
+-- Rows are insert-only (no code path updates cost_usd), so nothing rewrites a
+-- converted row in cents afterwards.
 --
--- RUNS ONCE. The drizzle journal applies it exactly once, under the advisory lock
--- of applyMigrations(). It is NOT safe to re-run by hand: a converted whole-dollar
--- value (legacy 100 → 1.00) still has no fraction and would be divided again.
+-- ROW SECURITY. In the legacy world media_content has no row security and one
+-- UPDATE converts every row. Under tenancy enforcement (FORCE ROW LEVEL
+-- SECURITY, migrator = omni_ddl, NOBYPASSRLS) a statement without app.tenant_id
+-- raises, so the conversion runs tenant by tenant with app.tenant_id set
+-- transaction-locally, then clears it. Rows without tenant_id are unreachable
+-- there; enforcement requires there are none.
 --
--- PRECISION. Math.round lost every sub-cent cost (below 0.5 cent it stored 0);
--- those rows stay 0 and cannot be recovered. Converted values are exact (n/100).
+-- RUNS ONCE through the drizzle journal, under the advisory lock of
+-- applyMigrations(). Never re-run it by hand: a converted whole-dollar value
+-- would be divided again. Precision: Math.round stored 0 for costs below half a
+-- cent; those rows stay 0 and cannot be recovered.
 --
--- ROLLOUT. Stop every replica still running the old writers before or while
--- this release boots (recreate, or let the rolling update finish). If an old
--- replica kept writing after the migration ran, its rows are whole cents with a
--- later created_at; convert them once the last old replica is gone, with
--- <T0> = when this migration ran and <T1> = when the last old replica stopped:
---   UPDATE media_content SET cost_usd = cost_usd / 100
---    WHERE cost_usd IS NOT NULL AND cost_usd <> 0 AND cost_usd = trunc(cost_usd)
---      AND created_at >= '<T0>' AND created_at < '<T1>';
--- (A new-writer row of exactly whole dollars in that window would also be
--- divided; per-media costs are far below $1, so check the window first.)
---
--- ROLLBACK. Reverting only the code brings back writers that store cents next to
--- USD rows. Revert code and data together: stop the new writers, then at <R> =
--- when the last new replica stopped, put every row back in cents:
---   UPDATE media_content SET cost_usd = cost_usd * 100
---    WHERE cost_usd IS NOT NULL AND cost_usd <> 0 AND created_at < '<R>';
--- The journal keeps 0101 marked as applied, so redeploying this release later
--- does not re-run it: run the 0101 UPDATE above by hand with now() replaced by
--- the redeploy instant, once, before the new writers start.
+-- Rollout, the sweep for old replicas, rollback and redeploy:
+-- packages/db/docs/media-cost-usd-0101-runbook.md
 
-UPDATE "media_content" SET "cost_usd" = "cost_usd" / 100
-WHERE "cost_usd" IS NOT NULL
-  AND "cost_usd" <> 0
-  AND "cost_usd" = trunc("cost_usd")
-  AND "created_at" < now();
+DO $omni$
+DECLARE
+  owner_tenant uuid;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class
+    WHERE oid = 'media_content'::regclass AND relrowsecurity
+  ) THEN
+    UPDATE "media_content" SET "cost_usd" = "cost_usd" / 100
+    WHERE "cost_usd" IS NOT NULL
+      AND "cost_usd" <> 0
+      AND "cost_usd" = trunc("cost_usd")
+      AND "created_at" < now();
+  ELSE
+    FOR owner_tenant IN SELECT "id" FROM "tenants" LOOP
+      PERFORM set_config('app.tenant_id', owner_tenant::text, true);
+      UPDATE "media_content" SET "cost_usd" = "cost_usd" / 100
+      WHERE "tenant_id" = owner_tenant
+        AND "cost_usd" IS NOT NULL
+        AND "cost_usd" <> 0
+        AND "cost_usd" = trunc("cost_usd")
+        AND "created_at" < now();
+    END LOOP;
+    PERFORM set_config('app.tenant_id', '', true);
+  END IF;
+END
+$omni$;

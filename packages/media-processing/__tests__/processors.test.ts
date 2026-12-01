@@ -2,7 +2,7 @@
  * Tests for media processors
  */
 
-import { afterEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -361,6 +361,44 @@ describe('processors', () => {
         expect(result.model).toBe('gemini-2.5-pro');
         expect(result.costCents).toBe(calculateCost('gemini_audio', 'gemini-3-flash-preview', { durationSeconds: 60 }));
         expect(result.costCents).toBeGreaterThan(0);
+      } finally {
+        await rm(audioPath, { force: true });
+      }
+    });
+
+    it('warns once per unpriced audio model, not once per message', async () => {
+      const audioPath = join(tmpdir(), `omni-audio-gemini-warn-once-${Date.now()}.mp3`);
+      await writeFile(audioPath, Buffer.from('fake-audio'));
+      globalThis.fetch = mock(async () => {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+      // A model name no other test uses: the warned set is process-wide.
+      const model = `gemini-warn-once-${Date.now()}`;
+
+      try {
+        const processorWithGemini = new AudioProcessor({
+          ...mockConfig,
+          geminiApiKey: 'test-gemini-key',
+          audioProvider: 'gemini',
+          geminiAudioModel: model,
+        });
+        const log = (processorWithGemini as unknown as { log: { warn: (...args: unknown[]) => void } }).log;
+        const warn = spyOn(log, 'warn');
+
+        await processorWithGemini.process(audioPath, 'audio/mpeg', { durationSeconds: 30 });
+        await processorWithGemini.process(audioPath, 'audio/mpeg', { durationSeconds: 30 });
+
+        const pricingWarnings = warn.mock.calls.filter(([message]) => String(message).includes('no pricing rate'));
+        expect(pricingWarnings).toHaveLength(1);
+        expect(pricingWarnings[0]?.[1]).toMatchObject({
+          pricingKey: 'gemini_audio',
+          model,
+          pricedAs: 'gemini-3-flash-preview',
+        });
+        warn.mockRestore();
       } finally {
         await rm(audioPath, { force: true });
       }
