@@ -407,8 +407,8 @@ The easiest path is the CLI installer, which bootstraps the whole runtime
 curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
 ```
 
-The script installs the CLI from Omni's GitHub release (signed release lane, sha256 and cosign
-checked; no npm) and then runs `omni install`.
+The script installs the CLI from Omni's GitHub release (signed release lane and sha256 checked,
+cosign too when it is available; no npm) and then runs `omni install`.
 
 The installer registers `omni-api` and `omni-nats` under PM2 and provisions
 PostgreSQL through the canonical pgserve backbone (its own PM2-supervised

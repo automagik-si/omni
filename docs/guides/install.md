@@ -6,7 +6,7 @@
 
 | Dependency | Check | Install |
 |-----------|-------|---------|
-| Bun | `bun --version` → `1.x` | `curl -fsSL https://bun.sh/install \| bash` |
+| Bun | `bun --version` → `1.4.4` | `curl -fsSL https://bun.sh/install \| bash -s bun-v1.4.4` (the install script installs it when Bun is missing) |
 | PM2 | `pm2 --version` → `5.x+` | `bun add -g pm2` |
 | jq | `jq --version` → `1.6+` | `apt install jq` or `brew install jq` |
 
@@ -26,6 +26,9 @@ sha256 (and its cosign signature, when cosign is on PATH or can be fetched), and
 `curl`: `curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_CHANNEL=next bash -s -- --cli`.
 A shell opened before Bun was installed needs `export PATH="$HOME/.bun/bin:$PATH"` (or a new
 terminal) to find `omni`.
+The script runs on Bun 1.4.4 and will not replace a newer Bun: with a newer one installed it stops
+with `Refusing to downgrade Bun`. Install 1.4.4 as above, or consent to the replacement with
+`curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_ALLOW_BUN_DOWNGRADE=1 bash -s -- --cli`.
 
 **Expected:** `✓  omni 2.YYMMDD.N installed (channel: latest)`
 
@@ -195,7 +198,7 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | 
 
 `omni update` reads the channel's version from the signed release lane, downloads that release's
 package, checks its sha256 and installs it; it never moves back on the same channel. When the lane
-cannot be read it asks the npm registry, as before.
+cannot be read, or names no release on the channel yet, it asks the npm registry, as before.
 
 ## Uninstall
 
@@ -314,7 +317,7 @@ A binary installed this way has no `~/.omni/nats-server.pin` marker, so the next
 ## One-Liner (Full Setup from Zero)
 
 ```bash
-curl -fsSL https://bun.sh/install | bash \
+curl -fsSL https://bun.sh/install | bash -s bun-v1.4.4 \
   && export PATH="$HOME/.bun/bin:$PATH" \
   && bun add -g pm2 \
   && curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash

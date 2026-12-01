@@ -148,7 +148,7 @@ result written after the update started (none yet, a log cut short or too large 
 update recorded by an older Omni), the message stays the plain one.
 
 The update only takes the version the sandbox's channel names now (`latest`, or `next` for a
-prerelease) on Omni's signed release lane, else on npm when the lane cannot be read, and only one
+prerelease) on Omni's signed release lane, else on npm when the lane cannot be read or names no release yet, and only one
 update runs at a time. The new version's CLI runs from its verified release package
 (`bun x --bun --package <home>/releases/automagik-omni-<version>.tgz omni install --sandbox …`).
 

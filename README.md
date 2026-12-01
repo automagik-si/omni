@@ -90,10 +90,12 @@ omni install              # bootstrap the local server/runtime with PM2
 ```
 
 The npm package `@automagik/omni` is no longer published. The installers fall back to it only
-when the release lane cannot be read. The script is served from `dev`, Omni's default branch;
+when the release lane cannot be read, or names no release on the channel yet. The script runs on
+Bun 1.4.4: it installs it when Bun is missing, and refuses to replace a newer Bun unless you set
+`OMNI_ALLOW_BUN_DOWNGRADE=1` on `bash`. The script is served from `dev`, Omni's default branch;
 the channel, not the branch, picks the release.
 
-### Full server from source
+### Full server
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
