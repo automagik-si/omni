@@ -27,12 +27,16 @@
  */
 
 import { describe, expect, test } from 'bun:test';
+import { NotFoundError } from '@omni/core';
 import { Hono } from 'hono';
 import { authMiddleware } from '../middleware/auth';
 import { genieSignatureMiddleware } from '../middleware/genie-signature';
 import { requireSignedInstanceMiddleware } from '../middleware/require-signed-instance';
 import { scopeEnforcerMiddleware } from '../middleware/scope-enforcer';
 import type { ApiKeyData, AppVariables } from '../types';
+
+/** Instance ids are UUIDs in production; the gate only looks up UUID-shaped targets. */
+const INST_1 = '7d1f6a52-3c4e-4b8a-9f21-0a6c5e2b9d13';
 
 interface PipelineStubs {
   /** Bearer key returned by the stubbed auth middleware. */
@@ -45,6 +49,8 @@ interface PipelineStubs {
   instance?: { id: string; requireGenieSignature: boolean; name?: string };
   /** Callback invoked when the PATCH route handler executes. */
   onPatch?: (body: Record<string, unknown>) => void;
+  /** When set, `instances.getById` throws this (operational lookup failure). */
+  lookupError?: unknown;
 }
 
 /**
@@ -86,8 +92,9 @@ function mountProtectedChain(stubs: PipelineStubs): Hono<{ Variables: AppVariabl
       genieHosts: { findById: async () => null, touchLastSeen: async () => {} },
       instances: {
         getById: async (id: string) => {
+          if (stubs.lookupError !== undefined) throw stubs.lookupError;
           if (stubs.instance && stubs.instance.id === id) return { ...stubs.instance };
-          throw new Error('not found');
+          throw new NotFoundError('Instance', id);
         },
       },
     } as never);
@@ -159,9 +166,9 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
   test('scenario 2: bearer-only request to locked instance → 401', async () => {
     const app = mountProtectedChain({
       bearerScopes: ['*'],
-      instance: { id: 'inst-1', requireGenieSignature: true },
+      instance: { id: INST_1, requireGenieSignature: true },
     });
-    const res = await app.request('/api/v2/instances/inst-1', {
+    const res = await app.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'rename-attempt' }),
@@ -172,7 +179,7 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
   });
 
   test('scenario 3: unsigned unlock-only PATCH on locked instance is rejected and preserves locked state on re-read (omni-F3)', async () => {
-    const sharedInstance = { id: 'inst-1', requireGenieSignature: true, name: 'original' };
+    const sharedInstance = { id: INST_1, requireGenieSignature: true, name: 'original' };
     let patchCalls = 0;
 
     const unsignedApp = mountProtectedChain({
@@ -182,7 +189,7 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
         patchCalls += 1;
       },
     });
-    const res = await unsignedApp.request('/api/v2/instances/inst-1', {
+    const res = await unsignedApp.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requireGenieSignature: false }),
@@ -194,7 +201,7 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
     expect(sharedInstance.requireGenieSignature).toBe(true);
 
     // Subsequent unsigned mutation re-reads the still-locked flag and stays blocked
-    const followUpBlocked = await unsignedApp.request('/api/v2/instances/inst-1', {
+    const followUpBlocked = await unsignedApp.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'after-failed-unlock' }),
@@ -213,7 +220,7 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
         patchCalls += 1;
       },
     });
-    const signedUnlock = await signedApp.request('/api/v2/instances/inst-1', {
+    const signedUnlock = await signedApp.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requireGenieSignature: false }),
@@ -223,7 +230,7 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
     expect(sharedInstance.requireGenieSignature).toBe(false);
 
     // Re-read after signed unlock admits unsigned request and applies mutation
-    const afterSignedUnlock = await unsignedApp.request('/api/v2/instances/inst-1', {
+    const afterSignedUnlock = await unsignedApp.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'renamed-after-unlock' }),
@@ -236,14 +243,37 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
   test('scenario 4: smuggled mixed-body PATCH on locked instance → 401 (kill-switch is precise)', async () => {
     const app = mountProtectedChain({
       bearerScopes: ['*'],
-      instance: { id: 'inst-1', requireGenieSignature: true },
+      instance: { id: INST_1, requireGenieSignature: true },
     });
-    const res = await app.request('/api/v2/instances/inst-1', {
+    const res = await app.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requireGenieSignature: false, name: 'smuggled-rename' }),
     });
     expect(res.status).toBe(401);
+  });
+
+  test('scenario 5: instance lookup fails operationally → unsigned unlock PATCH fails closed (503), handler never runs', async () => {
+    const sharedInstance = { id: INST_1, requireGenieSignature: true, name: 'original' };
+    let patchCalls = 0;
+    const app = mountProtectedChain({
+      bearerScopes: ['*'],
+      instance: sharedInstance,
+      lookupError: new Error('connection terminated unexpectedly'),
+      onPatch: () => {
+        patchCalls += 1;
+      },
+    });
+    const res = await app.request(`/api/v2/instances/${INST_1}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requireGenieSignature: false }),
+    });
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('SIGNATURE_CHECK_UNAVAILABLE');
+    expect(patchCalls).toBe(0);
+    expect(sharedInstance.requireGenieSignature).toBe(true);
   });
 
   test('signed request to locked instance with sufficient host scope → 200', async () => {
@@ -253,9 +283,9 @@ describe('host-fingerprint pipeline — middleware order regression guard', () =
       bearerScopes: ['*'],
       signedBy: 'host-1',
       signedByScopes: ['*'],
-      instance: { id: 'inst-1', requireGenieSignature: true },
+      instance: { id: INST_1, requireGenieSignature: true },
     });
-    const res = await app.request('/api/v2/instances/inst-1', {
+    const res = await app.request(`/api/v2/instances/${INST_1}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'legit-rename' }),

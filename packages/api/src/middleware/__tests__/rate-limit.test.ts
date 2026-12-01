@@ -935,7 +935,7 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
     }
   });
 
-  test('two concurrent mutating requests on the same tenant key enter handlers simultaneously without holding a row lock across handlers', async () => {
+  test('two concurrent mutating requests on the same tenant key enter handlers simultaneously, each after its own reservation committed and released its row lock', async () => {
     const prevFlag = process.env.OMNI_MULTITENANCY_ENABLED;
     process.env.OMNI_MULTITENANCY_ENABLED = 'true';
 
@@ -945,12 +945,21 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
 
     let budgetUsed = 0;
     const budgetLimit = 2;
-    let lockedByTxId: number | null = null;
+    // The row lock is owned by a transaction, and every transaction belongs to
+    // one request. Another request's reservation may legitimately hold the lock
+    // when a handler starts; the invariant is about the request's OWN lock.
+    let lockedBy: { txId: number; owner: string } | null = null;
     const rowLockWaiters: Array<() => void> = [];
     let nextTxId = 1;
     let activeHandlers = 0;
     let peakConcurrentHandlers = 0;
-    const rowLockSeenInHandlers: Array<number | null> = [];
+    const reqTags = new WeakMap<Request, string>();
+    const committedReservations = new Set<string>();
+    const handlerObservations: Array<{
+      ownReservationCommitted: boolean;
+      ownLockHeldAtEntry: boolean;
+      ownLockHeldAfterBarrier: boolean;
+    }> = [];
     const activeConnsPerRequest = new Map<string, number>();
     let peakConnsPerRequest = 0;
 
@@ -959,27 +968,30 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
       releaseBarrier = resolve;
     });
 
-    const acquireRowLock = async (txId: number) => {
-      while (lockedByTxId !== null && lockedByTxId !== txId) {
+    const acquireRowLock = async (txId: number, owner: string) => {
+      while (lockedBy !== null && lockedBy.txId !== txId) {
         await new Promise<void>((resolve) => rowLockWaiters.push(resolve));
       }
-      lockedByTxId = txId;
+      lockedBy = { txId, owner };
     };
 
     const releaseRowLock = (txId: number) => {
-      if (lockedByTxId === txId) {
-        lockedByTxId = null;
+      if (lockedBy?.txId === txId) {
+        lockedBy = null;
         rowLockWaiters.shift()?.();
       }
     };
 
+    const holdsRowLock = (owner: string) => lockedBy?.owner === owner;
+
     const poolDb = {
-      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>, owner = 'unknown') => {
         // Never open a 2nd pooled connection while already inside a request scope on this pool.
         if (currentTenantScope()?.pool === (poolDb as unknown)) {
           throw new Error('POOL_EXHAUSTED: attempted to acquire connection 2 while holding connection 1');
         }
         const txId = nextTxId++;
+        let reserved = false;
         const tx = {
           execute: async () => [],
           update: (table: unknown) => ({
@@ -987,9 +999,10 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
               where: () => ({
                 returning: async () => {
                   if (table !== tenantKeyLineage) return [];
-                  await acquireRowLock(txId);
+                  await acquireRowLock(txId, owner);
                   if (budgetUsed >= budgetLimit) return [];
                   budgetUsed += 1;
+                  reserved = true;
                   return [{ budgetUsed }];
                 },
               }),
@@ -1004,7 +1017,9 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
           }),
         };
         try {
-          return await fn(tx);
+          const result = await fn(tx);
+          if (reserved) committedReservations.add(owner);
+          return result;
         } finally {
           releaseRowLock(txId);
         }
@@ -1014,6 +1029,7 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
     const app = new Hono<{ Variables: AppVariables }>();
     app.use('*', async (c, next) => {
       const reqTag = crypto.randomUUID();
+      reqTags.set(c.req.raw, reqTag);
       activeConnsPerRequest.set(reqTag, 0);
       const origTx = poolDb.transaction;
       const perReqDb = {
@@ -1022,7 +1038,7 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
           activeConnsPerRequest.set(reqTag, cur);
           peakConnsPerRequest = Math.max(peakConnsPerRequest, cur);
           try {
-            return await origTx(fn);
+            return await origTx(fn, reqTag);
           } finally {
             activeConnsPerRequest.set(reqTag, (activeConnsPerRequest.get(reqTag) ?? 1) - 1);
           }
@@ -1065,7 +1081,13 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
     app.use('/api/v2/*', budgetMiddleware);
     app.use('/api/v2/*', tenancyScopeMiddleware);
     app.post('/api/v2/instances', async (c) => {
-      rowLockSeenInHandlers.push(lockedByTxId);
+      const reqTag = reqTags.get(c.req.raw) ?? 'missing';
+      const observation = {
+        ownReservationCommitted: committedReservations.has(reqTag),
+        ownLockHeldAtEntry: holdsRowLock(reqTag),
+        ownLockHeldAfterBarrier: false,
+      };
+      handlerObservations.push(observation);
       activeHandlers += 1;
       peakConcurrentHandlers = Math.max(peakConcurrentHandlers, activeHandlers);
       if (activeHandlers === 2) {
@@ -1077,6 +1099,7 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
           setTimeout(() => reject(new Error('Barrier timeout: handlers serialized on row lock')), 2_000),
         ),
       ]);
+      observation.ownLockHeldAfterBarrier = holdsRowLock(reqTag);
       activeHandlers -= 1;
       return c.json({ ok: true, scopedTenant: currentTenantScope()?.tenantId ?? null }, 201);
     });
@@ -1089,7 +1112,13 @@ describe('per-key rateLimit, category limiters, and budget enforcement (omni-F2)
       expect(r1.status).toBe(201);
       expect(r2.status).toBe(201);
       expect(peakConcurrentHandlers).toBe(2);
-      expect(rowLockSeenInHandlers).toEqual([null, null]);
+      // Each handler ran after its own reservation committed, and neither its
+      // reservation nor its handler transaction held the lineage row lock while
+      // the handler was running. What another request held is not asserted.
+      expect(handlerObservations).toEqual([
+        { ownReservationCommitted: true, ownLockHeldAtEntry: false, ownLockHeldAfterBarrier: false },
+        { ownReservationCommitted: true, ownLockHeldAtEntry: false, ownLockHeldAfterBarrier: false },
+      ]);
       expect(peakConnsPerRequest).toBe(1);
       expect(budgetUsed).toBe(2);
     } finally {

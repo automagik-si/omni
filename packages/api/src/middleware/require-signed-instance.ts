@@ -29,7 +29,8 @@
  * handshake, etc.) bypass this check entirely.
  */
 
-import { createLogger } from '@omni/core';
+import { NotFoundError, createLogger } from '@omni/core';
+import { unwrapDbError } from '@omni/db';
 import { createMiddleware } from 'hono/factory';
 import { safeReadJsonBody } from '../lib/json-body';
 import type { AppVariables } from '../types';
@@ -37,6 +38,39 @@ import { extractLockTargets, readHeaderTargets } from './scope-enforcer';
 import { runWithRequestTenantScope } from './tenancy';
 
 const log = createLogger('api:require-signed-instance');
+
+/**
+ * Hono decodes `c.req.param()`, but `extractLockTargets` returns the instance
+ * path segment raw. Decode it the same way so the lookup here resolves the
+ * id the route handler will act on; a malformed escape stays as-is.
+ */
+function decodeTarget(raw: string): string {
+  if (!raw.includes('%')) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Whether PostgreSQL's `uuid` input could accept this string. Deliberately
+ * wider than `uuid_in` (hyphens and braces are dropped wherever they appear):
+ * a false positive only means a lookup that fails closed, while a false
+ * negative would skip the gate for an id the handler can still resolve.
+ */
+export function couldBeInstanceId(value: string): boolean {
+  return /^[0-9a-f]{32}$/i.test(value.replace(/[{}-]/g, ''));
+}
+
+/**
+ * Typed absence: the lookup reported that no instance row has this id. Any
+ * other failure (database down, tenant transaction aborted, RLS context
+ * error) is operational and must not be read as "nothing to enforce".
+ */
+function isInstanceAbsent(error: unknown): boolean {
+  return error instanceof NotFoundError && error.resourceType === 'Instance';
+}
 
 export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
   const services = c.get('services');
@@ -57,16 +91,45 @@ export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: App
     return next();
   }
 
-  const targetInstance = targets.instance;
-  let instance: { id: string; requireGenieSignature: boolean } | null = null;
+  const targetInstance = decodeTarget(targets.instance);
+  if (!couldBeInstanceId(targetInstance)) {
+    // Not a UUID in any form PostgreSQL accepts, so no instance row can carry
+    // it (e.g. GET /instances/supported-channels, automation templates like
+    // `{{event.instanceId}}`). Nothing to enforce; the route owns the reply.
+    return next();
+  }
+
+  let instance: { id: string; requireGenieSignature: boolean };
   try {
     const row = await runWithRequestTenantScope(c, () => services.instances.getById(targetInstance));
     instance = { id: row.id, requireGenieSignature: row.requireGenieSignature };
-  } catch {
-    // Unknown instance → defer to the route handler (it will 404). Don't
-    // 401 on an unknown id — that would leak information about whether
-    // an instance exists.
-    return next();
+  } catch (error) {
+    if (isInstanceAbsent(error)) {
+      // Unknown instance → defer to the route handler (it will 404). Don't
+      // 401 on an unknown id — that would leak whether an instance exists.
+      return next();
+    }
+    // Operational failure: we could not learn whether this instance requires
+    // a signature, so fail closed instead of letting the request through
+    // unverified.
+    // Log the driver error, not a drizzle wrapper (its message embeds params).
+    const cause = unwrapDbError(error);
+    log.error('instance lookup failed; rejecting request before signature check', {
+      method,
+      path,
+      apiKeyId: c.get('apiKey')?.id,
+      errorName: cause instanceof Error ? cause.name : typeof cause,
+      errorCode: (cause as { code?: unknown } | null)?.code,
+    });
+    return c.json(
+      {
+        error: {
+          code: 'SIGNATURE_CHECK_UNAVAILABLE',
+          message: 'Could not verify whether the target instance requires a signed request; try again.',
+        },
+      },
+      503,
+    );
   }
 
   if (!instance.requireGenieSignature) {
