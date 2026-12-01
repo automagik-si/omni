@@ -1035,11 +1035,31 @@ async function main() {
   setupShutdownHandlers(server, earlyShutdown);
 }
 
-// Run
-main().catch((error) => {
-  log.error('Failed to start API server', { error: String(error) });
-  process.exit(1);
-});
+let apiServerStart: Promise<void> | null = null;
+
+/**
+ * Boot the API server process: migrations, NATS, plugins, HTTP listener and
+ * shutdown handlers. Importing this module never starts anything; a process
+ * entrypoint must call this explicitly — `bun packages/api/src/index.ts` does it
+ * through the `import.meta.main` block below, and the packaged CLI wrapper
+ * (`packages/cli/src/bundled-server-entry.ts`) calls it after registering the
+ * bundled channel plugins. Idempotent: repeated calls share the first boot.
+ * A boot failure is logged and terminates the process with exit code 1.
+ */
+export function startApiServer(): Promise<void> {
+  apiServerStart ??= main().catch((error) => {
+    log.error('Failed to start API server', { error: String(error) });
+    process.exit(1);
+  });
+  return apiServerStart;
+}
+
+// Direct entrypoint (`bun packages/api/src/index.ts`, pm2, CI smoke). When this
+// module is imported — as a library, or inlined into the CLI server bundle —
+// `import.meta.main` is false and the caller decides when to start.
+if (import.meta.main) {
+  void startApiServer();
+}
 
 // Re-exports for library usage
 export { createApp } from './app';

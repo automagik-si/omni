@@ -2,10 +2,10 @@
  * NATS bootstrap wiring for the API server.
  *
  * Extracted from `index.ts` so boot-time NATS connection + failure tracking can
- * be imported and exercised directly in unit tests without importing the server
- * entrypoint (which unconditionally starts the HTTP server on load so both
- * direct `bun src/index.ts` execution and bundled `await import('@omni/api')`
- * startup boot `main()`).
+ * be imported and exercised directly in unit tests without pulling in the whole
+ * server entrypoint module. `index.ts` only boots when `startApiServer()` is
+ * called (direct `bun src/index.ts` execution via `import.meta.main`, or the
+ * bundled CLI wrapper after `await import('@omni/api')`).
  */
 
 import {

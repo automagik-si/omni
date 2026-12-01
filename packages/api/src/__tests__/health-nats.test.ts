@@ -142,15 +142,17 @@ describe('GET /health NATS check', () => {
     expect(okBody.checks.nats.status).toBe('ok');
   });
 
-  test('server entrypoint wires connectToNats into createApp and starts unconditionally for bundled imports', () => {
+  test('server entrypoint wires connectToNats into createApp and only boots on an explicit start', () => {
     const indexSource = readFileSync(resolve(import.meta.dir, '../index.ts'), 'utf8');
     // index.ts must wire connectToNats from ./nats-bootstrap and pass eventBus into createApp
     expect(indexSource).toMatch(/import\s*\{[^}]*\bconnectToNats\b[^}]*\}\s*from\s*['"]\.\/nats-bootstrap['"]/);
     expect(indexSource).toMatch(/const\s+eventBus\s*=\s*await\s+connectToNats\(/);
     expect(indexSource).toMatch(/createApp\(\s*db,\s*eventBus,/);
-    // Packaged CLI entrypoint (`bundled-server-entry.ts`) boots via `await import('@omni/api')`,
-    // where `import.meta.main` is false — `main()` MUST run unconditionally on module load.
-    expect(indexSource).not.toContain('import.meta.main');
-    expect(indexSource).toMatch(/\nmain\(\)\.catch\(/);
+    // Importing the module must not boot: no top-level `main()` call. The direct
+    // entrypoint starts through `import.meta.main`; the packaged CLI wrapper calls
+    // `startApiServer()` explicitly (see entrypoint-import.test.ts for runtime proof).
+    expect(indexSource).not.toMatch(/\nmain\(\)/);
+    expect(indexSource).toMatch(/export function startApiServer\(\): Promise<void>/);
+    expect(indexSource).toMatch(/\nif \(import\.meta\.main\) \{\n\s+void startApiServer\(\);\n\}/);
   });
 });
