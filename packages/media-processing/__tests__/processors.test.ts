@@ -8,6 +8,7 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resetAllCircuitBreakers } from '../src/circuit-breaker';
+import { calculateCost } from '../src/pricing';
 import { AudioProcessor, DocumentProcessor, ImageProcessor, VideoProcessor } from '../src/processors';
 import type { ProcessorConfig } from '../src/types';
 
@@ -331,6 +332,35 @@ describe('processors', () => {
         expect(result.costCents).toBeGreaterThan(0);
         expect(calls[0]?.url).toContain('gemini-3-flash-preview');
         expect(calls[0]?.url).not.toContain('gpt-audio-mini');
+      } finally {
+        await rm(audioPath, { force: true });
+      }
+    });
+
+    it('prices a Gemini audio model outside the pricing registry with the fallback rate, not $0', async () => {
+      const audioPath = join(tmpdir(), `omni-audio-gemini-unpriced-${Date.now()}.mp3`);
+      await writeFile(audioPath, Buffer.from('fake-audio'));
+      globalThis.fetch = mock(async () => {
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+
+      try {
+        const processorWithGemini = new AudioProcessor({
+          ...mockConfig,
+          geminiApiKey: 'test-gemini-key',
+          audioProvider: 'gemini',
+          geminiAudioModel: 'gemini-2.5-pro',
+        });
+
+        const result = await processorWithGemini.process(audioPath, 'audio/mpeg', { durationSeconds: 60 });
+
+        expect(result.success).toBe(true);
+        expect(result.model).toBe('gemini-2.5-pro');
+        expect(result.costCents).toBe(calculateCost('gemini_audio', 'gemini-3-flash-preview', { durationSeconds: 60 }));
+        expect(result.costCents).toBeGreaterThan(0);
       } finally {
         await rm(audioPath, { force: true });
       }

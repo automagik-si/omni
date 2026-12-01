@@ -2,7 +2,8 @@
  * Media Processing Pricing Configuration
  *
  * Defines pricing rates for each provider and model.
- * Rates are in USD, costs are stored as cents (integer).
+ * Rates are in USD. `calculateCost` returns fractional cents; the writers of
+ * `media_content.cost_usd` persist USD through `formatCostUsdFromCents`.
  *
  * Sources:
  * - Groq: https://groq.com/pricing
@@ -173,6 +174,43 @@ export const PRICING_REGISTRY: Record<string, PricingRate> = {
 };
 
 /**
+ * Registered model whose rate prices an unregistered model of the same processor.
+ *
+ * `stt.gemini.model` / `GEMINI_STT_MODEL` accept any `gemini*` name, so a Gemini
+ * audio model without its own entry would otherwise be priced at $0 without any
+ * signal. It is priced at the highest registered Gemini audio rate instead, and
+ * the caller is told it used the fallback so it can warn. Other processors keep
+ * the historical behaviour (unknown model → no rate → 0).
+ */
+const PRICING_FALLBACK_MODELS: Record<string, string> = {
+  gemini_audio: 'gemini-3-flash-preview',
+};
+
+/** Result of {@link resolvePricingModel}. */
+export interface ResolvedPricingModel {
+  /** Model name to pass to {@link calculateCost}. */
+  readonly model: string;
+  /** True when the requested model has no entry and a fallback rate is used. */
+  readonly fallback: boolean;
+}
+
+/**
+ * Resolve the registry model that prices `processorName:model`.
+ *
+ * @returns the model itself when registered, the processor's fallback model
+ *   (with `fallback: true`) when one is defined, or undefined when the cost is
+ *   unknown and would be recorded as 0.
+ */
+export function resolvePricingModel(processorName: string, model: string): ResolvedPricingModel | undefined {
+  if (`${processorName}:${model}` in PRICING_REGISTRY) return { model, fallback: false };
+  const fallbackModel = PRICING_FALLBACK_MODELS[processorName];
+  if (fallbackModel && `${processorName}:${fallbackModel}` in PRICING_REGISTRY) {
+    return { model: fallbackModel, fallback: true };
+  }
+  return undefined;
+}
+
+/**
  * Get pricing rate for a processor/model combination
  */
 export function getPricingRate(processorName: string, model?: string): PricingRate | undefined {
@@ -200,7 +238,8 @@ export function getPricingRate(processorName: string, model?: string): PricingRa
  * @param durationSeconds - Audio duration in seconds
  * @param inputTokens - Number of input tokens (LLM)
  * @param outputTokens - Number of output tokens (LLM)
- * @returns Cost in cents (integer)
+ * @returns Cost in fractional cents (not rounded); 0 when the model has no rate.
+ *   Convert with {@link formatCostUsdFromCents} before writing a USD column.
  */
 export function calculateCost(
   processorName: string,
@@ -251,13 +290,18 @@ export function calculateCost(
     }
   }
 
-  // Return cost in fractional cents for sub-cent precision.
-  // Callers that persist to integer DB columns must round before insert.
+  // Return cost in fractional cents for sub-cent precision. USD columns
+  // (numeric(15, 6)) take formatCostUsdFromCents; never round to whole cents.
   return costUsd * 100;
 }
 
 /**
  * Format fractional cents as a 6-decimal USD string for numeric(15, 6) DB columns.
+ *
+ * This is the only cents → USD conversion on the write path: `calculateCost`
+ * and `ProcessingResult.costCents` stay in cents, so callers must pass cents
+ * here exactly once. Rows written before migration 0101 held whole cents; 0101
+ * converts them (see packages/db/drizzle/0101_media_content_cost_usd_from_cents.sql).
  */
 export function formatCostUsdFromCents(costCents: number | null | undefined): string | null {
   if (costCents == null) return null;

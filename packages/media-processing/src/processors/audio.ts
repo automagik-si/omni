@@ -21,7 +21,7 @@ import Groq from 'groq-sdk';
 import type { Uploadable } from 'openai/uploads';
 
 import { GEMINI_AUDIO_MODEL, GROQ_WHISPER_MODEL, OPENAI_AUDIO_CHAT_MODEL, OPENAI_TRANSCRIBE_MODEL } from '../models';
-import { calculateCost } from '../pricing';
+import { calculateCost, resolvePricingModel } from '../pricing';
 import { detectInvalidTranscription } from '../transcription-guard';
 import type { ProcessOptions, ProcessingResult } from '../types';
 import { getMediaTimeouts } from '../types';
@@ -32,6 +32,9 @@ const OPENAI_TRANSCRIPTIONS_URL = 'https://api.openai.com/v1/audio/transcription
 const GEMINI_GENERATE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PROVIDER_AUDIO_TARGET_BYTES = 24 * 1024 * 1024;
 const execFileAsync = promisify(execFile);
+
+/** Pricing keys already warned about, so an unpriced model logs once per process, not per message. */
+const warnedPricingKeys = new Set<string>();
 
 /** Audio processor using quality-first STT with fallbacks. */
 export class AudioProcessor extends BaseProcessor {
@@ -106,7 +109,25 @@ export class AudioProcessor extends BaseProcessor {
     result.duration = durationSeconds;
     const pricingKey =
       result.provider === 'groq' ? 'groq_whisper' : result.provider === 'gemini' ? 'gemini_audio' : 'openai_whisper';
-    result.costCents = calculateCost(pricingKey, result.model, { durationSeconds });
+    const priced = resolvePricingModel(pricingKey, result.model);
+    if (!priced || priced.fallback) this.warnUnpricedModel(pricingKey, result.model, priced?.model);
+    result.costCents = priced ? calculateCost(pricingKey, priced.model, { durationSeconds }) : 0;
+  }
+
+  /** Make a model without its own rate visible instead of silently costing $0 (or an estimate). */
+  private warnUnpricedModel(pricingKey: string, model: string, pricedAs: string | undefined): void {
+    const key = `${pricingKey}:${model}`;
+    if (warnedPricingKeys.has(key)) return;
+    warnedPricingKeys.add(key);
+    if (pricedAs) {
+      this.log.warn('Audio model has no pricing rate; cost estimated with a fallback rate', {
+        pricingKey,
+        model,
+        pricedAs,
+      });
+    } else {
+      this.log.warn('Audio model has no pricing rate; cost recorded as 0', { pricingKey, model });
+    }
   }
 
   private logProcessingResult(result: ProcessingResult): void {

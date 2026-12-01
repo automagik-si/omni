@@ -3,8 +3,7 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import * as pricing from '../src/pricing';
-import { calculateCost, getPricingRate } from '../src/pricing';
+import { calculateCost, formatCostUsdFromCents, getPricingRate, resolvePricingModel } from '../src/pricing';
 
 describe('pricing', () => {
   describe('getPricingRate', () => {
@@ -126,14 +125,40 @@ describe('pricing', () => {
     });
   });
 
+  describe('resolvePricingModel (omni-F5)', () => {
+    it('returns the model itself when it has a rate', () => {
+      expect(resolvePricingModel('gemini_audio', 'gemini-3.5-flash-lite')).toEqual({
+        model: 'gemini-3.5-flash-lite',
+        fallback: false,
+      });
+      expect(resolvePricingModel('groq_whisper', 'whisper-large-v3-turbo')).toEqual({
+        model: 'whisper-large-v3-turbo',
+        fallback: false,
+      });
+    });
+
+    it('prices an unregistered Gemini audio model at the highest registered Gemini audio rate', () => {
+      const resolved = resolvePricingModel('gemini_audio', 'gemini-2.5-pro');
+      expect(resolved).toEqual({ model: 'gemini-3-flash-preview', fallback: true });
+      if (!resolved) return;
+      const fallbackCents = calculateCost('gemini_audio', resolved.model, { durationSeconds: 60 });
+      expect(fallbackCents).toBeGreaterThan(0);
+      for (const registered of ['gemini-3.5-flash-lite', 'gemini-3-flash-preview']) {
+        expect(fallbackCents).toBeGreaterThanOrEqual(
+          calculateCost('gemini_audio', registered, { durationSeconds: 60 }),
+        );
+      }
+    });
+
+    it('keeps an unknown model of other processors unpriced', () => {
+      expect(resolvePricingModel('openai_whisper', 'whisper-9')).toBeUndefined();
+      expect(resolvePricingModel('groq_whisper', 'unknown')).toBeUndefined();
+      expect(resolvePricingModel('unknown_processor', 'gemini-3-flash-preview')).toBeUndefined();
+    });
+  });
+
   describe('formatCostUsdFromCents (omni-F5)', () => {
     it('converts fractional cents to 6-decimal USD strings and preserves null', () => {
-      const formatCostUsdFromCents = (pricing as Record<string, unknown>).formatCostUsdFromCents as
-        | ((costCents: number | null | undefined) => string | null)
-        | undefined;
-      expect(typeof formatCostUsdFromCents).toBe('function');
-      if (!formatCostUsdFromCents) return;
-
       expect(formatCostUsdFromCents(1.2)).toBe('0.012000');
       expect(formatCostUsdFromCents(0.027)).toBe('0.000270');
       expect(formatCostUsdFromCents(0)).toBe('0.000000');
