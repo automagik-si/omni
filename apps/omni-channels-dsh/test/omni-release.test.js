@@ -60,10 +60,12 @@ test('installRelease reads the dist-tags once, remembers an answer, and asks aga
   up = true
   assert.deepEqual(await installRelease({ fetchImpl, env: {}, now: clock }), { version: '2.999999.1', from: 'latest' })
   assert.deepEqual(await installRelease({ fetchImpl, env: {}, now: clock }), { version: '2.999999.1', from: 'latest' })
-  assert.deepEqual(asked, Array(2).fill('https://registry.npmjs.org/-/package/@automagik%2fomni/dist-tags'))
+  // The release lane first (here it does not answer a lane), then npm's dist-tags.
+  const round = ['https://github.com/automagik-si/omni/releases/download/omni-lane/channels.json', 'https://github.com/automagik-si/omni/releases/download/omni-lane/channels.json.sig', 'https://registry.npmjs.org/-/package/@automagik%2fomni/dist-tags']
+  assert.deepEqual(asked, [...round, ...round])
   now += 11 * 60_000
   await installRelease({ fetchImpl, env: {}, now: clock })
-  assert.equal(asked.length, 3)
+  assert.equal(asked.length, 9)
   forgetReleases()
 })
 

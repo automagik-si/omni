@@ -2,8 +2,11 @@
 // in a home of its own, sharing nothing with another install. It runs on Bun: a matching one this
 // computer has, else one this plugin downloads once from Bun's own releases and checks
 // against the release's SHASUMS256.txt before unpacking it. `bun x` then installs and starts
-// @automagik/omni at the newest release this plugin works with (omni-release.js: one exact
-// version, shown before it runs) (`install --sandbox --json`), and the sandbox's
+// Omni at the newest release this plugin works with (omni-release.js: one exact version, shown
+// before it runs) (`install --sandbox --json`): from that release's own package
+// (automagik-omni-<v>.tgz, downloaded into the sandbox home and checked against the sha256 the
+// signed release lane gives, `bun x --package <file> omni`), or from the npm registry
+// (`bun x @automagik/omni@<v>`) when the lane does not list it. The sandbox's
 // key links this host the way "Use it" does (omni-discover.js). The key is read here, from
 // the sandbox's config file, and never reaches the page.
 //
@@ -14,7 +17,7 @@
 // (omni-terminal.js), with this module's Bun.
 import { execFile, spawn as spawnProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, constants, readFileSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { chmod, mkdir, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, relative } from 'node:path'
@@ -189,9 +192,41 @@ export async function atLoginUsable({ env = process.env, platform = process.plat
   })
 }
 
+// Where a release package is kept: the sandbox home's releases folder, which the Omni CLI's own
+// `install --sandbox` reads too (packages/cli/src/release-assets.ts: the file and a sha256 line).
+export const packagePath = (version, { env = process.env, home = homedir() } = {}) =>
+  join(sandboxHome({ env, home }), 'releases', `automagik-omni-${version}.tgz`)
+
+// The release's package, kept or downloaded, once its bytes match the signed lane's sha256 and
+// size; its path. `release.package` is the lane's entry (omni-release.js). Throws when they do not.
+export async function ensurePackage(release, { env = process.env, home = homedir(), fetchImpl = fetch } = {}) {
+  const pkg = release.package
+  const target = packagePath(release.version, { env, home })
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex')
+  try {
+    if (existsSync(target) && readFileSync(`${target}.sha256`, 'utf8').split(/\s+/)[0] === pkg.sha256 && digest(readFileSync(target)) === pkg.sha256) return target
+  } catch {}
+  const bytes = await download(pkg.url, fetchImpl)
+  if (bytes.length !== pkg.size || digest(bytes) !== pkg.sha256) throw new Error(`${pkg.name} does not match Omni's signed release lane; nothing was installed`)
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 })
+  const temp = `${target}.${process.pid}.tmp`
+  await writeFile(temp, bytes, { mode: 0o600 })
+  await rename(temp, target)
+  await writeFile(`${target}.sha256`, `${pkg.sha256}  ${pkg.name}\n`, { mode: 0o600 })
+  return target
+}
+
 // The direct job reads a JSON report. The interactive terminal shows the same install without JSON.
-export const installArgs = (version, { atLogin }) => ['x', '--bun', `@automagik/omni@${version}`, 'install', '--sandbox', ...(atLogin ? ['--at-login'] : []), '--json']
-export const installCommand = (version, options) => ['bun', ...installArgs(version, options).slice(0, -1)].join(' ')
+// With a release package (`pkg`, its path), the CLI of that release runs from it and installs
+// the sandbox's runtime from it too (`--package`), so @automagik/omni never comes from npm.
+export const installArgs = (version, { atLogin, pkg = null }) => [
+  'x', '--bun',
+  ...(pkg ? ['--package', pkg, 'omni'] : [`@automagik/omni@${version}`]),
+  'install', '--sandbox', ...(pkg ? ['--package', pkg] : []), ...(atLogin ? ['--at-login'] : []), '--json',
+]
+// A word the shell takes as it is, else in single quotes.
+const shellWord = word => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`)
+export const installCommand = (version, options) => ['bun', ...installArgs(version, options).slice(0, -1)].map(shellWord).join(' ')
 
 // The environment the CLI runs in: this one, with Bun's folder first on PATH (the CLI runs on
 // Bun) and without an Omni config or key of this host's, which are not the sandbox's.
@@ -202,14 +237,14 @@ export function installEnv(bun, env = process.env) {
 
 // Runs the CLI and reads its report: the last line it printed on stdout. Exit 3 means no
 // sandbox at that home; any other failure carries the CLI's own words.
-export function runInstall({ bun, version = PLUGIN_VERSION, env = process.env, spawn = spawnProcess, atLogin = false, timeoutMs = INSTALL_TIMEOUT_MS }) {
+export function runInstall({ bun, version = PLUGIN_VERSION, pkg = null, env = process.env, spawn = spawnProcess, atLogin = false, timeoutMs = INSTALL_TIMEOUT_MS }) {
   return new Promise((resolve) => {
     let stdout = ''
     let stderr = ''
     const keep = (text, chunk) => (text + chunk).slice(-MAX_OUTPUT)
     let child
     try {
-      child = spawn(bun, installArgs(version, { atLogin }), { env: installEnv(bun, env), stdio: ['ignore', 'pipe', 'pipe'], shell: false })
+      child = spawn(bun, installArgs(version, { atLogin, pkg }), { env: installEnv(bun, env), stdio: ['ignore', 'pipe', 'pipe'], shell: false })
     } catch (error) {
       resolve({ ok: false, error: `Could not start Bun: ${error.message}` })
       return
@@ -261,7 +296,7 @@ export function install(rt, deps = {}) {
   const spawn = deps.spawn ?? spawnProcess
   const fetchImpl = deps.fetch ?? ((...args) => fetch(...args))
   // The Omni to install: one exact release, the same for the question and the install it confirms.
-  const release = deps.version !== undefined ? async () => deps.version : async () => (await installRelease({ fetchImpl, env })).version
+  const release = deps.version !== undefined ? async () => ({ version: deps.version }) : async () => installRelease({ fetchImpl, env })
   let job = null
 
   const progress = () => (job === null ? { status: 'idle' } : {
@@ -273,7 +308,8 @@ export function install(rt, deps = {}) {
     ...(job.logsDir ? { logsDir: job.logsDir } : {}),
   })
 
-  async function run(current, version) {
+  async function run(current, chosen) {
+    const version = chosen.version
     try {
       const atLogin = await (deps.atLoginUsable ?? atLoginUsable)({ env, platform: deps.platform, spawn, uid: deps.uid })
       let bun = await findBun({ env, home, versionProbeTimeoutMs: deps.versionProbeTimeoutMs })
@@ -281,8 +317,13 @@ export function install(rt, deps = {}) {
         current.step = 'download-bun'
         bun = await (deps.downloadBun ?? downloadBun)({ env, home, fetchImpl, platform: deps.platform, arch: deps.arch })
       }
+      let pkg = null
+      if (chosen.package) {
+        current.step = 'download-omni'
+        pkg = await (deps.ensurePackage ?? ensurePackage)(chosen, { env, home, fetchImpl })
+      }
       current.step = 'install'
-      const report = await runInstall({ bun, version, env, spawn, atLogin })
+      const report = await runInstall({ bun, version, pkg, env, spawn, atLogin })
       current.logsDir = report.logsDir ?? null
       if (!report.ok) throw new Error(report.error)
       const key = sandboxKey(report)
@@ -307,10 +348,11 @@ export function install(rt, deps = {}) {
     if (!parsed.success) throw invalid('Confirm installing Omni on this computer first')
     const update = parsed.data?.update === true
     if (job?.status === 'installing') return progress()
-    const version = await release()
+    const chosen = await release()
+    const version = chosen.version
     if (parsed.data?.confirm !== true) return { status: 'confirm', home: sandboxHome({ env, home }), version, update }
     job = { status: 'installing', step: 'bun', update, version, origin: null, error: null, logsDir: null }
-    job.done = run(job, version)
+    job.done = run(job, chosen)
     return progress()
   }
 
