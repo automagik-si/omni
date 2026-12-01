@@ -30,7 +30,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { compareOmniVersions } from '@omni/core/release-channels';
+import { type OmniReleaseChannels, compareOmniVersions } from '@omni/core/release-channels';
 import { createOmniClient } from '@omni/sdk';
 import chalk from 'chalk';
 import { Command } from 'commander';
@@ -154,17 +154,23 @@ export function releasesDir(): string {
 export interface ChannelTarget {
   version: string;
   source: 'release-lane' | 'npm';
+  /** The verified lane the version came from: the package is taken from the same read. */
+  channels?: OmniReleaseChannels;
 }
 
 /**
  * The version the channel points at: the signed release lane first, else the npm registry
  * (an unreachable lane must not stop an update that works today).
  */
-async function fetchLatestTarget(channel: UpdateChannel): Promise<ChannelTarget | null> {
-  const release = await channelReleaseOf(channel);
-  if (release) return { version: release.version, source: 'release-lane' };
+async function fetchLatestTarget(
+  channel: UpdateChannel,
+): Promise<{ target: ChannelTarget | null; laneProblem: string | null }> {
+  const { release, channels, problem } = await channelReleaseOf(channel);
+  if (release && channels) {
+    return { target: { version: release.version, source: 'release-lane', channels }, laneProblem: null };
+  }
   const version = await fetchNpmVersion(channel);
-  return version ? { version, source: 'npm' } : null;
+  return { target: version ? { version, source: 'npm' } : null, laneProblem: problem };
 }
 
 /**
@@ -236,7 +242,7 @@ async function installLatest(channel: UpdateChannel, target: ChannelTarget, warn
   let spec = `${PACKAGE_NAME}@${channel}`;
   if (target.source === 'release-lane') {
     try {
-      const pkg = await ensureReleasePackage(target.version, releasesDir());
+      const pkg = await ensureReleasePackage(target.version, releasesDir(), { channels: target.channels });
       if (!pkg) {
         warnings.push(`The release lane does not list v${target.version}'s package; nothing was installed.`);
         return false;
@@ -852,6 +858,11 @@ async function promptConfirm(question: string): Promise<boolean> {
 // (G6) and will be wired into the self-healing update pipeline as
 // `preInstallPeerCheck` (G4, follow-up).
 
+/** True when `latest` is older than what runs and the operator did not switch channels. */
+function stepsBackOnSameChannel(options: UpdateOptions, latest: string, current: string): boolean {
+  return !options.next && !options.stable && compareOmniVersions(latest, current) < 0;
+}
+
 async function runUpdate(options: UpdateOptions): Promise<void> {
   const channel = resolveChannel(options);
 
@@ -892,8 +903,11 @@ async function runUpdate(options: UpdateOptions): Promise<void> {
 
   // Check latest version on the resolved channel
   const versionSpinner = ora(`Checking ${channel} version of ${PACKAGE_NAME}...`).start();
-  const target = await fetchLatestTarget(channel);
+  const { target, laneProblem } = await fetchLatestTarget(channel);
   versionSpinner.stop();
+  if (laneProblem) {
+    output.warn(`Omni's release lane was refused (${laneProblem}); asking the npm registry instead.`);
+  }
   const latest = target?.version ?? null;
   diagnostics.registry.latestVersion = latest;
 
@@ -909,7 +923,7 @@ async function runUpdate(options: UpdateOptions): Promise<void> {
 
   // Never step back on the same channel: the npm `latest` tag can lag the GitHub releases by
   // weeks. Switching channels (--stable/--next) still installs what the channel names.
-  if (!options.next && !options.stable && compareOmniVersions(latest, currentClean) < 0) {
+  if (stepsBackOnSameChannel(options, latest, currentClean)) {
     output.success(`Already up to date (v${currentClean} is newer than ${channel}'s v${latest})`);
     return finalize(0);
   }

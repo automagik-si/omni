@@ -165,11 +165,19 @@ fi
 
 step "Installing @automagik/omni"
 CHANNEL="$(omni_channel)"
-RELEASE_INSTALLER="https://raw.githubusercontent.com/automagik-si/omni/${BRANCH}/install.sh"
+# The bootstrap is the same on every branch (the channel picks the release); dev is where it lives.
+RELEASE_INSTALLER="https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh"
 if [[ "${SKIP_NPM:-}" != "1" && "${SKIP_RELEASE:-}" != "1" ]]; then
   info "Trying Omni's GitHub release (fast path, channel: ${CHANNEL})..."
-  if release_installer="$(curl -fsSL --retry 3 --connect-timeout 10 "$RELEASE_INSTALLER" 2>/dev/null)" &&
-     OMNI_CHANNEL="$CHANNEL" bash -c "$release_installer" install.sh --cli && has_cmd omni; then
+  release_status=0
+  if release_installer="$(curl -fsSL --retry 3 --connect-timeout 10 "$RELEASE_INSTALLER" 2>/dev/null)"; then
+    OMNI_CHANNEL="$CHANNEL" bash -c "$release_installer" install.sh --cli || release_status=$?
+  else
+    release_status=5
+  fi
+  # 4 is a release that did not verify: never install it some other way.
+  [[ "$release_status" -ne 4 ]] || fail "Omni's GitHub release did not verify; nothing was installed."
+  if [[ "$release_status" -eq 0 ]] && has_cmd omni; then
     INSTALLED_VERSION=$(omni --version 2>/dev/null || echo "unknown")
     ok "@automagik/omni ${INSTALLED_VERSION} installed from its GitHub release (channel: ${CHANNEL})"
     printf '\n  Run %bomni install%b to set up the server.\n\n' "$BOLD" "$NC"

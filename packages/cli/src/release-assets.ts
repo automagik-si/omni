@@ -29,6 +29,7 @@ import {
   type OmniRelease,
   type OmniReleaseChannel,
   type OmniReleaseChannels,
+  ReleaseChannelsError,
   type ReleaseFetch,
   channelRelease,
   fetchReleaseChannels,
@@ -54,23 +55,37 @@ const releasePackageName = (version: string) => `automagik-omni-${version}.tgz`;
 
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
-/** The verified lane, or null when it cannot be read or does not verify (callers fall back). */
-async function readReleaseChannels(deps: ReleaseAssetDeps = {}): Promise<OmniReleaseChannels | null> {
-  if (deps.channels) return deps.channels;
+/**
+ * The verified lane, or null when it cannot be read or does not verify (callers fall back).
+ * `problem` says why a lane that was read was refused (a key rotation, or tampering), so the
+ * caller can say so; an unreachable lane has none.
+ */
+async function readReleaseLane(
+  deps: ReleaseAssetDeps = {},
+): Promise<{ channels: OmniReleaseChannels | null; problem: string | null }> {
+  if (deps.channels) return { channels: deps.channels, problem: null };
   try {
-    return await fetchReleaseChannels({ fetch: deps.fetch, env: deps.env ?? process.env });
-  } catch {
-    return null;
+    return { channels: await fetchReleaseChannels({ fetch: deps.fetch, env: deps.env ?? process.env }), problem: null };
+  } catch (error) {
+    const invalid = error instanceof ReleaseChannelsError && error.kind === 'invalid';
+    return { channels: null, problem: invalid ? error.message : null };
   }
 }
 
-/** The release a channel points at now on the lane, or null when the lane says nothing. */
+async function readReleaseChannels(deps: ReleaseAssetDeps = {}): Promise<OmniReleaseChannels | null> {
+  return (await readReleaseLane(deps)).channels;
+}
+
+/**
+ * The release a channel points at now on the lane (and the lane it came from, so the package is
+ * taken from the same read), or null when the lane says nothing; `problem` as in readReleaseLane.
+ */
 export async function channelReleaseOf(
   channel: OmniReleaseChannel,
   deps: ReleaseAssetDeps = {},
-): Promise<OmniRelease | null> {
-  const channels = await readReleaseChannels(deps);
-  return channels ? channelRelease(channels, channel) : null;
+): Promise<{ release: OmniRelease | null; channels: OmniReleaseChannels | null; problem: string | null }> {
+  const { channels, problem } = await readReleaseLane(deps);
+  return { release: channels ? channelRelease(channels, channel) : null, channels, problem };
 }
 
 /** A package already in `dir` whose bytes still match the digest written beside it. */
@@ -112,6 +127,10 @@ export async function ensureReleasePackage(
       redirect: 'follow',
     });
     if (!response.ok) throw new ReleasePackageError(`${asset.url} answered HTTP ${response.status}`);
+    const length = Number(response.headers.get('content-length') ?? '0');
+    if (length > MAX_PACKAGE_BYTES || (length > 0 && length !== asset.size)) {
+      throw new ReleasePackageError(`${asset.name} is ${length} bytes; the release lane says ${asset.size}`);
+    }
     bytes = new Uint8Array(await response.arrayBuffer());
   } catch (error) {
     if (error instanceof ReleasePackageError) throw error;

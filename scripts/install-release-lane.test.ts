@@ -80,7 +80,7 @@ async function run(
   { cosignExit = 0, env = {} }: { cosignExit?: number; env?: Record<string, string> } = {},
 ) {
   const dir = join(work, name);
-  const home = join(dir, 'home');
+  const home = join(dir, env.HOME_NAME ?? 'home');
   const bin = join(dir, 'bin');
   mkdirSync(join(home, '.bun', 'bin'), { recursive: true });
   mkdirSync(bin, { recursive: true });
@@ -157,7 +157,7 @@ describe('install.sh from the release lane', () => {
     expect(result.output).toContain(`omni ${VERSION} installed (channel: latest)`);
     const cosign = readFileSync(join(result.dir, 'cosign.log'), 'utf8');
     expect(cosign).toContain('verify-blob');
-    expect(cosign).toContain('sign-attest\\.yml@refs/tags/v');
+    expect(cosign).toContain(`sign-attest\\.yml@refs/tags/v${VERSION.replaceAll('.', '\\.')}$`);
   });
 
   test('a package that does not match the signed sha256 is never installed', async () => {
@@ -227,4 +227,84 @@ describe('install.sh from the release lane', () => {
     expect(result.code).toBe(0);
     expect(result.output).toContain(`omni ${VERSION} installed (channel: next)`);
   });
+  // The npm fallback points at a closed loopback port: no network; the warning shows the route taken.
+  const NO_NPM = { BUN_CONFIG_REGISTRY: 'http://127.0.0.1:9/npm/' };
+
+  test('a lane that cannot be reached falls back to the npm registry with a warning', async () => {
+    const result = await run('lane-down', () => ({}), { env: NO_NPM });
+    expect(result.output).toContain('installing @automagik/omni@latest from the npm registry instead');
+    expect(result.code).not.toBe(4);
+  });
+
+  test('a lane that names no release on the channel yet falls back to npm, as before', async () => {
+    const pkg = fakePackage(join(work, 'nochannel-pkg'));
+    const result = await run(
+      'no-channel',
+      (base) => {
+        const { bytes, signature } = lane(base, pkg, 'next');
+        return { '/channels.json': bytes, '/channels.json.sig': signature };
+      },
+      { env: NO_NPM },
+    );
+    expect(result.output).toContain('names no latest release yet');
+    expect(result.output).toContain('installing @automagik/omni@latest from the npm registry instead');
+    expect(result.code).not.toBe(4);
+  });
+
+  test('a HOME with a space installs and keeps the file', async () => {
+    const pkg = fakePackage(join(work, 'space-pkg'));
+    const result = await run(
+      'space',
+      (base) => {
+        const { bytes, signature } = lane(base, pkg);
+        return {
+          '/channels.json': bytes,
+          '/channels.json.sig': signature,
+          [`/automagik-omni-${VERSION}.tgz`]: pkg,
+          [`/automagik-omni-${VERSION}.tgz.bundle`]: '{}',
+        };
+      },
+      { env: { HOME_NAME: 'my home' } },
+    );
+    expect(result.code).toBe(0);
+    expect(existsSync(join(result.home, '.omni', 'releases', `automagik-omni-${VERSION}.tgz`))).toBe(true);
+  });
+  // install-client.sh runs install.sh --cli from the dev branch first. A release that does not
+  // verify (exit 4) stops it: it must not go on to install @automagik/omni from npm instead.
+  for (const [status, stops] of [
+    [4, true],
+    [1, false],
+  ] as const) {
+    test(`install-client.sh ${stops ? 'stops' : 'falls back to npm'} when install.sh exits ${status}`, async () => {
+      const dir = join(work, `client-${status}`);
+      const home = join(dir, 'home');
+      const bin = join(dir, 'bin');
+      mkdirSync(join(home, '.bun', 'bin'), { recursive: true });
+      mkdirSync(bin, { recursive: true });
+      const fixture = (path: string, body: string) => writeFileSync(path, `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+      const bunBody = `if [[ "$1" == --version ]]; then echo '${BUN}'; else echo "bun $*" >> "${dir}/bun.log"; fi`;
+      fixture(join(bin, 'bun'), bunBody);
+      fixture(join(home, '.bun', 'bin', 'bun'), bunBody);
+      fixture(join(bin, 'curl'), `[[ "$*" == *omni/dev/install.sh* ]] || exit 91\necho 'exit ${status}'`);
+      for (const cmd of ['git', 'omni']) fixture(join(bin, cmd), 'echo fixture');
+      const child = Bun.spawn(['/bin/bash', join(ROOT, 'install-client.sh'), '--no-color'], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: { HOME: home, PATH: `${bin}:/usr/bin:/bin`, NO_COLOR: '1' },
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      const bunLog = existsSync(join(dir, 'bun.log')) ? readFileSync(join(dir, 'bun.log'), 'utf8') : '';
+      if (stops) {
+        expect(code).toBe(1);
+        expect(stdout + stderr).toContain('did not verify');
+        expect(bunLog).not.toContain('add -g @automagik/omni');
+      } else {
+        expect(bunLog).toContain('add -g @automagik/omni@latest');
+      }
+    });
+  }
 });

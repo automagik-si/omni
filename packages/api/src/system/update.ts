@@ -28,7 +28,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { EventBus } from '@omni/core';
 import { createLogger } from '@omni/core';
-import { fetchReleaseChannels, releaseChannelsUrl } from '@omni/core/release-channels';
+import { ReleaseChannelsError, fetchReleaseChannels, releaseChannelsUrl } from '@omni/core/release-channels';
 import { z } from 'zod';
 import { type Login, ownerAccount } from '../login';
 import {
@@ -255,7 +255,11 @@ export function createSystemUpdater(deps: SystemUpdaterDeps): SystemUpdater {
       });
       return published(channels.channels[config.channel]);
     } catch (error) {
-      log.debug('Could not read the release lane; asking the npm registry', { error: String(error) });
+      // A lane that was read but does not verify is said out loud: a key rotation, or tampering.
+      const refused = error instanceof ReleaseChannelsError && error.kind === 'invalid';
+      const detail = { error: String(error) };
+      if (refused) log.warn('The release lane does not verify; asking the npm registry', detail);
+      else log.debug('Could not read the release lane; asking the npm registry', detail);
       return null;
     }
   }

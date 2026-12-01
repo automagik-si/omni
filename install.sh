@@ -27,10 +27,11 @@
 # before, with a warning. A file that does not verify is never installed.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
 #   curl -fsSL <…>/install.sh | bash -s -- --cli       # CLI only (no server bootstrap)
 #   curl -fsSL <…>/install.sh | bash -s -- --server    # Default; runs full wizard
-#   OMNI_CHANNEL=next curl -fsSL <…>/install.sh | bash # dev builds
+#   curl -fsSL <…>/install.sh | OMNI_CHANNEL=next bash # dev builds (the variable goes on bash)
+# The script is the same on every branch: the channel, not the branch, picks the release.
 #
 # Exit codes: 0 ok | 1 generic | 4 verification failed | 5 download failed
 # ============================================================================
@@ -50,7 +51,8 @@ LANE_KEY_ID='omni-2026-10'
 LANE_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAa1ZDA6O54kba66SFR536+hIOGhiDZQZZRuvGKEkqh5w=
 -----END PUBLIC KEY-----'
-COSIGN_IDENTITY_REGEXP="^https://github\\.com/${REPO}/\\.github/workflows/sign-attest\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$"
+# The release workflow's identity; fetch_release_package pins it to the version it installs.
+COSIGN_IDENTITY_PREFIX="^https://github\\.com/${REPO}/\\.github/workflows/sign-attest\\.yml@refs/tags/v"
 COSIGN_ISSUER='https://token.actions.githubusercontent.com'
 COSIGN_VERSION='v2.4.1'
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
@@ -118,6 +120,7 @@ ensure_bun() {
   curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4" >/dev/null 2>&1 || fail "Bun download/install failed; install Bun 1.4.4 manually and re-run."
   export BUN_INSTALL="$HOME/.bun"
   export PATH="$BUN_INSTALL/bin:$PATH"
+  BUN_JUST_INSTALLED=1
   has bun || fail "bun install failed; install manually from https://bun.sh and re-run."
   [[ "$(bun --version)" == "1.4.4" ]] || fail "Bun 1.4.4 is required; check which bun is on PATH."
   ok "bun $(bun --version) installed"
@@ -136,13 +139,19 @@ read_lane() {
       const [file, sigFile] = process.argv.slice(-2);
       const bytes = readFileSync(file);
       const signature = Buffer.from(readFileSync(sigFile, "utf8").trim(), "base64");
+      // The signature first, over the exact bytes; only then is anything in them read.
+      let verified = false;
+      try { verified = verify(null, bytes, createPublicKey(process.env.OMNI_LANE_KEY), signature); } catch {}
+      if (!verified) { console.error("channels.json does not match its signature"); process.exit(4); }
       const lane = JSON.parse(bytes.toString("utf8"));
       if (lane.keyId !== process.env.OMNI_LANE_KEY_ID) { console.error("channels.json is signed by an unknown key"); process.exit(4); }
-      if (!verify(null, bytes, createPublicKey(process.env.OMNI_LANE_KEY), signature)) { console.error("channels.json does not match its signature"); process.exit(4); }
       if (lane.schemaVersion !== 1 || lane.publisher !== "omni" || lane.kind !== "omni-channels") { console.error("channels.json is not a release lane"); process.exit(4); }
       const version = lane.channels?.[process.env.OMNI_LANE_CHANNEL];
       const release = (lane.releases ?? []).find((r) => r.version === version);
-      const pkg = release?.package;
+      // A channel the lane does not name yet (it may be absent before its first release): exit 3,
+      // so the caller installs from the npm registry as before. Exit 4 stays for what does not verify.
+      if (version === undefined || !release) { console.error(`channels.json names no ${process.env.OMNI_LANE_CHANNEL} release yet`); process.exit(3); }
+      const pkg = release.package;
       const ok = typeof version === "string" && /^\d+\.\d{6}\.\d+$/.test(version) && pkg
         && pkg.name === `automagik-omni-${version}.tgz` && /^[0-9a-f]{64}$/.test(pkg.sha256)
         && /^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost):)/.test(pkg.url) && Number.isInteger(pkg.size);
@@ -173,20 +182,23 @@ find_cosign() {
   printf '%s' "$TMP_DIR/cosign"
 }
 
-# The verified package path on stdout; exit 3 (lane unreachable) lets the caller fall back.
+# The verified package path on stdout; exit 3 (lane unreachable, or no release on the channel
+# yet) lets the caller fall back to npm. Anything that does not verify fails with 4.
 fetch_release_package() {
-  local channel="$1" line version url sha size bundle dir file cosign
-  if ! curl -fsSL --retry 3 --connect-timeout 10 -o "$TMP_DIR/channels.json" "$LANE_URL" 2>/dev/null ||
-     ! curl -fsSL --retry 3 --connect-timeout 10 -o "$TMP_DIR/channels.json.sig" "${LANE_URL}.sig" 2>/dev/null; then
+  local channel="$1" line version url sha size bundle dir file cosign lane_status=0
+  if ! curl -fsSL --retry 3 --connect-timeout 10 --max-filesize 2097152 -o "$TMP_DIR/channels.json" "$LANE_URL" 2>/dev/null ||
+     ! curl -fsSL --retry 3 --connect-timeout 10 --max-filesize 4096 -o "$TMP_DIR/channels.json.sig" "${LANE_URL}.sig" 2>/dev/null; then
     return 3
   fi
-  line="$(read_lane "$channel")" || fail "Omni's release lane did not verify; nothing was installed." 4
+  line="$(read_lane "$channel")" || lane_status=$?
+  [[ "$lane_status" -ne 3 ]] || return 3
+  [[ "$lane_status" -eq 0 ]] || fail "Omni's release lane did not verify; nothing was installed." 4
   read -r version url sha size bundle <<<"$line"
   dir="$HOME/.omni/releases"
   file="$dir/automagik-omni-${version}.tgz"
   mkdir -p "$dir"; chmod 700 "$dir" 2>/dev/null || true
   printf "Downloading Omni %s (%s)...\n" "$version" "$channel" >&2
-  curl -fsSL --retry 3 --connect-timeout 10 -o "$TMP_DIR/pkg.tgz" "$url" || fail "download failed: $url" 5
+  curl -fsSL --retry 3 --connect-timeout 10 --max-filesize 268435456 -o "$TMP_DIR/pkg.tgz" "$url" || fail "download failed: $url" 5
   [[ "$(sha256_file "$TMP_DIR/pkg.tgz")" == "$sha" ]] ||
     fail "automagik-omni-${version}.tgz does not match the signed release lane; nothing was installed." 4
   [[ "$(wc -c < "$TMP_DIR/pkg.tgz" | tr -d ' ')" == "$size" ]] ||
@@ -195,7 +207,7 @@ fetch_release_package() {
   if [[ -n "$cosign" ]]; then
     curl -fsSL --retry 3 --connect-timeout 10 -o "$TMP_DIR/pkg.tgz.bundle" "$bundle" || fail "download failed: $bundle" 5
     "$cosign" verify-blob --bundle "$TMP_DIR/pkg.tgz.bundle" \
-      --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
+      --certificate-identity-regexp "${COSIGN_IDENTITY_PREFIX}${version//./\\.}\$" \
       --certificate-oidc-issuer "$COSIGN_ISSUER" "$TMP_DIR/pkg.tgz" >/dev/null 2>&1 ||
       fail "cosign did not verify automagik-omni-${version}.tgz; nothing was installed." 4
     ok "cosign verify-blob: OK"
@@ -204,6 +216,7 @@ fetch_release_package() {
   fi
   mv "$TMP_DIR/pkg.tgz" "$file"
   printf '%s  %s\n' "$sha" "automagik-omni-${version}.tgz" > "${file}.sha256"
+  chmod 600 "$file" "${file}.sha256"
   ok "automagik-omni-${version}.tgz verified (sha256 ${sha:0:12}…)"
   printf '%s' "$file"
 }
@@ -215,7 +228,7 @@ install_cli() {
     printf "Installing %s from its GitHub release...\n" "$PACKAGE"
     bun add -g --force "$file" >/dev/null 2>&1 || fail "bun add -g ${file} failed"
   elif [[ "$status" -eq 3 ]]; then
-    warn "Omni's release lane could not be reached; installing ${PACKAGE}@${channel} from the npm registry instead."
+    warn "Omni's release lane could not be reached or names no ${channel} release yet; installing ${PACKAGE}@${channel} from the npm registry instead."
     bun add -g "${PACKAGE}@${channel}" >/dev/null 2>&1 || fail "bun add -g ${PACKAGE}@${channel} failed"
   else
     exit "$status"
@@ -243,6 +256,10 @@ main() {
   install_cli "$channel"
   [[ "$mode" != "--cli" ]] && bootstrap_server
   ok "Installation complete. Next: omni status, omni instances list, omni --help."
+  # Bun (and so omni) went into ~/.bun/bin on this run's PATH only; the caller's shell lacks it.
+  if [[ "${BUN_JUST_INSTALLED:-0}" == "1" ]]; then
+    warn "Open a new terminal, or run: export PATH=\"\$HOME/.bun/bin:\$PATH\""
+  fi
 }
 
 main "$@"

@@ -66,8 +66,19 @@ const ChannelsSchema = z.object({
 });
 export type OmniReleaseChannels = z.infer<typeof ChannelsSchema>;
 
+/**
+ * `unreachable`: the lane could not be read (HTTP error, a published lane not there yet); callers
+ * fall back quietly. `invalid`: it was read but does not verify or is not a release lane; callers
+ * still fall back, but say so, since that is either a key rotation or tampering.
+ */
 export class ReleaseChannelsError extends Error {
   override name = 'ReleaseChannelsError';
+  constructor(
+    message: string,
+    readonly kind: 'unreachable' | 'invalid' = 'invalid',
+  ) {
+    super(message);
+  }
 }
 
 /** The manifest in `bytes` when `signature` is one of `keys`' over exactly those bytes. */
@@ -76,21 +87,24 @@ export function verifyReleaseChannels(
   signature: string,
   keys: readonly { keyId: string; publicKey: string }[] = OMNI_RELEASE_KEYS,
 ): OmniReleaseChannels {
+  // The signature first, over the exact bytes; only then is anything in them read.
+  const signed = Buffer.from(signature.trim(), 'base64');
+  const key = keys.find((entry) => {
+    try {
+      return verifyBytes(null, bytes, createPublicKey(entry.publicKey), signed);
+    } catch {
+      return false;
+    }
+  });
+  if (!key) throw new ReleaseChannelsError('channels.json does not match its signature');
   let raw: { keyId?: unknown };
   try {
     raw = JSON.parse(Buffer.from(bytes).toString('utf8'));
   } catch {
     throw new ReleaseChannelsError('channels.json is not JSON');
   }
-  const key = keys.find((entry) => entry.keyId === raw?.keyId);
-  if (!key) throw new ReleaseChannelsError(`channels.json is signed by an unknown key (${String(raw?.keyId)})`);
-  let valid = false;
-  try {
-    valid = verifyBytes(null, bytes, createPublicKey(key.publicKey), Buffer.from(signature.trim(), 'base64'));
-  } catch {
-    valid = false;
-  }
-  if (!valid) throw new ReleaseChannelsError('channels.json does not match its signature');
+  if (raw?.keyId !== key.keyId)
+    throw new ReleaseChannelsError(`channels.json names key ${String(raw?.keyId)}, not ${key.keyId}`);
   const parsed = ChannelsSchema.safeParse(raw);
   if (!parsed.success) throw new ReleaseChannelsError(`channels.json is not a release lane: ${parsed.error.message}`);
   return parsed.data;
@@ -137,7 +151,7 @@ export async function fetchReleaseChannels(options: FetchReleaseChannelsOptions 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const get = async (target: string) => {
     const response = await fetchImpl(target, { signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
-    if (!response.ok) throw new ReleaseChannelsError(`${target} answered HTTP ${response.status}`);
+    if (!response.ok) throw new ReleaseChannelsError(`${target} answered HTTP ${response.status}`, 'unreachable');
     return readCapped(response, MAX_MANIFEST_BYTES);
   };
   const [bytes, signature] = await Promise.all([get(url), get(`${url}.sig`)]);
