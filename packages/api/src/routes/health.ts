@@ -41,6 +41,7 @@ import packageJson from '../../package.json';
 import { getAgentKeyRepairHealth } from '../agent-key-repair-state';
 import { isLoopbackAddress } from '../lib/loopback-address';
 import { safeErrorMessage } from '../middleware/error';
+import { hasNatsBootFailed } from '../nats-state';
 import { arePluginsDegraded, getPluginsDegradedReason } from '../plugin-state';
 import type { AppVariables, HealthCheck, HealthResponse } from '../types';
 
@@ -80,6 +81,12 @@ export const getHealth = async (c: Context<{ Variables: AppVariables }>) => {
     natsCheck = connected
       ? { status: 'ok', details: { connected: true } }
       : { status: 'error', details: { connected: false }, error: 'NATS connection is not established' };
+  } else if (hasNatsBootFailed()) {
+    natsCheck = {
+      status: 'error',
+      details: { connected: false, reason: 'Boot connection failed' },
+      error: 'NATS failed to connect at startup',
+    };
   } else {
     natsCheck = { status: 'ok', details: { connected: false, reason: 'Not configured' } };
   }
