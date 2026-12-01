@@ -6,6 +6,12 @@ import type { OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
 import { ChannelTypeSchema } from '@omni/core';
 import { z } from '../../lib/zod-openapi';
 import { ErrorSchema, PaginationMetaSchema, SuccessSchema } from './common';
+
+/** Contacts cursor contract (omni-F7). Opaque except for the legacy ISO form, which stays accepted. */
+const ContactsCursorDescription =
+  'Opaque cursor from a previous `meta.cursor`; omit (or send empty) for the first page. A bare ISO-8601 datetime ' +
+  '(the stored-identities cursor emitted by earlier releases) is still accepted. Anything else that was not issued ' +
+  'by this endpoint is rejected with 400 INVALID_CURSOR.';
 import { FollowUpSequenceConfigOpenApiSchema } from './follow-up';
 
 /**
@@ -1184,15 +1190,24 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
     operationId: 'listInstanceContacts',
     tags: ['Instances', 'Contacts'],
     summary: 'List contacts',
-    description: 'List contacts for an instance. For Discord, requires guildId query parameter.',
+    description:
+      'List contacts for an instance. For Discord, requires guildId query parameter and pages the guild on the provider ' +
+      '(ascending user id), so guilds larger than 1,000 members are fully reachable. Pass `meta.cursor` back unchanged ' +
+      'to get the next page: a cursor is served from the source that issued it (plugin, Discord guild, or stored ' +
+      'identities) and is bound to that source and guild.',
     request: {
       params: z.object({
         id: z.string().uuid().openapi({ description: 'Instance UUID' }),
       }),
       query: z.object({
         limit: z.number().int().min(1).max(1000).default(100).openapi({ description: 'Maximum items to return' }),
-        cursor: z.string().optional().openapi({ description: 'Pagination cursor' }),
+        cursor: z.string().optional().openapi({ description: ContactsCursorDescription }),
         guildId: z.string().optional().openapi({ description: 'Guild ID (required for Discord)' }),
+        search: z
+          .string()
+          .optional()
+          .openapi({ description: 'Case-insensitive match on name, phone or platform user id' }),
+        excludeGroups: z.enum(['true', 'false']).optional().openapi({ description: 'Drop group chats from the list' }),
       }),
     },
     responses: {
@@ -1204,15 +1219,21 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
               items: z.array(ContactSchema),
               meta: z.object({
                 totalFetched: z.number(),
+                totalMatched: z
+                  .number()
+                  .optional()
+                  .openapi({ description: 'Items matching the filters across all pages (plugin-listed sources only)' }),
                 hasMore: z.boolean(),
-                cursor: z.string().optional(),
+                cursor: z.string().optional().openapi({ description: 'Next-page cursor; absent on the last page' }),
               }),
             }),
           },
         },
       },
       400: {
-        description: 'Not supported or missing guildId',
+        description:
+          'Not supported, missing guildId (VALIDATION_ERROR), or INVALID_CURSOR: the cursor is malformed, carries a ' +
+          'non-UUID identity id, or was issued for another source or guild',
         content: { 'application/json': { schema: ErrorSchema } },
       },
       404: { description: 'Instance not found', content: { 'application/json': { schema: ErrorSchema } } },
@@ -1233,7 +1254,10 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
       }),
       query: z.object({
         limit: z.number().int().min(1).max(1000).default(100).openapi({ description: 'Maximum items to return' }),
-        cursor: z.string().optional().openapi({ description: 'Pagination cursor' }),
+        cursor: z.string().optional().openapi({
+          description: 'Opaque cursor from a previous `meta.cursor`; omit (or send empty) for the first page',
+        }),
+        search: z.string().optional().openapi({ description: 'Case-insensitive match on group name or id' }),
       }),
     },
     responses: {
@@ -1245,14 +1269,21 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
               items: z.array(GroupSchema),
               meta: z.object({
                 totalFetched: z.number(),
+                totalMatched: z
+                  .number()
+                  .optional()
+                  .openapi({ description: 'Items matching the filters across all pages (plugin-listed sources only)' }),
                 hasMore: z.boolean(),
-                cursor: z.string().optional(),
+                cursor: z.string().optional().openapi({ description: 'Next-page cursor; absent on the last page' }),
               }),
             }),
           },
         },
       },
-      400: { description: 'Not supported', content: { 'application/json': { schema: ErrorSchema } } },
+      400: {
+        description: 'Not supported, or INVALID_CURSOR: the cursor is malformed or was not issued by this endpoint',
+        content: { 'application/json': { schema: ErrorSchema } },
+      },
       404: { description: 'Instance not found', content: { 'application/json': { schema: ErrorSchema } } },
       500: { description: 'Groups fetch failed', content: { 'application/json': { schema: ErrorSchema } } },
     },

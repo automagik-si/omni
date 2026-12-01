@@ -3015,30 +3015,67 @@ async function enrichContactNames(
   }
 }
 
-const offsetCursorSchema = z.object({ offset: z.number().int().nonnegative() });
+/**
+ * Pagination cursors for `GET /instances/:id/contacts` and `/groups` (omni-F7).
+ *
+ * Every cursor the API emits names the source that produced it, and a
+ * continuation is served from that source only — never re-chosen from whatever
+ * the plugin answers now — so a cursor the API issued is never refused because
+ * the plugin went empty or came back between pages:
+ *   - `plugin`: offset into the plugin's full contact (or group) list;
+ *   - `discord`: provider-side paging, the last Discord user id already served
+ *     (`after`), bound to the guild it walks;
+ *   - `identities`: the `platform_identities` fallback (see `decodeIdentityCursor`;
+ *     bare ISO datetimes, the format emitted before, stay accepted).
+ * All cursors are opaque base64url JSON except the legacy ISO form.
+ */
+const pluginCursorSchema = z.object({ src: z.literal('plugin'), offset: z.number().int().nonnegative() });
+const discordCursorSchema = z.object({
+  src: z.literal('discord'),
+  guildId: z.string().min(1),
+  after: z.string().regex(/^\d{1,20}$/),
+});
+
+type ContactsCursor =
+  | { src: 'plugin'; offset: number }
+  | { src: 'discord'; guildId: string; after: string }
+  | { src: 'identities'; raw: string };
+
+const INVALID_CURSOR_BODY = { error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } } as const;
 
 function normalizeCursor(cursor: string | undefined): string | undefined {
   return cursor === '' ? undefined : cursor;
 }
 
-function encodeOffsetCursor(offset: number): string {
-  return Buffer.from(JSON.stringify({ offset })).toString('base64url');
+function encodeCursorJson(value: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(value)).toString('base64url');
 }
 
-function decodeOffsetCursor(raw: string): number | null {
+function decodeCursorJson(raw: string): unknown {
   try {
-    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
-    const validated = offsetCursorSchema.safeParse(parsed);
-    return validated.success ? validated.data.offset : null;
+    return JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
   } catch {
-    return null;
+    return undefined;
   }
 }
 
-function resolveOffsetOrNull(cursor: string | undefined): number | null {
-  const normalized = normalizeCursor(cursor);
-  if (normalized === undefined) return 0;
-  return decodeOffsetCursor(normalized);
+function encodePluginCursor(offset: number): string {
+  return encodeCursorJson({ src: 'plugin', offset });
+}
+
+function decodePluginCursor(raw: string): number | null {
+  const parsed = pluginCursorSchema.safeParse(decodeCursorJson(raw));
+  return parsed.success ? parsed.data.offset : null;
+}
+
+function decodeContactsCursor(raw: string): ContactsCursor | null {
+  const json = decodeCursorJson(raw);
+  const plugin = pluginCursorSchema.safeParse(json);
+  if (plugin.success) return plugin.data;
+  const discord = discordCursorSchema.safeParse(json);
+  if (discord.success) return discord.data;
+  if (decodeIdentityCursor(raw)) return { src: 'identities', raw };
+  return null;
 }
 
 type PluginContact = {
@@ -3051,37 +3088,221 @@ type PluginContact = {
   metadata?: Record<string, unknown>;
 };
 
-function filterAndPageContacts(
-  contacts: PluginContact[],
-  options: { limit: number; offset: number; search?: string; excludeGroups?: boolean },
-) {
-  let filtered = contacts;
-  if (options.search) {
-    const q = options.search.toLowerCase();
-    filtered = filtered.filter(
-      (c) => c.name?.toLowerCase().includes(q) || c.phone?.includes(q) || c.platformUserId.toLowerCase().includes(q),
+type FetchContactsFn = (
+  instanceId: string,
+  options: Record<string, unknown>,
+) => Promise<{ totalFetched: number; contacts: PluginContact[] }>;
+
+type ContactFilters = { search?: string; excludeGroups?: boolean };
+
+function contactMatches(contact: PluginContact, filters: ContactFilters): boolean {
+  if (filters.excludeGroups && contact.isGroup) return false;
+  if (filters.search) {
+    const q = filters.search.toLowerCase();
+    return (
+      !!contact.name?.toLowerCase().includes(q) ||
+      !!contact.phone?.includes(q) ||
+      contact.platformUserId.toLowerCase().includes(q)
     );
   }
-  if (options.excludeGroups) {
-    filtered = filtered.filter((c) => !c.isGroup);
-  }
+  return true;
+}
+
+function toContactItem(contact: PluginContact) {
+  return {
+    platformUserId: contact.platformUserId,
+    displayName: contact.name,
+    phone: contact.phone,
+    avatarUrl: contact.profilePicUrl,
+    isGroup: contact.isGroup,
+    isBusiness: contact.isBusiness,
+    platformMetadata: contact.metadata,
+  };
+}
+
+function pageContactsByOffset(contacts: PluginContact[], options: ContactFilters & { limit: number; offset: number }) {
+  const filtered = contacts.filter((contact) => contactMatches(contact, options));
   const page = filtered.slice(options.offset, options.offset + options.limit);
   const nextOffset = options.offset + page.length;
   const hasMore = nextOffset < filtered.length;
+  return { page, totalMatched: filtered.length, hasMore, cursor: hasMore ? encodePluginCursor(nextOffset) : undefined };
+}
+
+/** Discord's per-request maximum for `GET /guilds/{id}/members`. */
+const DISCORD_MEMBERS_PAGE_MAX = 1000;
+/**
+ * Provider pages one request may scan while filling a filtered page (search /
+ * excludeGroups). Past this the response carries what matched so far and a
+ * cursor at the last scanned member, so a sparse search over a huge guild costs
+ * bounded work per request instead of walking the whole guild.
+ */
+const DISCORD_MAX_PAGES_PER_REQUEST = 10;
+
+/**
+ * Page a Discord guild on the provider: members in ascending user-id order,
+ * starting after `after`, until `limit` matches plus one look-ahead match (for an
+ * exact `hasMore`), the end of the guild, or the per-request scan budget.
+ */
+async function pageDiscordContacts(
+  fetchContacts: FetchContactsFn,
+  instanceId: string,
+  options: ContactFilters & { guildId: string; after: string; limit: number },
+) {
+  const filtered = !!options.search || !!options.excludeGroups;
+  const page: PluginContact[] = [];
+  let scannedAfter = options.after;
+  let totalFetched = 0;
+  let providerPages = 0;
+
+  for (;;) {
+    const want = filtered
+      ? DISCORD_MEMBERS_PAGE_MAX
+      : Math.min(DISCORD_MEMBERS_PAGE_MAX, options.limit + 1 - page.length);
+    const result = await fetchContacts(instanceId, { guildId: options.guildId, limit: want, after: scannedAfter });
+    providerPages += 1;
+    totalFetched += result.contacts.length;
+
+    for (const contact of result.contacts) {
+      if (!contactMatches(contact, options)) {
+        scannedAfter = contact.platformUserId;
+        continue;
+      }
+      if (page.length === options.limit) {
+        // Look-ahead match found: more pages exist; resume after the last served member.
+        const last = page[page.length - 1] as PluginContact;
+        return { page, totalFetched, hasMore: true, after: last.platformUserId, firstPageEmpty: false };
+      }
+      page.push(contact);
+      scannedAfter = contact.platformUserId;
+    }
+
+    const exhausted = result.contacts.length < want;
+    if (exhausted) {
+      return {
+        page,
+        totalFetched,
+        hasMore: false,
+        after: undefined,
+        firstPageEmpty: providerPages === 1 && result.contacts.length === 0,
+      };
+    }
+    if (providerPages >= DISCORD_MAX_PAGES_PER_REQUEST) {
+      // Scan budget spent: hand back what matched and resume after the last scanned member.
+      return { page, totalFetched, hasMore: true, after: scannedAfter, firstPageEmpty: false };
+    }
+  }
+}
+
+/**
+ * Decode a contacts cursor and check it belongs to this request: a continuation
+ * is bound to the source (and, for Discord, the guild) that issued it.
+ */
+function resolveContactsCursor(
+  cursor: string | undefined,
+  channel: string,
+  guildId: string | undefined,
+): { ok: true; cursor: ContactsCursor | null } | { ok: false } {
+  const normalized = normalizeCursor(cursor);
+  if (normalized === undefined) return { ok: true, cursor: null };
+  const parsed = decodeContactsCursor(normalized);
+  if (!parsed) return { ok: false };
+  if (parsed.src === 'discord' && (channel !== 'discord' || parsed.guildId !== guildId)) return { ok: false };
+  if (parsed.src === 'plugin' && channel === 'discord') return { ok: false };
+  return { ok: true, cursor: parsed };
+}
+
+type ContactsPageRequest = ContactFilters & {
+  instanceId: string;
+  channel: string;
+  fetchContacts: FetchContactsFn;
+  services: Services;
+  cursor: ContactsCursor | null;
+  guildId: string | undefined;
+  limit: number;
+};
+
+async function identitiesContactsPage(request: ContactsPageRequest, identityCursor: string | undefined) {
+  const result = await request.services.persons.listIdentitiesByInstance(request.instanceId, {
+    limit: request.limit,
+    cursor: identityCursor,
+  });
   return {
-    items: page.map((contact) => ({
-      platformUserId: contact.platformUserId,
-      displayName: contact.name,
-      phone: contact.phone,
-      avatarUrl: contact.profilePicUrl,
-      isGroup: contact.isGroup,
-      isBusiness: contact.isBusiness,
-      platformMetadata: contact.metadata,
+    items: result.items.map((identity) => ({
+      platformUserId: identity.platformUserId,
+      displayName: identity.platformUsername,
+      avatarUrl: identity.profilePicUrl,
+      isGroup: false,
+      platformMetadata: identity.profileData as Record<string, unknown> | undefined,
     })),
-    totalMatched: filtered.length,
-    hasMore,
-    cursor: hasMore ? encodeOffsetCursor(nextOffset) : undefined,
+    meta: {
+      totalFetched: result.items.length,
+      hasMore: result.hasMore,
+      cursor: result.hasMore ? result.cursor : undefined,
+    },
   };
+}
+
+async function discordContactsPage(request: ContactsPageRequest, guildId: string) {
+  const paged = await pageDiscordContacts(request.fetchContacts, request.instanceId, {
+    guildId,
+    after: request.cursor?.src === 'discord' ? request.cursor.after : '0',
+    limit: request.limit,
+    search: request.search,
+    excludeGroups: request.excludeGroups,
+  });
+  // First page of an empty guild: fall back to stored identities, as before.
+  if (!request.cursor && paged.firstPageEmpty) {
+    return identitiesContactsPage(request, undefined);
+  }
+  await enrichContactNames(paged.page, request.services, request.instanceId);
+  return {
+    items: paged.page.map(toContactItem),
+    meta: {
+      totalFetched: paged.totalFetched,
+      hasMore: paged.hasMore,
+      cursor:
+        paged.hasMore && paged.after ? encodeCursorJson({ src: 'discord', guildId, after: paged.after }) : undefined,
+    },
+  };
+}
+
+async function pluginContactsPage(request: ContactsPageRequest) {
+  const result = await request.fetchContacts(request.instanceId, {});
+  // Only an uncursored request picks its source from the plugin's answer; a
+  // `plugin` continuation stays on the plugin even if it now returns nothing.
+  if (!request.cursor && result.contacts.length === 0) {
+    return identitiesContactsPage(request, undefined);
+  }
+
+  // Enrich contacts that have no name from platform_identities (GH #307)
+  await enrichContactNames(result.contacts, request.services, request.instanceId);
+
+  const paged = pageContactsByOffset(result.contacts, {
+    limit: request.limit,
+    offset: request.cursor?.src === 'plugin' ? request.cursor.offset : 0,
+    search: request.search,
+    excludeGroups: request.excludeGroups,
+  });
+  return {
+    items: paged.page.map(toContactItem),
+    meta: {
+      totalFetched: result.totalFetched,
+      totalMatched: paged.totalMatched,
+      hasMore: paged.hasMore,
+      cursor: paged.cursor,
+    },
+  };
+}
+
+/** Serve one contacts page from the source the cursor names (or, uncursored, the plugin first). */
+function listContactsPage(request: ContactsPageRequest) {
+  if (request.cursor?.src === 'identities') {
+    return identitiesContactsPage(request, request.cursor.raw);
+  }
+  if (request.channel === 'discord') {
+    return discordContactsPage(request, request.guildId as string);
+  }
+  return pluginContactsPage(request);
 }
 
 // List contacts query schema
@@ -3128,83 +3349,29 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
     );
   }
 
+  if (instance.channel === 'discord' && !guildId) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'guildId is required for Discord instances' } }, 400);
+  }
+
+  const resolved = resolveContactsCursor(cursor, instance.channel, guildId);
+  if (!resolved.ok) {
+    return c.json(INVALID_CURSOR_BODY, 400);
+  }
+
   try {
-    type FetchContactsResult = {
-      totalFetched: number;
-      contacts: PluginContact[];
-    };
-
-    // Build options based on channel type
-    const normalizedCursor = normalizeCursor(cursor);
-    const decodedOffset = resolveOffsetOrNull(normalizedCursor);
-    const fetchOptions: Record<string, unknown> = {};
-    if (instance.channel === 'discord') {
-      if (!guildId) {
-        return c.json(
-          { error: { code: 'VALIDATION_ERROR', message: 'guildId is required for Discord instances' } },
-          400,
-        );
-      }
-      fetchOptions.guildId = guildId;
-      // Fetch one extra member (`offset + limit + 1`) so page 1 detects `hasMore`
-      // without fetching all 1000 members unnecessarily; Discord's single-call
-      // `guild.members.fetch({ limit })` caps at 1000 members per request.
-      fetchOptions.limit =
-        search || excludeGroups || decodedOffset === null ? 1000 : Math.min(1000, decodedOffset + limit + 1);
-    }
-
-    const result = await (
-      plugin as {
-        fetchContacts: (instanceId: string, options: Record<string, unknown>) => Promise<FetchContactsResult>;
-      }
-    ).fetchContacts(id, fetchOptions);
-
-    // If plugin returns contacts, use them
-    if (result.contacts.length > 0) {
-      const offset = decodedOffset;
-      if (offset === null) {
-        return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
-      }
-
-      // Enrich contacts that have no name from platform_identities (GH #307)
-      await enrichContactNames(result.contacts, services, id);
-
-      const paged = filterAndPageContacts(result.contacts, { limit, offset, search, excludeGroups });
-
-      return c.json({
-        items: paged.items,
-        meta: {
-          totalFetched: result.totalFetched,
-          totalMatched: paged.totalMatched,
-          hasMore: paged.hasMore,
-          cursor: paged.cursor,
-        },
-      });
-    }
-
-    if (normalizedCursor !== undefined && decodeIdentityCursor(normalizedCursor) === null) {
-      return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
-    }
-
-    // Fallback: get contacts from stored platform identities
-    const identitiesResult = await services.persons.listIdentitiesByInstance(id, { limit, cursor: normalizedCursor });
-
-    return c.json({
-      items: identitiesResult.items.map((identity) => ({
-        platformUserId: identity.platformUserId,
-        displayName: identity.platformUsername,
-        phone: identity.platformUserId.includes('@s.whatsapp.net') ? identity.platformUserId.split('@')[0] : undefined,
-        avatarUrl: identity.profilePicUrl,
-        isGroup: identity.platformUserId.includes('@g.us'),
-        isBusiness: undefined,
-        platformMetadata: identity.profileData as Record<string, unknown> | undefined,
-      })),
-      meta: {
-        totalFetched: identitiesResult.items.length,
-        hasMore: identitiesResult.hasMore,
-        cursor: identitiesResult.hasMore ? identitiesResult.cursor : undefined,
-      },
-    });
+    return c.json(
+      await listContactsPage({
+        instanceId: id,
+        channel: instance.channel,
+        fetchContacts: (plugin as unknown as { fetchContacts: FetchContactsFn }).fetchContacts.bind(plugin),
+        services,
+        cursor: resolved.cursor,
+        guildId,
+        limit,
+        search,
+        excludeGroups,
+      }),
+    );
   } catch (error) {
     const message = `Failed to fetch contacts: ${error instanceof Error ? error.message : 'Unknown error'}`;
     return c.json({ error: { code: 'CONTACTS_FETCH_FAILED', message } }, 500);
@@ -3229,9 +3396,9 @@ instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroup
   const normalizedCursor = normalizeCursor(cursor);
   let offset = 0;
   if (normalizedCursor !== undefined) {
-    const decoded = decodeOffsetCursor(normalizedCursor);
+    const decoded = decodePluginCursor(normalizedCursor);
     if (decoded === null) {
-      return c.json({ error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } }, 400);
+      return c.json(INVALID_CURSOR_BODY, 400);
     }
     offset = decoded;
   }
@@ -3307,7 +3474,7 @@ instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroup
         totalFetched: result.totalFetched,
         totalMatched: filtered.length,
         hasMore,
-        cursor: hasMore ? encodeOffsetCursor(nextOffset) : undefined,
+        cursor: hasMore ? encodePluginCursor(nextOffset) : undefined,
       },
     });
   } catch (error) {

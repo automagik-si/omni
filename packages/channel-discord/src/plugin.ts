@@ -274,14 +274,25 @@ export interface SyncContact {
   metadata?: Record<string, unknown>;
 }
 
+/** Discord's per-request maximum for `GET /guilds/{id}/members`. */
+const DISCORD_MEMBERS_PAGE_MAX = 1000;
+
 /**
  * Options for fetchContacts method
  */
 export interface FetchContactsOptions {
   /** Guild ID to fetch members from (required) */
   guildId: string;
-  /** Maximum number of members to fetch (default: 1000) */
+  /** Maximum number of members to fetch (default: 1000; capped at 1000 when `after` is set) */
   limit?: number;
+  /**
+   * Page through the guild over REST (`GET /guilds/{id}/members`): return up to
+   * `limit` members whose user id is greater than this snowflake, in ascending
+   * user-id order. Use `'0'` for the first page and the last returned
+   * `platformUserId` for the next one; a page shorter than `limit` is the end.
+   * Without it, members come from a single gateway request capped at `limit`.
+   */
+  after?: string;
   /** Callback for progress updates */
   onProgress?: (fetched: number) => void;
   /** Callback for each contact */
@@ -1330,8 +1341,16 @@ export class DiscordPlugin extends BaseChannelPlugin {
     }
 
     try {
-      // Fetch members with limit
-      const members = await guild.members.fetch({ limit });
+      // `after` pages over REST (ascending user id, at most 1000 per call), so callers
+      // can walk guilds of any size; otherwise one gateway request capped at `limit`.
+      const members =
+        options.after !== undefined
+          ? await guild.members.list({
+              limit: Math.min(limit, DISCORD_MEMBERS_PAGE_MAX),
+              after: options.after,
+              cache: false,
+            })
+          : await guild.members.fetch({ limit });
 
       for (const member of members.values()) {
         const contact: SyncContact = {

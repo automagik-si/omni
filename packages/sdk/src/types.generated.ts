@@ -1025,7 +1025,7 @@ export interface paths {
         };
         /**
          * List contacts
-         * @description List contacts for an instance. For Discord, requires guildId query parameter.
+         * @description List contacts for an instance. For Discord, requires guildId query parameter and pages the guild on the provider (ascending user id), so guilds larger than 1,000 members are fully reachable. Pass `meta.cursor` back unchanged to get the next page: a cursor is served from the source that issued it (plugin, Discord guild, or stored identities) and is bound to that source and guild.
          */
         get: operations["listInstanceContacts"];
         put?: never;
@@ -15007,6 +15007,8 @@ export interface operations {
                 limit?: number;
                 cursor?: string;
                 guildId?: string;
+                search?: string;
+                excludeGroups?: "true" | "false";
             };
             header?: never;
             path: {
@@ -15043,13 +15045,16 @@ export interface operations {
                         }[];
                         meta: {
                             totalFetched: number;
+                            /** @description Items matching the filters across all pages (plugin-listed sources only) */
+                            totalMatched?: number;
                             hasMore: boolean;
+                            /** @description Next-page cursor; absent on the last page */
                             cursor?: string;
                         };
                     };
                 };
             };
-            /** @description Not supported or missing guildId */
+            /** @description Not supported, missing guildId (VALIDATION_ERROR), or INVALID_CURSOR: the cursor is malformed, carries a non-UUID identity id, or was issued for another source or guild */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -15119,6 +15124,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 cursor?: string;
+                search?: string;
             };
             header?: never;
             path: {
@@ -15160,13 +15166,16 @@ export interface operations {
                         }[];
                         meta: {
                             totalFetched: number;
+                            /** @description Items matching the filters across all pages (plugin-listed sources only) */
+                            totalMatched?: number;
                             hasMore: boolean;
+                            /** @description Next-page cursor; absent on the last page */
                             cursor?: string;
                         };
                     };
                 };
             };
-            /** @description Not supported */
+            /** @description Not supported, or INVALID_CURSOR: the cursor is malformed or was not issued by this endpoint */
             400: {
                 headers: {
                     [name: string]: unknown;

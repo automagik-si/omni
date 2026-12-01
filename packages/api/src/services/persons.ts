@@ -3,7 +3,7 @@
  */
 
 import type { EventBus } from '@omni/core';
-import { NotFoundError } from '@omni/core';
+import { NotFoundError, ValidationError } from '@omni/core';
 import type { ChannelType } from '@omni/core/types';
 import type { Database } from '@omni/db';
 import {
@@ -21,32 +21,53 @@ import { changedRecordKeys, publishRecordChange } from '../lib/record-change-eve
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { canonicalizeHandle } from '../utils/canonical-handle';
 
-const identityCompositeCursorSchema = z.object({
+/**
+ * Cursor for `listIdentitiesByInstance` (the `platform_identities` source of
+ * `GET /instances/:id/contacts`). Opaque base64url JSON tagged `src: 'identities'`
+ * so the contacts route can pin a continuation to this source.
+ *
+ * `createdAt` is the row's exact `created_at` rendered by PostgreSQL in UTC with
+ * microseconds — a JS `Date` would truncate to milliseconds and skip rows whose
+ * timestamps differ below the millisecond. `id` must be a UUID: it is compared
+ * against the uuid primary key, so anything else is rejected here, at the API
+ * boundary, instead of failing the query.
+ *
+ * Bare ISO-8601 datetimes are the cursors this endpoint emitted before the
+ * composite cursor existed; they are still accepted (`created_at < iso`).
+ */
+const identityCursorSchema = z.object({
+  src: z.literal('identities'),
   createdAt: z.string().datetime(),
-  id: z.string().min(1),
+  id: z.string().uuid(),
 });
-const identityIsoCursorSchema = z.string().datetime();
+const identityIsoCursorSchema = z.string().datetime({ offset: true });
 
-export function encodeIdentityCursor(createdAt: Date, id: string): string {
-  return Buffer.from(JSON.stringify({ createdAt: createdAt.toISOString(), id })).toString('base64url');
+export type IdentityCursor = { kind: 'composite'; createdAt: string; id: string } | { kind: 'iso'; createdAt: Date };
+
+/** `createdAt` must be the PostgreSQL UTC text with microseconds (see `identityCursorCreatedAt`). */
+export function encodeIdentityCursor(createdAt: string, id: string): string {
+  return Buffer.from(JSON.stringify({ src: 'identities', createdAt, id })).toString('base64url');
 }
 
-export function decodeIdentityCursor(raw: string): { createdAt: Date; id?: string } | null {
-  try {
-    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
-    const composite = identityCompositeCursorSchema.safeParse(parsed);
-    if (composite.success) {
-      return { createdAt: new Date(composite.data.createdAt), id: composite.data.id };
-    }
-  } catch {
-    // Fall through to check legacy ISO datetime cursor format
-  }
+export function decodeIdentityCursor(raw: string): IdentityCursor | null {
   const iso = identityIsoCursorSchema.safeParse(raw);
   if (iso.success) {
-    return { createdAt: new Date(iso.data) };
+    return { kind: 'iso', createdAt: new Date(iso.data) };
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const composite = identityCursorSchema.safeParse(parsed);
+    if (composite.success) {
+      return { kind: 'composite', createdAt: composite.data.createdAt, id: composite.data.id };
+    }
+  } catch {
+    // not base64url JSON
   }
   return null;
 }
+
+/** `created_at` as UTC ISO-8601 text with full microsecond precision. */
+const identityCursorCreatedAt = sql<string>`to_char(${platformIdentities.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
 export interface PersonWithIdentities extends Person {
   identities: PlatformIdentity[];
@@ -753,38 +774,35 @@ export class PersonService {
     const fetchLimit = limit + 1;
 
     const conditions = [eq(platformIdentities.instanceId, instanceId)];
-    if (normalizedCursor) {
+    if (normalizedCursor !== undefined) {
       const decoded = decodeIdentityCursor(normalizedCursor);
-      if (decoded?.id) {
-        const tieBreak = or(
-          lt(platformIdentities.createdAt, decoded.createdAt),
-          and(eq(platformIdentities.createdAt, decoded.createdAt), lt(platformIdentities.id, decoded.id)),
-        );
-        if (tieBreak) conditions.push(tieBreak);
-      } else if (decoded) {
-        conditions.push(lt(platformIdentities.createdAt, decoded.createdAt));
-      } else {
-        conditions.push(sql`${platformIdentities.createdAt} < ${normalizedCursor}`);
+      if (!decoded) {
+        throw new ValidationError('Invalid pagination cursor', { cursor: ['INVALID_CURSOR'] });
       }
+      conditions.push(
+        decoded.kind === 'composite'
+          ? sql`(${platformIdentities.createdAt}, ${platformIdentities.id}) < (${decoded.createdAt}::timestamptz, ${decoded.id}::uuid)`
+          : lt(platformIdentities.createdAt, decoded.createdAt),
+      );
     }
 
-    const items = await this.db
-      .select()
+    const rows = await this.db
+      .select({ identity: platformIdentities, cursorCreatedAt: identityCursorCreatedAt })
       .from(platformIdentities)
       .where(and(...conditions))
       .orderBy(desc(platformIdentities.createdAt), desc(platformIdentities.id))
       .limit(fetchLimit);
 
-    const hasMore = items.length > limit;
+    const hasMore = rows.length > limit;
     if (hasMore) {
-      items.pop();
+      rows.pop();
     }
 
-    const lastItem = items[items.length - 1];
+    const lastRow = rows[rows.length - 1];
     return {
-      items,
+      items: rows.map((row) => row.identity),
       hasMore,
-      cursor: hasMore && lastItem ? encodeIdentityCursor(lastItem.createdAt, lastItem.id) : undefined,
+      cursor: hasMore && lastRow ? encodeIdentityCursor(lastRow.cursorCreatedAt, lastRow.identity.id) : undefined,
     };
   }
 
