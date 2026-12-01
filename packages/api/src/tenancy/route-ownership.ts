@@ -497,10 +497,12 @@ const PUBLIC_PRIVACY_CONTRACTS: readonly RouteOwnershipDeclaration[] = [
     justification:
       "ASC Brazil (ASCWhats GW) gateway callback. Auth-exempt for ASC's servers, which send no credential — " +
       'the ASC API documents no HMAC/signature mechanism. Authenticity rests on the per-instance path (an ' +
-      'unguessable instance UUID, the Gupshup precedent) plus an optional verify token (the `chave` registered ' +
-      'via ASC setWebhook) that the handler compares when configured on the instance. The tenant comes from the ' +
-      'server-side instance record addressed by the path, never from a body or header claim. Responses are ' +
-      'fixed 200 acks with no row data.',
+      'unguessable instance UUID, the Gupshup precedent) plus an optional verify token, registered in the URL as ' +
+      '`?token=` (ASC does not echo the setWebhook `chave` on deliveries). When the instance has one, a supplied ' +
+      'token is compared in constant time (401 on mismatch); a tokenless POST is accepted and counted in legacy ' +
+      'mode, or refused with 401 once the instance opts into strict mode. The tenant comes from the server-side ' +
+      'instance record addressed by the path, never from a body or header claim. Responses are fixed 200 acks ' +
+      'with no row data, or 401.',
   },
   {
     route: 'POST /api/v2/channels/zenvia/:instanceId/webhook',

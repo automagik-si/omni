@@ -23,6 +23,13 @@ export interface AscConfig {
   ascToken: string;
   /** Optional webhook verify token (the `chave` registered via ASC setWebhook). */
   webhookVerifyToken?: string;
+  /**
+   * Reject webhook POSTs that carry NO token (default false = legacy mode:
+   * accepted with a warning + metric). Enable only after the URL was
+   * re-registered with `?token=<webhookVerifyToken>` — ASC does not echo the
+   * `chave` on deliveries. Persisted as `profileMetadata.ascWebhookStrictToken`.
+   */
+  webhookStrictToken?: boolean;
 }
 
 /** `link`-form media object (ASC fetches the public URL, like Graph). */
