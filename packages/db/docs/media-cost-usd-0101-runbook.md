@@ -17,7 +17,7 @@ Instants used below:
 
 | Name | Meaning |
 |------|---------|
-| `T0` | When 0101 ran: the first boot of the release that carries it. Take it from the boot log line `Running database migrations`. |
+| `T0` | When 0101 ran: the first boot of the release that carries it (boot log line `Running database migrations`), or the pre-apply run below (CLI log line `Running migrations`). |
 | `T1` | When the last replica running an old writer stopped. |
 | `R`  | When the last replica running the new writers stopped, during a rollback. |
 | `D`  | During a redeploy after a rollback: when the conversion runs, with every writer stopped. |
@@ -26,9 +26,17 @@ Instants used below:
 
 0101 is one `UPDATE` over `media_content` (per tenant under enforcement, which
 uses `media_content_tenant_idx`). It runs inside the 60 s boot migration budget.
-On a very large table, apply the migrations before the rollout with
-`bun run packages/db/src/migrate.ts` (the same `applyMigrations()`, same lock),
-so that the boot finds 0101 already applied.
+On a very large table, apply the migrations before the rollout with the same
+`applyMigrations()` (same advisory lock), so the boot finds 0101 already applied:
+
+```sh
+cd packages/db && DATABASE_URL=<url> bun run src/migrate.ts
+```
+
+`<url>` is the migrating identity: the usual `DATABASE_URL`, or under tenancy
+enforcement the DDL identity (or a superuser). Pre-applying while the old
+release still serves traffic makes the old-replica sweep below mandatory, with
+`T0` = the pre-apply time.
 
 ## Rollout
 
@@ -62,6 +70,8 @@ the `UPDATE`.
 Reverting only the code brings back writers that store cents next to rows
 already in USD. Revert code and data together:
 
+0. If old replicas wrote after `T0`, finish the rollout sweep first. Otherwise
+   step 2 multiplies their cents again and they end up 10,000× too high.
 1. Stop every replica running the new writers. Record `R`.
 2. Put every row written before `R` back in cents:
 
@@ -91,6 +101,26 @@ UPDATE media_content SET cost_usd = cost_usd / 100
 ```
 
 With no writer running, `now()` is a valid `D`.
+
+## Rows without a tenant under enforcement
+
+When row security applies to the migrator (`omni_ddl` under `FORCE ROW LEVEL
+SECURITY`), 0101 converts tenant by tenant and cannot reach rows whose
+`tenant_id` is NULL. Enforcement expects none, but its apply script does not
+verify that. After the boot, as a superuser:
+
+```sql
+SELECT count(*) FROM media_content
+ WHERE tenant_id IS NULL AND cost_usd IS NOT NULL AND cost_usd <> 0
+   AND cost_usd = trunc(cost_usd) AND created_at < '<T0>';
+
+UPDATE media_content SET cost_usd = cost_usd / 100
+ WHERE tenant_id IS NULL AND cost_usd IS NOT NULL AND cost_usd <> 0
+   AND cost_usd = trunc(cost_usd) AND created_at < '<T0>';
+```
+
+When the migrator bypasses row security (legacy world, superuser, BYPASSRLS),
+0101 already converted these rows. Skip this step.
 
 ## Precision
 

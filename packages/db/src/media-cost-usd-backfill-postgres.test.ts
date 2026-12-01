@@ -20,7 +20,12 @@ import { dropDatabaseOrThrow } from './backfill/pg-testing';
 import { type Database, createDbHandle } from './client';
 import { applyMigrations } from './migrate';
 import { pgRoleUrl, provisionMigratedDatabase } from './pg-migrated-template';
-import { DEFAULT_ROLE_NAMES, applyTenantRlsEnforcement, readEnforcementState } from './tenancy-rls';
+import {
+  DEFAULT_ROLE_NAMES,
+  applyTenantRlsEnforcement,
+  readEnforcementState,
+  tablePolicyStatements,
+} from './tenancy-rls';
 import { applyTenancyRoles } from './tenancy-roles';
 
 const superUrl = process.env.OMNI_G3_POSTGRES_URL ?? '';
@@ -42,17 +47,45 @@ function entry(tag: string): JournalEntry {
   return found;
 }
 
+/**
+ * Test-only migration appended after 0101 in the same batch: it fails the batch
+ * if 0101 left a tenant context behind for the migrations that follow it.
+ */
+const LEAK_PROBE: JournalEntry = {
+  idx: 102,
+  version: '7',
+  when: entry(BACKFILL_TAG).when + 100_000_000,
+  tag: '0102_tenant_context_probe',
+  breakpoints: true,
+};
+const LEAK_PROBE_SQL = `DO $probe$
+BEGIN
+  IF coalesce(current_setting('app.tenant_id', true), '') <> '' THEN
+    RAISE EXCEPTION 'app.tenant_id leaked past 0101: %', current_setting('app.tenant_id', true);
+  END IF;
+END
+$probe$;`;
+
 /** A migrations folder holding exactly the given tags, copied from the real chain. */
-function migrationsFolder(): { use(tags: string[]): void; path: string; remove(): void } {
+function migrationsFolder(): {
+  use(tags: string[], options?: { leakProbe?: boolean }): void;
+  path: string;
+  remove(): void;
+} {
   const path = mkdtempSync(join(tmpdir(), 'omni-0101-'));
   mkdirSync(join(path, 'meta'));
   return {
     path,
-    use(tags) {
+    use(tags, options = {}) {
       for (const tag of tags) copyFileSync(join(drizzleDir, `${tag}.sql`), join(path, `${tag}.sql`));
+      const entries = tags.map(entry);
+      if (options.leakProbe) {
+        writeFileSync(join(path, `${LEAK_PROBE.tag}.sql`), LEAK_PROBE_SQL);
+        entries.push(LEAK_PROBE);
+      }
       writeFileSync(
         join(path, 'meta', '_journal.json'),
-        JSON.stringify({ version: '7', dialect: 'postgresql', entries: tags.map(entry) }),
+        JSON.stringify({ version: '7', dialect: 'postgresql', entries }),
       );
     },
     remove() {
@@ -212,6 +245,7 @@ postgresDescribe('Migration 0101 under tenancy enforcement (FORCE RLS, migrator 
     ids.usdA = await seed(owner, '0.012000', PAST, tenantA);
     ids.zeroB = await seed(owner, '0', PAST, tenantB);
     ids.afterCutoffA = await seed(owner, '3', FUTURE, tenantA);
+    ids.unowned = await seed(owner, '300', PAST); // no tenant: unreachable for omni_ddl under FORCE
 
     await applyTenantRlsEnforcement(owner);
     const passwords = { ddl: randomUUID(), runtime: randomUUID(), authPlane: randomUUID() };
@@ -222,6 +256,29 @@ postgresDescribe('Migration 0101 under tenancy enforcement (FORCE RLS, migrator 
     folder.remove();
     for (const close of closers.reverse()) await close();
     dropDatabaseOrThrow({ superUrl, psqlBin }, database);
+  });
+
+  test('row security without an UPDATE policy fails the boot instead of recording 0101 unconverted', async () => {
+    const policies = await owner.execute<{ polname: string }>(sql`
+      SELECT polname FROM pg_catalog.pg_policy WHERE polrelid = 'media_content'::regclass AND polcmd = 'w'`);
+    expect(policies).toHaveLength(1);
+    const updatePolicy = policies[0]?.polname ?? '';
+    await owner.execute(sql.raw(`DROP POLICY "${updatePolicy}" ON media_content`));
+    try {
+      folder.use([PREVIOUS_TAG, BACKFILL_TAG]);
+      const failed = await applyMigrations(ddl, folder.path, { onlineDdlPreflight: false }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(String((failed as { cause?: unknown } | null)?.cause ?? failed)).toContain('has no UPDATE policy');
+      const journalRows = await owner.execute<{ n: number }>(
+        sql`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`,
+      );
+      expect(journalRows[0]?.n).toBe(1);
+      expect(await cost(owner, ids.legacyA ?? '')).toBe('250.000000');
+    } finally {
+      for (const statement of tablePolicyStatements('media_content')) await owner.execute(sql.raw(statement));
+    }
   });
 
   test('omni_ddl boots 0101 under FORCE RLS and converts every tenant once', async () => {
@@ -239,7 +296,8 @@ postgresDescribe('Migration 0101 under tenancy enforcement (FORCE RLS, migrator 
       );
     expect(String((refused as { cause?: unknown } | null)?.cause)).toContain('app.tenant_id is not set');
 
-    folder.use([PREVIOUS_TAG, BACKFILL_TAG]);
+    // 0101 plus a probe migration in the same batch: no tenant context leaks.
+    folder.use([PREVIOUS_TAG, BACKFILL_TAG], { leakProbe: true });
     await applyMigrations(ddl, folder.path, { onlineDdlPreflight: false });
 
     expect(await cost(owner, ids.legacyA ?? '')).toBe('2.500000');
@@ -247,10 +305,61 @@ postgresDescribe('Migration 0101 under tenancy enforcement (FORCE RLS, migrator 
     expect(await cost(owner, ids.usdA ?? '')).toBe('0.012000');
     expect(await cost(owner, ids.zeroB ?? '')).toBe('0.000000');
     expect(await cost(owner, ids.afterCutoffA ?? '')).toBe('3.000000');
+    // Unreachable for omni_ddl: left for the runbook step below.
+    expect(await cost(owner, ids.unowned ?? '')).toBe('300.000000');
 
     // Second boot as omni_ddl: recorded in the journal, nothing divides again.
     await applyMigrations(ddl, folder.path, { onlineDdlPreflight: false });
     expect(await cost(owner, ids.legacyA ?? '')).toBe('2.500000');
     expect(await cost(owner, ids.legacyB ?? '')).toBe('0.010000');
+
+    // Runbook "Rows without a tenant under enforcement", as a superuser, T0 = now().
+    await owner.execute(sql`
+      UPDATE media_content SET cost_usd = cost_usd / 100
+       WHERE tenant_id IS NULL AND cost_usd IS NOT NULL AND cost_usd <> 0
+         AND cost_usd = trunc(cost_usd) AND created_at < now()`);
+    expect(await cost(owner, ids.unowned ?? '')).toBe('3.000000');
+    expect(await cost(owner, ids.legacyA ?? '')).toBe('2.500000');
+  });
+});
+
+postgresDescribe('Migration 0101 with row security installed and a migrator that bypasses it', () => {
+  const database = `omni_0101_bypass_${randomUUID().replaceAll('-', '')}`;
+  const folder = migrationsFolder();
+  const tenantA = randomUUID();
+  let close: (() => Promise<void>) | undefined;
+  let owner: Database;
+
+  beforeAll(async () => {
+    provisionMigratedDatabase({ superUrl, psqlBin }, database);
+    const handle = createDbHandle({ url: pgRoleUrl(superUrl, database), maxConnections: 4 });
+    close = handle.close;
+    owner = handle.db;
+    folder.use([PREVIOUS_TAG]);
+    await applyMigrations(owner, folder.path, { onlineDdlPreflight: false });
+  }, 180_000);
+  afterAll(async () => {
+    folder.remove();
+    await close?.();
+    dropDatabaseOrThrow({ superUrl, psqlBin }, database);
+  });
+
+  test('a superuser migrator converts owned and unowned rows in one pass', async () => {
+    await owner.execute(sql`
+      INSERT INTO tenants (id, slug, display_name, max_key_ttl_seconds, max_key_rate_limit, max_key_budget)
+      VALUES (${tenantA}, ${`tenant-a-${tenantA}`}, 'tenant-a', 86400, 100, 100)`);
+    const owned = await seed(owner, '250', PAST, tenantA);
+    const unowned = await seed(owner, '300', PAST);
+    const usd = await seed(owner, '0.004000', PAST);
+    // Enforcement installed WITHOUT the role split: the boot still migrates as the superuser.
+    await applyTenantRlsEnforcement(owner);
+    expect((await readEnforcementState(owner)).state).toBe('enforced');
+
+    folder.use([PREVIOUS_TAG, BACKFILL_TAG], { leakProbe: true });
+    await applyMigrations(owner, folder.path, { onlineDdlPreflight: false });
+
+    expect(await cost(owner, owned)).toBe('2.500000');
+    expect(await cost(owner, unowned)).toBe('3.000000');
+    expect(await cost(owner, usd)).toBe('0.004000');
   });
 });

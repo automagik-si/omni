@@ -25,12 +25,18 @@
 -- Rows are insert-only (no code path updates cost_usd), so nothing rewrites a
 -- converted row in cents afterwards.
 --
--- ROW SECURITY. In the legacy world media_content has no row security and one
--- UPDATE converts every row. Under tenancy enforcement (FORCE ROW LEVEL
--- SECURITY, migrator = omni_ddl, NOBYPASSRLS) a statement without app.tenant_id
--- raises, so the conversion runs tenant by tenant with app.tenant_id set
--- transaction-locally, then clears it. Rows without tenant_id are unreachable
--- there; enforcement requires there are none.
+-- ROW SECURITY. The path depends on whether row security APPLIES to the
+-- migrating role (row_security_active), not on whether it is installed:
+--   * it does not apply (legacy world, superuser, BYPASSRLS, owner without
+--     FORCE): one UPDATE converts every row, including rows without tenant_id.
+--   * it applies (tenancy enforcement, migrator = omni_ddl, NOBYPASSRLS, FORCE):
+--     a statement without app.tenant_id raises, so the conversion runs tenant
+--     by tenant with app.tenant_id set transaction-locally, then clears it so
+--     no later migration in the batch inherits a tenant. Rows without
+--     tenant_id are unreachable there; the runbook converts them.
+--   * it applies but media_content has no UPDATE policy (enforcement applied
+--     halfway): every UPDATE would match nothing, so the migration raises and
+--     the boot fails loudly instead of recording 0101 with nothing converted.
 --
 -- RUNS ONCE through the drizzle journal, under the advisory lock of
 -- applyMigrations(). Never re-run it by hand: a converted whole-dollar value
@@ -44,16 +50,20 @@ DO $omni$
 DECLARE
   owner_tenant uuid;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_catalog.pg_class
-    WHERE oid = 'media_content'::regclass AND relrowsecurity
-  ) THEN
+  IF NOT row_security_active('media_content') THEN
     UPDATE "media_content" SET "cost_usd" = "cost_usd" / 100
     WHERE "cost_usd" IS NOT NULL
       AND "cost_usd" <> 0
       AND "cost_usd" = trunc("cost_usd")
       AND "created_at" < now();
   ELSE
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_policy
+      WHERE polrelid = 'media_content'::regclass AND polcmd IN ('w', '*')
+    ) THEN
+      RAISE EXCEPTION 'omni 0101: row security applies to media_content but it has no UPDATE policy; finish applying tenancy enforcement, or migrate as a role that bypasses row security, then boot again'
+        USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     FOR owner_tenant IN SELECT "id" FROM "tenants" LOOP
       PERFORM set_config('app.tenant_id', owner_tenant::text, true);
       UPDATE "media_content" SET "cost_usd" = "cost_usd" / 100
