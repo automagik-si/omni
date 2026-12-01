@@ -35,15 +35,31 @@ import { canonicalizeHandle } from '../utils/canonical-handle';
  * Bare ISO-8601 datetimes are the cursors this endpoint emitted before the
  * composite cursor existed; they are still accepted (`created_at < iso`).
  */
-// PostgreSQL has no year 0 (1 BC precedes 1 AD): such a literal fails the cast and would
-// surface as a 500, so it is rejected with the rest of the malformed cursors.
-const notYearZero = (value: string) => !value.startsWith('0000-');
+// Only timestamps PostgreSQL's timestamptz input is certain to accept get through, so a
+// cursor never passes validation and then fails the cast as a 500:
+//   - composite: exactly what `identityCursorCreatedAt` renders (UTC, 6 fractional digits);
+//   - legacy ISO: what `Date#toISOString()` emitted, widened to ≤ 6 fractional digits and
+//     `Z` or an offset within ±15:59 (PostgreSQL's limit).
+// Both exclude year 0000 (PostgreSQL has no year 0); zod's datetime() still checks the calendar.
+const COMPOSITE_CREATED_AT = /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const LEGACY_ISO_CURSOR =
+  /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:0\d|1[0-5]):?[0-5]\d)$/;
 const identityCursorSchema = z.object({
   src: z.literal('identities'),
-  createdAt: z.string().datetime().refine(notYearZero),
+  createdAt: z.string().datetime().regex(COMPOSITE_CREATED_AT),
   id: z.string().uuid(),
 });
-const identityIsoCursorSchema = z.string().datetime({ offset: true }).refine(notYearZero);
+const identityIsoCursorSchema = z.string().datetime({ offset: true }).regex(LEGACY_ISO_CURSOR);
+
+/** SQLSTATE class 22 (data exception) anywhere in an error's cause chain. */
+function isDataException(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && /^22[0-9A-Z]{3}$/.test(code)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 /** Both forms keep the timestamp as text: PostgreSQL parses it, so no precision is lost in JS. */
 export type IdentityCursor = { kind: 'composite'; createdAt: string; id: string } | { kind: 'iso'; createdAt: string };
@@ -790,12 +806,22 @@ export class PersonService {
       );
     }
 
-    const rows = await this.db
-      .select({ identity: platformIdentities, cursorCreatedAt: identityCursorCreatedAt })
-      .from(platformIdentities)
-      .where(and(...conditions))
-      .orderBy(desc(platformIdentities.createdAt), desc(platformIdentities.id))
-      .limit(fetchLimit);
+    let rows: Array<{ identity: PlatformIdentity; cursorCreatedAt: string }>;
+    try {
+      rows = await this.db
+        .select({ identity: platformIdentities, cursorCreatedAt: identityCursorCreatedAt })
+        .from(platformIdentities)
+        .where(and(...conditions))
+        .orderBy(desc(platformIdentities.createdAt), desc(platformIdentities.id))
+        .limit(fetchLimit);
+    } catch (error) {
+      // Backstop for the decoder: a cursor value PostgreSQL still refuses (data
+      // exception) is the caller's bad cursor, not a server failure.
+      if (normalizedCursor !== undefined && isDataException(error)) {
+        throw new ValidationError('Invalid pagination cursor', { cursor: ['INVALID_CURSOR'] });
+      }
+      throw error;
+    }
 
     const hasMore = rows.length > limit;
     if (hasMore) {

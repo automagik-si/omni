@@ -12,6 +12,7 @@
 
 import { describe, expect, mock, test } from 'bun:test';
 import { ValidationError } from '@omni/core';
+import { DrizzleQueryError } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { Hono } from 'hono';
 import { PersonService, decodeIdentityCursor, encodeIdentityCursor } from '../../../services/persons';
@@ -19,6 +20,16 @@ import type { AppVariables } from '../../../types';
 import { instancesRoutes } from '../instances';
 
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
+/** ISO datetimes zod accepts but PostgreSQL's timestamptz input refuses (offset > ±15:59, long fractions). */
+const OUT_OF_RANGE_ISO = [
+  '2026-11-20T12:00:00+16:00',
+  '2026-11-20T12:00:00-20:00',
+  '2026-11-20T12:00:00-23:59',
+  '2026-11-20T12:00:00+03:60',
+  '2026-11-20T12:00:00+99:99',
+  '2026-11-20T12:00:00.1234567Z',
+  `2026-11-20T12:00:00.${'1'.repeat(200)}Z`,
+];
 const IDENTITY_ID = '22222222-2222-4222-8222-222222222222';
 
 type Contact = { platformUserId: string; name: string; isGroup: boolean };
@@ -269,6 +280,8 @@ describe('omni-F7: GET /instances/:id/contacts — plugin source', () => {
       '2026-13-40T99:00:00Z',
       '0000-01-01T00:00:00Z',
       b64({ src: 'identities', createdAt: '0000-01-01T00:00:00Z', id: IDENTITY_ID }),
+      ...OUT_OF_RANGE_ISO,
+      b64({ src: 'identities', createdAt: `2026-11-20T10:00:00.${'1'.repeat(200)}Z`, id: IDENTITY_ID }),
       'not-a-valid-cursor',
     ];
     for (const cursor of bad) {
@@ -335,6 +348,38 @@ describe('omni-F7: GET /instances/:id/contacts — plugin source', () => {
         `/instances/${INSTANCE_ID}/contacts?cursor=${encodeURIComponent('2026-11-20T10:00:00Z')}`,
       ),
     );
+  });
+
+  test('a contacts 500 never echoes SQL or driver text', async () => {
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.use('*', async (c, next) => {
+      c.set('apiKey', { id: 'key-1', name: 'test', scopes: ['*'], instanceIds: null, expiresAt: null } as never);
+      c.set('channelRegistry', {
+        get: () => ({ fetchContacts: async () => ({ totalFetched: 0, contacts: [] }) }),
+      } as never);
+      c.set('services', {
+        instances: { getById: async () => ({ id: INSTANCE_ID, channel: 'whatsapp-baileys' }) },
+        persons: {
+          listIdentitiesByInstance: async () => {
+            // What drizzle really throws: the SQL in the message, the PostgresError as cause.
+            const driver = Object.assign(new Error('relation "platform_identities" does not exist'), {
+              name: 'PostgresError',
+              code: '42P01',
+            });
+            throw new DrizzleQueryError('select "id", "person_id" from "platform_identities" where …', [], driver);
+          },
+        },
+      } as never);
+      await next();
+    });
+    app.route('/instances', instancesRoutes);
+
+    const res = await app.request(`/instances/${INSTANCE_ID}/contacts`);
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('CONTACTS_FETCH_FAILED');
+    expect(body.error.message).not.toContain('select');
+    expect(body.error.message).not.toContain('platform_identities');
   });
 
   test('excludeGroups=false keeps groups; an invalid boolean is rejected', async () => {
@@ -510,6 +555,20 @@ describe('omni-F7: identity cursor codec and PersonService query', () => {
     // PostgreSQL has no year 0: both forms refuse it instead of failing the cast later.
     expect(decodeIdentityCursor('0000-01-01T00:00:00Z')).toBeNull();
     expect(decodeIdentityCursor(encodeIdentityCursor('0000-01-01T00:00:00.000000Z', IDENTITY_ID))).toBeNull();
+    // Only what PostgreSQL's timestamptz input accepts: offsets within ±15:59, ≤ 6 fractional digits.
+    for (const raw of OUT_OF_RANGE_ISO) expect(decodeIdentityCursor(raw)).toBeNull();
+    for (const raw of ['2026-11-20T10:00:00+15:59', '2026-11-20T10:00:00-15:59', '2026-11-20T10:00:00+0300']) {
+      expect(decodeIdentityCursor(raw)).toEqual({ kind: 'iso', createdAt: raw });
+    }
+    // The composite form is exactly what the API renders (UTC, six fractional digits).
+    for (const createdAt of [
+      '2026-11-20T10:00:00.123Z',
+      '2026-11-20T10:00:00.1234567Z',
+      '2026-11-20T10:00:00.000000+01:00',
+      `2026-11-20T10:00:00.${'1'.repeat(200)}Z`,
+    ]) {
+      expect(decodeIdentityCursor(encodeIdentityCursor(createdAt, IDENTITY_ID))).toBeNull();
+    }
     const nonUuid = Buffer.from(
       JSON.stringify({ src: 'identities', createdAt: '2026-11-20T10:00:00.000000Z', id: 'id-2' }),
     ).toString('base64url');
@@ -559,6 +618,36 @@ describe('omni-F7: identity cursor codec and PersonService query', () => {
     expect(captured.where?.sql).toContain('::timestamptz');
     expect(captured.where?.sql).toContain('::uuid');
     expect(captured.where?.params).toContain('2026-11-20T12:00:00.000002Z');
+  });
+
+  test('a PostgreSQL data exception caused by the cursor is a ValidationError; other DB errors pass through', async () => {
+    const failingDb = (code: string) =>
+      ({
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              orderBy: () => ({
+                limit: async () => {
+                  throw Object.assign(new Error('Failed query: select "id" from "platform_identities"'), {
+                    cause: Object.assign(new Error('driver'), { code }),
+                  });
+                },
+              }),
+            }),
+          }),
+        }),
+      }) as unknown as ConstructorParameters<typeof PersonService>[0];
+    const cursor = '2026-11-20T10:00:00Z';
+
+    await expect(
+      new PersonService(failingDb('22009'), null).listIdentitiesByInstance(INSTANCE_ID, { cursor }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    const passthrough = new PersonService(failingDb('57P01'), null).listIdentitiesByInstance(INSTANCE_ID, { cursor });
+    await expect(passthrough).rejects.not.toBeInstanceOf(ValidationError);
+    // Without a cursor, a data exception is not the caller's fault: it is not relabelled.
+    await expect(
+      new PersonService(failingDb('22009'), null).listIdentitiesByInstance(INSTANCE_ID, {}),
+    ).rejects.not.toBeInstanceOf(ValidationError);
   });
 
   test('throws ValidationError for an undecodable cursor instead of sending it to SQL', async () => {

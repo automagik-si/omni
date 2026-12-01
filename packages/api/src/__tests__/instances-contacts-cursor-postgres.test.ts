@@ -98,6 +98,13 @@ postgresDescribe('listIdentitiesByInstance cursor (real PostgreSQL)', () => {
     ]);
   });
 
+  test('legacy ISO cursors at the edge of the accepted offsets are served, not 500', async () => {
+    for (const cursor of ['2026-11-20T12:00:00+15:59', '2026-11-20T12:00:00-15:59', '0001-01-01T00:00:00+15:59']) {
+      const page = await service.listIdentitiesByInstance(instanceId, { limit: 50, cursor });
+      expect(Array.isArray(page.items)).toBe(true);
+    }
+  });
+
   test('a legacy ISO cursor keeps sub-millisecond precision (PostgreSQL parses the text)', async () => {
     const page = await service.listIdentitiesByInstance(instanceId, {
       limit: 50,
@@ -122,7 +129,20 @@ postgresDescribe('listIdentitiesByInstance cursor (real PostgreSQL)', () => {
         id: 'aaaaaaaa-0000-4000-8000-000000000001',
       }),
     ).toString('base64url');
-    for (const cursor of [nonUuid, yearZero, '0000-01-01T00:00:00Z', 'garbage', '2026-11-20 12:00']) {
+    const longFraction = `2026-11-20T12:00:00.${'1'.repeat(200)}Z`;
+    const compositeLongFraction = Buffer.from(
+      JSON.stringify({ src: 'identities', createdAt: longFraction, id: 'aaaaaaaa-0000-4000-8000-000000000001' }),
+    ).toString('base64url');
+    // Accepted by zod's datetime() but refused by PostgreSQL's timestamptz input.
+    const outOfRange = [
+      '2026-11-20T12:00:00+16:00',
+      '2026-11-20T12:00:00-20:00',
+      '2026-11-20T12:00:00-23:59',
+      '2026-11-20T12:00:00+99:99',
+      longFraction,
+      compositeLongFraction,
+    ];
+    for (const cursor of [nonUuid, yearZero, '0000-01-01T00:00:00Z', 'garbage', '2026-11-20 12:00', ...outOfRange]) {
       await expect(service.listIdentitiesByInstance(instanceId, { limit: 2, cursor })).rejects.toBeInstanceOf(
         ValidationError,
       );

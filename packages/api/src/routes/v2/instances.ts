@@ -24,6 +24,7 @@ import { runOutsideProducerScope } from '../../lib/producer-scope';
 import { readSignedHostScopeContext } from '../../lib/signed-host-scope-context';
 import { applyWhatsAppBusinessConnectionOptions } from '../../lib/whatsapp-business-connection';
 import { filterByInstanceAccess, requireInstanceAccess } from '../../middleware/auth';
+import { safeErrorMessage } from '../../middleware/error';
 import { invalidateProviderCacheForInstance } from '../../plugins/agent-dispatcher';
 import { getQrCode } from '../../plugins/qr-store';
 import {
@@ -3380,7 +3381,9 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
     if (error instanceof ValidationError) {
       return c.json(INVALID_CURSOR_BODY, 400);
     }
-    const message = `Failed to fetch contacts: ${error instanceof Error ? error.message : 'Unknown error'}`;
+    // safeErrorMessage keeps SQL and driver text out of the response; the full error goes to the log.
+    log.error('Failed to fetch contacts', { instanceId: id, error: String(error) });
+    const message = `Failed to fetch contacts: ${safeErrorMessage(error)}`;
     return c.json({ error: { code: 'CONTACTS_FETCH_FAILED', message } }, 500);
   }
 });
