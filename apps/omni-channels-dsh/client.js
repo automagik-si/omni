@@ -15100,7 +15100,11 @@ function charWidth() {
   return measured;
 }
 function footFor({ state, step, entered, exitCode, error }) {
-  if (state === "preparing") return step === "download-bun" ? t("Getting Bun (checked against its published checksum)…") : t("Opening a terminal…");
+  if (state === "preparing") {
+    if (step === "download-bun") return t("Getting Bun (checked against its published checksum)…");
+    if (step === "download-omni") return t("Getting Omni (checked against its signed release)…");
+    return t("Opening a terminal…");
+  }
   if (state === "ready") return entered ? t("Running… This closes on its own when it finishes.") : t("The command is ready. Press Enter to run it, or edit it first.");
   if (state === "linking") return t("Finished. Connecting…");
   if (state === "done") return t("Finished. Closing the terminal…");
@@ -19215,6 +19219,7 @@ var STRINGS = {
   "Where does your Omni live?": "你的 Omni 在哪里？",
   "Looking for Omnis on this computer…": "正在查找这台电脑上的 Omni…",
   "Getting Bun (checked against its published checksum)…": "正在获取 Bun（已对照其公布的校验和检查）…",
+  "Getting Omni (checked against its signed release)…": "正在获取 Omni（已对照其签名发布检查）…",
   "Opening a terminal…": "正在打开终端…",
   "Running… This closes on its own when it finishes.": "正在运行… 完成后会自动关闭。",
   "The command is ready. Press Enter to run it, or edit it first.": "命令已就绪。按回车运行，或先编辑它。",

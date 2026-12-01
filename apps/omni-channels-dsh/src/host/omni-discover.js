@@ -16,7 +16,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { cleanOmniUrl, deviceNameOf } from './omni-link.js'
-import { atLoginUsable, installCommand } from './omni-local.js'
+import { atLoginUsable, installCommand, packagePath } from './omni-local.js'
 import { installRelease } from './omni-release.js'
 import { newer, OMNI_MINIMUM } from './version.js'
 
@@ -218,8 +218,11 @@ export async function discover({ env = process.env, home = homedir(), read = rea
   const outdated = answers.map(answer => newer(minimum, answer?.version))
   // Asked only when a sandbox needs it, so discovery stays off the network otherwise.
   const looksUp = !unfoldHost(env) && omnis.some((omni, index) => omni.source === 'sandbox' && outdated[index])
-  const updateTo = looksUp ? (await release()).version : null
-  const command = updateTo === null ? null : installCommand(updateTo, { atLogin: await (atLogin ?? atLoginUsable({ env })) })
+  const chosen = looksUp ? await release() : null
+  const updateTo = chosen?.version ?? null
+  // The command the reinstall terminal runs: from the release's package when the lane lists it.
+  const pkg = chosen?.package ? packagePath(updateTo, { env, home }) : null
+  const command = updateTo === null ? null : installCommand(updateTo, { atLogin: await (atLogin ?? atLoginUsable({ env })), pkg })
   return omnis
     .map((omni, index) => {
       const local = isLoopback(omni.url)

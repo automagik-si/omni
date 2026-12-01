@@ -252,6 +252,9 @@ function host(t, { report, code = 0, validate = 200, env = { PATH: '' }, bunVers
   const checked = []
   forgetReleases()
   globalThis.fetch = async (address, init = {}) => {
+    // No release lane here (omni-release.js reads it first): the npm route, as before.
+    if (String(address).startsWith('https://github.com/automagik-si/omni/releases/download/omni-lane/'))
+      return new Response('Not Found', { status: 404 })
     // npm's dist-tags for @automagik/omni (omni-release.js): the release a new sandbox gets.
     if (String(address) === 'https://registry.npmjs.org/-/package/@automagik%2fomni/dist-tags')
       return new Response(JSON.stringify({ latest: LATEST, next: '2.999999.2' }))
