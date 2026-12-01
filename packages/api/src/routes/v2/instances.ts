@@ -925,12 +925,17 @@ function applyAscConnectionOptions(
     ascToken?: string | null;
     ascOriginador?: string | null;
     webhookVerifyToken?: string | null;
+    profileMetadata?: Record<string, unknown> | null;
   },
 ): void {
   if (input.ascBaseUrl) options.ascBaseUrl = input.ascBaseUrl;
   if (input.ascToken) options.ascToken = input.ascToken;
   if (input.ascOriginador) options.ascOriginador = input.ascOriginador;
   if (input.webhookVerifyToken) options.webhookVerifyToken = input.webhookVerifyToken;
+  // Opt-in strict webhook token (reject tokenless POSTs). Lives in
+  // profileMetadata (the Slack/harness precedent; generic jsonb, no
+  // migration). Absent = legacy mode, so existing instances keep receiving.
+  if (input.profileMetadata?.ascWebhookStrictToken === true) options.webhookStrictToken = true;
 }
 
 function applyZenviaConnectionOptions(

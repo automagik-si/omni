@@ -13,20 +13,44 @@
  *   - POST — payloads are OFFICIAL Meta Cloud API webhooks
  *     (`entry[].changes[].value` with messages/statuses/contacts), validated
  *     with the shared `MetaWebhookPayloadSchema` from @omni/core. When a
- *     verify token is configured AND the request carries one
- *     (`?token=` query or `x-webhook-token` header), it must match; requests
- *     without a token are accepted (ASC does not document echoing the chave
- *     on deliveries).
+ *     verify token is configured, a token carried by the request
+ *     (`?token=` query or `x-webhook-token` header) is compared in constant
+ *     time and a mismatch is rejected with 401. A request WITHOUT a token:
+ *       - legacy mode (default): accepted, with a throttled warning and the
+ *         `omni_webhook_legacy_unauthenticated_total{channel="asc"}` metric.
+ *         ASC's setWebhook stores the `chave` as the Meta-style
+ *         `verify_token` (GET challenge only) and its delivery doc lists no
+ *         token header, so instances registered with the bare URL never
+ *         receive one — rejecting them would drop every inbound message and
+ *         put the gateway into a re-delivery loop.
+ *       - strict mode (`webhookStrictToken`, opt-in per instance once the URL
+ *         is re-registered with `?token=`): rejected with 401.
  *   - ALWAYS respond 200 to processable-shaped requests — a permanent 4xx
  *     would just make the gateway re-deliver the same unprocessable payload.
  */
 
+import { timingSafeEqualStrings } from '@omni/core';
 import { type MetaWebhookPayload, MetaWebhookPayloadSchema } from '@omni/core/schemas';
 
 import type { AscPlugin } from '../plugin';
 
 // Meta caps webhook bodies at 1 MB; 2 MB is generous headroom for the proxy.
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+type PostTokenVerdict = 'accept' | 'legacy-accept' | 'reject-missing' | 'reject-mismatch';
+
+/**
+ * Classify the POST token against the configured verify token. A supplied
+ * token (even an empty one) is always compared in constant time; only an
+ * ABSENT token is subject to the legacy/strict switch.
+ */
+function checkPostToken(request: Request, verifyToken: string, strictToken: boolean): PostTokenVerdict {
+  const url = new URL(request.url);
+  const supplied = url.searchParams.get('token') ?? request.headers.get('x-webhook-token');
+  if (supplied === null) return strictToken ? 'reject-missing' : 'legacy-accept';
+  if (supplied === '' || !timingSafeEqualStrings(supplied, verifyToken)) return 'reject-mismatch';
+  return 'accept';
+}
 
 /** Handle the GET verification challenge (Meta-style `hub.challenge` echo). */
 export function handleVerifyChallenge(request: Request, verifyToken: string | undefined): Response {
@@ -37,7 +61,7 @@ export function handleVerifyChallenge(request: Request, verifyToken: string | un
   if (challenge === null) {
     return new Response('Missing hub.challenge', { status: 400 });
   }
-  if (verifyToken && token !== verifyToken) {
+  if (verifyToken && (!token || !timingSafeEqualStrings(token, verifyToken))) {
     return new Response('Verification failed', { status: 403 });
   }
   return new Response(challenge, {
@@ -51,12 +75,16 @@ export function handleVerifyChallenge(request: Request, verifyToken: string | un
  * the challenge echo, otherwise reads + validates the POST body and
  * delegates to `handleAscWebhook`. Unprocessable POSTs are logged and acked
  * with 200.
+ *
+ * `strictToken` turns a missing token into a 401 (see the module doc); it
+ * only has an effect when `verifyToken` is set.
  */
 export async function handleAscWebhookRequest(
   request: Request,
   plugin: AscPlugin,
   instanceId: string,
   verifyToken: string | undefined,
+  strictToken = false,
 ): Promise<Response> {
   if (request.method === 'GET') {
     return handleVerifyChallenge(request, verifyToken);
@@ -64,14 +92,18 @@ export async function handleAscWebhookRequest(
 
   const logger = plugin.getLogger();
 
-  // Optional token check — only rejects when a token is configured AND the
-  // request carries a mismatching one. See the module doc for the rationale.
   if (verifyToken) {
-    const url = new URL(request.url);
-    const supplied = url.searchParams.get('token') ?? request.headers.get('x-webhook-token');
-    if (supplied !== null && supplied !== verifyToken) {
+    const verdict = checkPostToken(request, verifyToken, strictToken);
+    if (verdict === 'reject-mismatch') {
       logger.warn('[asc] webhook token mismatch — rejecting', { instanceId });
       return new Response('Unauthorized', { status: 401 });
+    }
+    if (verdict === 'reject-missing') {
+      logger.warn('[asc] webhook token missing in strict mode — rejecting', { instanceId });
+      return new Response('Unauthorized', { status: 401 });
+    }
+    if (verdict === 'legacy-accept') {
+      plugin.noteLegacyWebhookDelivery(instanceId);
     }
   }
 

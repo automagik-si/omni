@@ -1,9 +1,12 @@
 /**
- * ASC webhook handler — GET challenge echo, optional verify token,
+ * ASC webhook handler — GET challenge echo, optional verify token
+ * (legacy vs strict mode for tokenless POSTs),
  * Meta-format inbound messages, statuses and dedupe.
  */
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+
+import { webhookLegacyUnauthenticated } from '@omni/core';
 
 import { AscPlugin } from '../plugin';
 import {
@@ -47,6 +50,12 @@ function textPayload(wamid: string, body: string, context?: { from: string; id: 
       },
     ],
   });
+}
+
+/** Current value of omni_webhook_legacy_unauthenticated_total{channel="asc"}. */
+async function legacyCount(): Promise<number> {
+  const metric = await webhookLegacyUnauthenticated.get();
+  return metric.values.find((v) => v.labels.channel === 'asc')?.value ?? 0;
 }
 
 function post(payload: unknown, url = WEBHOOK_URL): Request {
@@ -248,24 +257,146 @@ describe('ASC webhook', () => {
       eventBus.published = [];
     });
 
-    it('accepts a POST without a token (ASC does not document echoing the chave)', async () => {
-      const res = await plugin.handleWebhook(post(textPayload('wamid.nokey', 'hi')));
-      expect(res.status).toBe(200);
-      expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(1);
+    it('legacy mode (default): accepts a POST without a token, counts it and warns once per window', async () => {
+      const before = await legacyCount();
+      const warn = spyOn(plugin.getLogger(), 'warn');
+
+      const r1 = await plugin.handleWebhook(post(textPayload('wamid.nokey1', 'hi')));
+      const r2 = await plugin.handleWebhook(post(textPayload('wamid.nokey2', 'hi')));
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(2);
+
+      expect((await legacyCount()) - before).toBe(2);
+      const legacyWarns = warn.mock.calls.filter((c) => String(c[0]).includes('legacy mode'));
+      expect(legacyWarns).toHaveLength(1);
+      expect(legacyWarns[0]?.[1]).toEqual({ instanceId });
+      warn.mockRestore();
     });
 
-    it('accepts a POST with the matching ?token=', async () => {
+    it('rejects a POST with an empty ?token= or empty x-webhook-token header (omni-F4)', async () => {
+      const rQuery = await plugin.handleWebhook(post(textPayload('wamid.emptyq', 'hi'), `${WEBHOOK_URL}?token=`));
+      expect(rQuery.status).toBe(401);
+
+      const rHeader = await plugin.handleWebhook(
+        new Request(WEBHOOK_URL, {
+          method: 'POST',
+          body: JSON.stringify(textPayload('wamid.emptyh', 'hi')),
+          headers: { 'content-type': 'application/json', 'x-webhook-token': '' },
+        }),
+      );
+      expect(rHeader.status).toBe(401);
+      expect(eventBus.published).toHaveLength(0);
+    });
+
+    it('accepts a POST with the matching ?token= or x-webhook-token header', async () => {
       const res = await plugin.handleWebhook(
         post(textPayload('wamid.goodkey', 'hi'), `${WEBHOOK_URL}?token=${VERIFY_TOKEN}`),
       );
       expect(res.status).toBe(200);
       expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(1);
+
+      const resHeader = await plugin.handleWebhook(
+        new Request(WEBHOOK_URL, {
+          method: 'POST',
+          body: JSON.stringify(textPayload('wamid.goodheader', 'hi')),
+          headers: { 'content-type': 'application/json', 'x-webhook-token': VERIFY_TOKEN },
+        }),
+      );
+      expect(resHeader.status).toBe(200);
+      expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(2);
     });
 
-    it('rejects a POST with a mismatching token', async () => {
-      const res = await plugin.handleWebhook(post(textPayload('wamid.badkey', 'hi'), `${WEBHOOK_URL}?token=wrong`));
-      expect(res.status).toBe(401);
+    it('rejects a POST with a mismatching token (same-length and different-length) (omni-F8)', async () => {
+      const sameLenMismatch = `${VERIFY_TOKEN.slice(0, -1)}X`;
+      const r1 = await plugin.handleWebhook(
+        post(textPayload('wamid.badlen1', 'hi'), `${WEBHOOK_URL}?token=${sameLenMismatch}`),
+      );
+      expect(r1.status).toBe(401);
+
+      const r2 = await plugin.handleWebhook(
+        post(textPayload('wamid.badlen2', 'hi'), `${WEBHOOK_URL}?token=${VERIFY_TOKEN}-extra`),
+      );
+      expect(r2.status).toBe(401);
       expect(eventBus.published).toHaveLength(0);
     });
+  });
+
+  describe('POST verify token — strict mode (webhookStrictToken)', () => {
+    beforeEach(async () => {
+      await plugin.disconnect(instanceId);
+      spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ id: '1234567890' }));
+      await connectPlugin(plugin, { webhookVerifyToken: VERIFY_TOKEN, webhookStrictToken: true });
+      eventBus.published = [];
+    });
+
+    it('rejects a POST without a token with 401 and does not count it as legacy', async () => {
+      const before = await legacyCount();
+      const res = await plugin.handleWebhook(post(textPayload('wamid.strict-nokey', 'hi')));
+      expect(res.status).toBe(401);
+      expect(eventBus.published).toHaveLength(0);
+      expect(await legacyCount()).toBe(before);
+    });
+
+    it('accepts the matching ?token=', async () => {
+      const res = await plugin.handleWebhook(
+        post(textPayload('wamid.strict-good', 'hi'), `${WEBHOOK_URL}?token=${VERIFY_TOKEN}`),
+      );
+      expect(res.status).toBe(200);
+      expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(1);
+    });
+
+    it('reads the string form "true" from persisted options too', async () => {
+      await plugin.disconnect(instanceId);
+      spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ id: '1234567890' }));
+      await plugin.connect(instanceId, {
+        instanceId,
+        credentials: {},
+        options: {
+          ascToken: 't',
+          ascOriginador: ORIGINADOR,
+          webhookVerifyToken: VERIFY_TOKEN,
+          webhookStrictToken: 'true',
+        },
+      });
+      const res = await plugin.handleWebhook(post(textPayload('wamid.strict-str', 'hi')));
+      expect(res.status).toBe(401);
+    });
+  });
+
+  /**
+   * Migration matrix (PR #1838 successor). "old" = an instance whose URL was
+   * registered with ASC without ?token= (verify token set, default legacy
+   * mode); "new" = registered with ?token= and opted into strict mode.
+   * Neither instance loses a legitimately-delivered message; a wrong token is
+   * always refused.
+   */
+  describe('POST token migration matrix', () => {
+    const cases = [
+      { instance: 'old (legacy)', strict: false, token: undefined, status: 200 },
+      { instance: 'old (legacy)', strict: false, token: VERIFY_TOKEN, status: 200 },
+      { instance: 'old (legacy)', strict: false, token: 'wrong-token', status: 401 },
+      { instance: 'new (strict)', strict: true, token: undefined, status: 401 },
+      { instance: 'new (strict)', strict: true, token: VERIFY_TOKEN, status: 200 },
+      { instance: 'new (strict)', strict: true, token: 'wrong-token', status: 401 },
+    ] as const;
+
+    for (const [i, c] of cases.entries()) {
+      const label = c.token === undefined ? 'no token' : c.token === VERIFY_TOKEN ? 'right token' : 'wrong token';
+      it(`${c.instance} + ${label} → ${c.status}`, async () => {
+        await plugin.disconnect(instanceId);
+        spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ id: '1234567890' }));
+        await connectPlugin(plugin, {
+          webhookVerifyToken: VERIFY_TOKEN,
+          ...(c.strict ? { webhookStrictToken: true } : {}),
+        });
+        eventBus.published = [];
+
+        const url = c.token === undefined ? WEBHOOK_URL : `${WEBHOOK_URL}?token=${encodeURIComponent(c.token)}`;
+        const res = await plugin.handleWebhook(post(textPayload(`wamid.matrix${i}`, 'hi'), url));
+        expect(res.status).toBe(c.status);
+        expect(eventBus.published.filter((e) => e.type === 'message.received')).toHaveLength(c.status === 200 ? 1 : 0);
+      });
+    }
   });
 });

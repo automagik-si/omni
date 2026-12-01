@@ -327,10 +327,10 @@ export function createApp(
     const webhookSecret = telegramPlugin.getWebhookSecret(id);
 
     let authPassed = false;
-    await createWebhookAuthMiddleware({ webhookSecret })(c, async () => {
+    const authRes = await createWebhookAuthMiddleware({ webhookSecret })(c, async () => {
       authPassed = true;
     });
-    if (!authPassed) return c.res;
+    if (!authPassed) return authRes ?? c.res;
 
     const bot = telegramPlugin.getGrammyBot(id);
     if (!bot) {

@@ -366,12 +366,17 @@ function applyAscOptions(
     ascToken?: string | null;
     ascOriginador?: string | null;
     webhookVerifyToken?: string | null;
+    profileMetadata?: Record<string, unknown> | null;
   },
 ): void {
   if (instance.ascBaseUrl) options.ascBaseUrl = instance.ascBaseUrl;
   if (instance.ascToken) options.ascToken = instance.ascToken;
   if (instance.ascOriginador) options.ascOriginador = instance.ascOriginador;
   if (instance.webhookVerifyToken) options.webhookVerifyToken = instance.webhookVerifyToken;
+  // Opt-in strict webhook token (reject tokenless POSTs). Lives in
+  // profileMetadata (the Slack/harness precedent; generic jsonb, no
+  // migration). Absent = legacy mode, so existing instances keep receiving.
+  if (instance.profileMetadata?.ascWebhookStrictToken === true) options.webhookStrictToken = true;
 }
 
 function applyZenviaOptions(
@@ -565,6 +570,7 @@ function delay(ms: number): Promise<void> {
 export class InstanceMonitor {
   private config: Required<MonitorConfig>;
   private healthCheckTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectQueueTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectQueue: Map<string, ReconnectState> = new Map();
   private activeReconnects = 0;
   private isRunning = false;
@@ -646,6 +652,16 @@ export class InstanceMonitor {
       autoReconnect: this.config.autoReconnect,
     });
 
+    // Clear any stale timers defensively before starting new intervals
+    if (this.healthCheckTimer) {
+      clearInterval(this.healthCheckTimer);
+      this.healthCheckTimer = null;
+    }
+    if (this.reconnectQueueTimer) {
+      clearInterval(this.reconnectQueueTimer);
+      this.reconnectQueueTimer = null;
+    }
+
     // Start periodic health checks
     this.healthCheckTimer = setInterval(() => {
       this.runHealthCheck().catch((err) => {
@@ -654,11 +670,14 @@ export class InstanceMonitor {
     }, this.config.healthCheckIntervalMs);
 
     // Process reconnect queue periodically
-    setInterval(() => {
+    this.reconnectQueueTimer = setInterval(() => {
       this.processReconnectQueue().catch((err) => {
         logger.error('Reconnect queue processing failed', { error: String(err) });
       });
     }, 5000);
+    if (typeof this.reconnectQueueTimer === 'object' && 'unref' in this.reconnectQueueTimer) {
+      this.reconnectQueueTimer.unref();
+    }
   }
 
   /**
@@ -671,6 +690,10 @@ export class InstanceMonitor {
     if (this.healthCheckTimer) {
       clearInterval(this.healthCheckTimer);
       this.healthCheckTimer = null;
+    }
+    if (this.reconnectQueueTimer) {
+      clearInterval(this.reconnectQueueTimer);
+      this.reconnectQueueTimer = null;
     }
     this.reconnectQueue.clear();
     logger.info('Instance monitor stopped');
