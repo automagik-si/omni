@@ -15,7 +15,7 @@ import {
   persons,
   platformIdentities,
 } from '@omni/db';
-import { and, desc, eq, isNotNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
@@ -35,14 +35,18 @@ import { canonicalizeHandle } from '../utils/canonical-handle';
  * Bare ISO-8601 datetimes are the cursors this endpoint emitted before the
  * composite cursor existed; they are still accepted (`created_at < iso`).
  */
+// PostgreSQL has no year 0 (1 BC precedes 1 AD): such a literal fails the cast and would
+// surface as a 500, so it is rejected with the rest of the malformed cursors.
+const notYearZero = (value: string) => !value.startsWith('0000-');
 const identityCursorSchema = z.object({
   src: z.literal('identities'),
-  createdAt: z.string().datetime(),
+  createdAt: z.string().datetime().refine(notYearZero),
   id: z.string().uuid(),
 });
-const identityIsoCursorSchema = z.string().datetime({ offset: true });
+const identityIsoCursorSchema = z.string().datetime({ offset: true }).refine(notYearZero);
 
-export type IdentityCursor = { kind: 'composite'; createdAt: string; id: string } | { kind: 'iso'; createdAt: Date };
+/** Both forms keep the timestamp as text: PostgreSQL parses it, so no precision is lost in JS. */
+export type IdentityCursor = { kind: 'composite'; createdAt: string; id: string } | { kind: 'iso'; createdAt: string };
 
 /** `createdAt` must be the PostgreSQL UTC text with microseconds (see `identityCursorCreatedAt`). */
 export function encodeIdentityCursor(createdAt: string, id: string): string {
@@ -52,7 +56,7 @@ export function encodeIdentityCursor(createdAt: string, id: string): string {
 export function decodeIdentityCursor(raw: string): IdentityCursor | null {
   const iso = identityIsoCursorSchema.safeParse(raw);
   if (iso.success) {
-    return { kind: 'iso', createdAt: new Date(iso.data) };
+    return { kind: 'iso', createdAt: iso.data };
   }
   try {
     const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
@@ -782,7 +786,7 @@ export class PersonService {
       conditions.push(
         decoded.kind === 'composite'
           ? sql`(${platformIdentities.createdAt}, ${platformIdentities.id}) < (${decoded.createdAt}::timestamptz, ${decoded.id}::uuid)`
-          : lt(platformIdentities.createdAt, decoded.createdAt),
+          : sql`${platformIdentities.createdAt} < ${decoded.createdAt}::timestamptz`,
       );
     }
 

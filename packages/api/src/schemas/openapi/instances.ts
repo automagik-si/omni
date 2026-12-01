@@ -1194,7 +1194,8 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
       'List contacts for an instance. For Discord, requires guildId query parameter and pages the guild on the provider ' +
       '(ascending user id), so guilds larger than 1,000 members are fully reachable. Pass `meta.cursor` back unchanged ' +
       'to get the next page: a cursor is served from the source that issued it (plugin, Discord guild, or stored ' +
-      'identities) and is bound to that source and guild.',
+      'identities) and is bound to that source and guild. Keep `limit`, `search` and `excludeGroups` unchanged while ' +
+      'following a cursor; changing them mid-walk can shift or repeat items.',
     request: {
       params: z.object({
         id: z.string().uuid().openapi({ description: 'Instance UUID' }),

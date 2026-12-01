@@ -11,6 +11,7 @@ import {
   FixedScheduleSchema,
   FollowUpSequenceConfigSchema,
   NotFoundError,
+  ValidationError,
   createLogger,
 } from '@omni/core';
 import type { Database, GupshupHandoffOptions, ZenviaHandoffRouting } from '@omni/db';
@@ -3230,8 +3231,10 @@ async function identitiesContactsPage(request: ContactsPageRequest, identityCurs
     items: result.items.map((identity) => ({
       platformUserId: identity.platformUserId,
       displayName: identity.platformUsername,
+      phone: identity.platformUserId.includes('@s.whatsapp.net') ? identity.platformUserId.split('@')[0] : undefined,
       avatarUrl: identity.profilePicUrl,
-      isGroup: false,
+      isGroup: identity.platformUserId.includes('@g.us'),
+      isBusiness: undefined,
       platformMetadata: identity.profileData as Record<string, unknown> | undefined,
     })),
     meta: {
@@ -3373,6 +3376,10 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
       }),
     );
   } catch (error) {
+    // Defense in depth: a cursor the service still refuses is the caller's error, never a 500.
+    if (error instanceof ValidationError) {
+      return c.json(INVALID_CURSOR_BODY, 400);
+    }
     const message = `Failed to fetch contacts: ${error instanceof Error ? error.message : 'Unknown error'}`;
     return c.json({ error: { code: 'CONTACTS_FETCH_FAILED', message } }, 500);
   }

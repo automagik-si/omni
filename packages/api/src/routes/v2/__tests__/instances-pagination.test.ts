@@ -267,6 +267,8 @@ describe('omni-F7: GET /instances/:id/contacts — plugin source', () => {
       b64({ src: 'identities', createdAt: 'yesterday', id: IDENTITY_ID }),
       b64({ createdAt: '2026-11-20T10:00:00.000Z', id: IDENTITY_ID }),
       '2026-13-40T99:00:00Z',
+      '0000-01-01T00:00:00Z',
+      b64({ src: 'identities', createdAt: '0000-01-01T00:00:00Z', id: IDENTITY_ID }),
       'not-a-valid-cursor',
     ];
     for (const cursor of bad) {
@@ -276,6 +278,63 @@ describe('omni-F7: GET /instances/:id/contacts — plugin source', () => {
     }
     expect(listIdentitiesCalls).toEqual([]);
     expect(fetchContactsCalls).toEqual([]);
+  });
+
+  test('the platform_identities fallback derives phone and isGroup from the WhatsApp JID, as before', async () => {
+    const { app } = mountInstancesApp({
+      contacts: [],
+      identitiesPage: {
+        items: [
+          {
+            platformUserId: '5511999999999@s.whatsapp.net',
+            platformUsername: 'Ana',
+            profilePicUrl: null,
+            profileData: {},
+          },
+          {
+            platformUserId: '120363000000000000@g.us',
+            platformUsername: 'Family',
+            profilePicUrl: null,
+            profileData: {},
+          },
+          { platformUserId: '123456789012345678', platformUsername: 'Other', profilePicUrl: null, profileData: {} },
+        ],
+        hasMore: false,
+      },
+    });
+    const res = await app.request(`/instances/${INSTANCE_ID}/contacts?limit=5`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { items: Array<{ platformUserId: string; phone?: string; isGroup: boolean }> };
+    expect(body.items.map(({ platformUserId, phone, isGroup }) => ({ platformUserId, phone, isGroup }))).toEqual([
+      { platformUserId: '5511999999999@s.whatsapp.net', phone: '5511999999999', isGroup: false },
+      { platformUserId: '120363000000000000@g.us', phone: undefined, isGroup: true },
+      { platformUserId: '123456789012345678', phone: undefined, isGroup: false },
+    ]);
+  });
+
+  test('a cursor the service still refuses (ValidationError) is 400 INVALID_CURSOR, never a 500 with driver text', async () => {
+    const throwingApp = new Hono<{ Variables: AppVariables }>();
+    throwingApp.use('*', async (c, next) => {
+      c.set('apiKey', { id: 'key-1', name: 'test', scopes: ['*'], instanceIds: null, expiresAt: null } as never);
+      c.set('channelRegistry', {
+        get: () => ({ fetchContacts: async () => ({ totalFetched: 0, contacts: [] }) }),
+      } as never);
+      c.set('services', {
+        instances: { getById: async () => ({ id: INSTANCE_ID, channel: 'whatsapp-baileys' }) },
+        persons: {
+          listIdentitiesByInstance: async () => {
+            throw new ValidationError('Invalid pagination cursor', { cursor: ['INVALID_CURSOR'] });
+          },
+        },
+      } as never);
+      await next();
+    });
+    throwingApp.route('/instances', instancesRoutes);
+    await expectInvalidCursor(
+      await throwingApp.request(
+        `/instances/${INSTANCE_ID}/contacts?cursor=${encodeURIComponent('2026-11-20T10:00:00Z')}`,
+      ),
+    );
   });
 
   test('excludeGroups=false keeps groups; an invalid boolean is rejected', async () => {
@@ -442,8 +501,15 @@ describe('omni-F7: identity cursor codec and PersonService query', () => {
     });
     expect(decodeIdentityCursor('2026-11-20T10:00:00.000Z')).toEqual({
       kind: 'iso',
-      createdAt: new Date('2026-11-20T10:00:00.000Z'),
+      createdAt: '2026-11-20T10:00:00.000Z',
     });
+    expect(decodeIdentityCursor('2026-11-20T10:00:00.000999+03:00')).toEqual({
+      kind: 'iso',
+      createdAt: '2026-11-20T10:00:00.000999+03:00',
+    });
+    // PostgreSQL has no year 0: both forms refuse it instead of failing the cast later.
+    expect(decodeIdentityCursor('0000-01-01T00:00:00Z')).toBeNull();
+    expect(decodeIdentityCursor(encodeIdentityCursor('0000-01-01T00:00:00.000000Z', IDENTITY_ID))).toBeNull();
     const nonUuid = Buffer.from(
       JSON.stringify({ src: 'identities', createdAt: '2026-11-20T10:00:00.000000Z', id: 'id-2' }),
     ).toString('base64url');

@@ -58,7 +58,7 @@ postgresDescribe('listIdentitiesByInstance cursor (real PostgreSQL)', () => {
       `);
     }
     service = new PersonService(db, null);
-  });
+  }, 60_000); // a cold migrated-template clone can exceed the 5 s default when run alone
 
   afterAll(() => clone.teardown());
 
@@ -98,11 +98,31 @@ postgresDescribe('listIdentitiesByInstance cursor (real PostgreSQL)', () => {
     ]);
   });
 
+  test('a legacy ISO cursor keeps sub-millisecond precision (PostgreSQL parses the text)', async () => {
+    const page = await service.listIdentitiesByInstance(instanceId, {
+      limit: 50,
+      cursor: '2026-11-20T12:00:00.123001Z',
+    });
+    expect(page.items.map((item) => item.id)).toEqual([
+      'aaaaaaaa-0000-4000-8000-000000000007',
+      'aaaaaaaa-0000-4000-8000-000000000006',
+      'aaaaaaaa-0000-4000-8000-000000000005',
+      'aaaaaaaa-0000-4000-8000-000000000004',
+    ]);
+  });
+
   test('malformed and non-UUID cursors are ValidationError, never a database error', async () => {
     const nonUuid = Buffer.from(
       JSON.stringify({ src: 'identities', createdAt: '2026-11-20T12:00:00.123456Z', id: 'not-a-uuid' }),
     ).toString('base64url');
-    for (const cursor of [nonUuid, 'garbage', '2026-11-20 12:00']) {
+    const yearZero = Buffer.from(
+      JSON.stringify({
+        src: 'identities',
+        createdAt: '0000-01-01T00:00:00Z',
+        id: 'aaaaaaaa-0000-4000-8000-000000000001',
+      }),
+    ).toString('base64url');
+    for (const cursor of [nonUuid, yearZero, '0000-01-01T00:00:00Z', 'garbage', '2026-11-20 12:00']) {
       await expect(service.listIdentitiesByInstance(instanceId, { limit: 2, cursor })).rejects.toBeInstanceOf(
         ValidationError,
       );
