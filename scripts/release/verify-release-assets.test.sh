@@ -111,4 +111,52 @@ if "${SCRIPT}" --version "${VERSION}" --release-json "${work}/foreign.json" --di
   fail "provenance bundle for a different subject digest was accepted"
 fi
 
+# Releases since the npm-pack package carry it too: exactly 16 assets, the
+# package's provenance bound to it and its sha256 line naming its digest.
+add_package() {
+  local dir="$1" sha_override="${2:-}"
+  local name="automagik-omni-${VERSION}.tgz"
+  printf 'npm pack\n' > "${dir}/${name}"
+  printf 'cosign-bundle\n' > "${dir}/${name}.bundle"
+  if [[ -n "${sha_override}" ]]; then
+    printf '%s  %s\n' "${sha_override}" "${name}" > "${dir}/${name}.sha256"
+  else
+    (cd "${dir}" && sha256sum "${name}" > "${name}.sha256")
+  fi
+  python3 - "${dir}/${name}" <<'PY'
+import base64, hashlib, json, pathlib, sys
+pack = pathlib.Path(sys.argv[1])
+statement = {"_type": "https://in-toto.io/Statement/v1", "subject": [{"name": pack.name, "digest": {"sha256": hashlib.sha256(pack.read_bytes()).hexdigest()}}], "predicateType": "https://example.invalid/build-provenance", "predicate": {}}
+bundle = {"verificationMaterial": {"certificate": {"rawBytes": "MIIB"}}, "dsseEnvelope": {"payload": base64.b64encode(json.dumps(statement).encode()).decode(), "payloadType": "application/vnd.in-toto+json", "signatures": [{"sig": "c2ln"}]}}
+pathlib.Path(f"{pack}.provenance.json").write_text(json.dumps(bundle) + "\n", encoding="utf-8")
+PY
+}
+
+make_dist "${work}/packaged"
+add_package "${work}/packaged"
+make_release_json "${work}/packaged" "${work}/packaged.json"
+"${SCRIPT}" --version "${VERSION}" --release-json "${work}/packaged.json" --dist "${work}/packaged"
+
+python3 - "${work}/packaged.json" "${work}/packaged-missing.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+data["assets"] = [a for a in data["assets"] if not a["name"].endswith(".tgz.provenance.json")]
+json.dump(data, open(sys.argv[2], "w", encoding="utf-8"))
+PY
+if "${SCRIPT}" --version "${VERSION}" --release-json "${work}/packaged-missing.json" --dist "${work}/packaged"; then
+  fail "a package without its provenance asset was accepted"
+fi
+
+# A public release that lacks the package the signed dist holds is incomplete.
+if "${SCRIPT}" --version "${VERSION}" --release-json "${work}/release.json" --dist "${work}/packaged"; then
+  fail "a 12-asset public release was accepted for a dist that holds the package"
+fi
+
+make_dist "${work}/badsum"
+add_package "${work}/badsum" "$(printf '0%.0s' {1..64})"
+make_release_json "${work}/badsum" "${work}/badsum.json"
+if "${SCRIPT}" --version "${VERSION}" --release-json "${work}/badsum.json" --dist "${work}/badsum"; then
+  fail "a sha256 asset that does not name the package digest was accepted"
+fi
+
 printf 'PASS: immutable public GitHub release asset contract\n'
