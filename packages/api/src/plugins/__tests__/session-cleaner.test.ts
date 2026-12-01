@@ -291,7 +291,7 @@ describe('session-cleaner on providers that cannot reset sessions', () => {
     const settings = { agentPaused: true, muted: true };
     const services = makeWebhookServices(probe, settings, 'agno');
     const db = webhookAgentDb();
-    const sendMessage = mock(async () => ({ externalId: 'error-message' }));
+    const sendMessage = mock(async () => ({ success: true, externalId: 'error-message', timestamp: Date.now() }));
     const plugin = spyOn(loader, 'getPlugin').mockResolvedValue({ sendMessage } as never);
     const capture = spyOn(Sentry, 'captureException').mockReturnValue('test-event-id');
     const previousFetch = globalThis.fetch;
