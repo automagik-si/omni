@@ -63,11 +63,11 @@ Also in the box: **Harness** (`--channel harness`), an E2E agent-testing channel
 ### Install script (recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
 # CLI only, without the server wizard:
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli
-# dev builds:
-OMNI_CHANNEL=next curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
+# dev builds (the variable goes on bash, not on curl):
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_CHANNEL=next bash
 ```
 
 Omni installs from its own GitHub releases, not from the npm registry. The script reads the
@@ -89,12 +89,14 @@ bun add -g ./automagik-omni-<version>.tgz
 omni install              # bootstrap the local server/runtime with PM2
 ```
 
-The old npm package (`@automagik/omni`) is no longer updated; npm is only a pointer here.
+The npm package `@automagik/omni` is no longer published. The installers fall back to it only
+when the release lane cannot be read. The script is served from `dev`, Omni's default branch;
+the channel, not the branch, picks the release.
 
 ### Full server from source
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --server
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
 ```
 
 Supported script modes: **CLI only** (`--cli`) and **Full server** (`--server`).
@@ -104,10 +106,10 @@ Supported script modes: **CLI only** (`--cli`) and **Full server** (`--server`).
 
 ```bash
 # CLI only
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 
 # Full server
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --server
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
 
 # Connect the CLI to a remote server after install
 omni auth login --api-url https://your-omni-server.example.com --api-key <your-api-key>

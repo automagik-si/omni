@@ -15,14 +15,17 @@ Both must be in `$PATH`. If `which bun` or `which pm2` returns nothing, install 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 ```
 
 Omni installs from its GitHub releases, not from the npm registry: the script reads the signed
 release lane (`https://github.com/automagik-si/omni/releases/download/omni-lane/channels.json`,
 see `omni-lane/README.md`), downloads the channel's `automagik-omni-<version>.tgz`, checks its
-sha256 and cosign signature, and runs `bun add -g <file>`. No npm token or `.npmrc`. Use
-`OMNI_CHANNEL=next` for dev builds.
+sha256 (and its cosign signature, when cosign is on PATH or can be fetched), and runs
+`bun add -g <file>`. No npm token or `.npmrc`. For dev builds put the channel on `bash`, not on
+`curl`: `curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_CHANNEL=next bash -s -- --cli`.
+A shell opened before Bun was installed needs `export PATH="$HOME/.bun/bin:$PATH"` (or a new
+terminal) to find `omni`.
 
 **Expected:** `✓  omni 2.YYMMDD.N installed (channel: latest)`
 
@@ -187,11 +190,12 @@ Under the hood these run `pm2 start|stop|restart` against processes named `omni-
 ```bash
 omni update
 # or manually, the same verified path:
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli && omni restart
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli && omni restart
 ```
 
 `omni update` reads the channel's version from the signed release lane, downloads that release's
-package, checks its sha256 and installs it; it never moves back on the same channel.
+package, checks its sha256 and installs it; it never moves back on the same channel. When the lane
+cannot be read it asks the npm registry, as before.
 
 ## Uninstall
 
@@ -224,7 +228,7 @@ The installed package has no server bundle (the compiled binary from a release, 
 partial install, carries only the CLI). Reinstall the release package:
 ```bash
 bun remove -g @automagik/omni
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 ls ~/.bun/install/global/node_modules/@automagik/omni/dist/server/index.js
 # Must exist. If not, the release package was broken: report it.
 ```
@@ -313,7 +317,7 @@ A binary installed this way has no `~/.omni/nats-server.pin` marker, so the next
 curl -fsSL https://bun.sh/install | bash \
   && export PATH="$HOME/.bun/bin:$PATH" \
   && bun add -g pm2 \
-  && curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
+  && curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
 ```
 
 The install script runs `omni install --non-interactive` itself.

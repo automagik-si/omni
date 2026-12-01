@@ -34,7 +34,7 @@ export function getServerLauncherPath(): string {
 /** Abort with a human-readable bundle-not-found message */
 export function bundleNotFoundError(bundlePath: string): never {
   output.error(
-    `Server bundle not found at: ${bundlePath}\n  This command needs Omni's release package, not the compiled binary.\n  Install: curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli\n  Or build locally: make cli-build-full`,
+    `Server bundle not found at: ${bundlePath}\n  This command needs Omni's release package, not the compiled binary.\n  Install: curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli\n  Or build locally: make cli-build-full`,
     undefined,
     1,
   );
