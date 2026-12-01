@@ -81,11 +81,94 @@ function consumeTemplateLiteral(source: string, start: number, out: string[]): n
       return i + 1;
     }
     if (ch === '$' && source[i + 1] === '{') {
-      out.push('${');
+      out.push('$', '{');
       i = stripCommentsRange(source, i + 2, out, true);
       continue;
     }
     out.push(ch);
+    i += 1;
+  }
+  return i;
+}
+
+/** Keywords after which a `/` begins a regular-expression literal, not a division. */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'await',
+  'case',
+  'delete',
+  'do',
+  'else',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'return',
+  'throw',
+  'typeof',
+  'void',
+  'yield',
+]);
+
+const IDENTIFIER_CHAR = /[\w$]/;
+
+/**
+ * Decide whether a `/` (already known not to open a comment) starts a regex
+ * literal, using the previous significant character of the cleaned output.
+ * After an operand (identifier, number, closing bracket, string or regex end)
+ * it is a division; after an operator, punctuation, line start or one of
+ * `REGEX_PRECEDING_KEYWORDS` it is a regex.
+ */
+function slashStartsRegex(out: string[]): boolean {
+  let j = out.length - 1;
+  while (j >= 0 && /\s/.test(out[j] as string)) j -= 1;
+  if (j < 0) return true;
+  const prev = out[j] as string;
+  if (!IDENTIFIER_CHAR.test(prev)) return !/[)\]}'"`]/.test(prev);
+  let word = '';
+  while (j >= 0 && IDENTIFIER_CHAR.test(out[j] as string)) {
+    word = (out[j] as string) + word;
+    j -= 1;
+  }
+  // `obj.return / 2` is a property access, not the keyword.
+  if (j >= 0 && out[j] === '.') return false;
+  return REGEX_PRECEDING_KEYWORDS.has(word);
+}
+
+function consumeRegexFlags(source: string, start: number, out: string[]): number {
+  let i = start;
+  while (i < source.length && /[a-z]/i.test(source[i] as string)) {
+    out.push(source[i] as string);
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Consume a regex literal starting at `start` (the opening `/`), emitting the
+ * delimiters and flags but blanking the body, so neither comment markers
+ * (`/\//`) nor quotes (`/'/`) inside it are mistaken for comments or strings
+ * by this pass or by the later scans of the cleaned source. Length is kept.
+ */
+function consumeRegexLiteral(source: string, start: number, out: string[]): number {
+  out.push('/');
+  let i = start + 1;
+  let inClass = false;
+  while (i < source.length) {
+    const ch = source[i] as string;
+    // Regex literals cannot span lines; stop and let the caller handle the newline.
+    if (ch === '\n') return i;
+    if (ch === '\\' && i + 1 < source.length && source[i + 1] !== '\n') {
+      out.push(' ', ' ');
+      i += 2;
+      continue;
+    }
+    if (ch === '/' && !inClass) {
+      out.push('/');
+      return consumeRegexFlags(source, i + 1, out);
+    }
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    out.push(' ');
     i += 1;
   }
   return i;
@@ -96,8 +179,10 @@ function consumeCommentOrLiteral(source: string, i: number, out: string[]): numb
   const next = source[i + 1];
   if (ch === "'" || ch === '"') return consumeQuotedLiteral(source, i, out);
   if (ch === '`') return consumeTemplateLiteral(source, i, out);
-  if (ch === '/' && next === '/') return consumeLineComment(source, i, out);
-  if (ch === '/' && next === '*') return consumeBlockComment(source, i, out);
+  if (ch !== '/') return -1;
+  if (next === '/') return consumeLineComment(source, i, out);
+  if (next === '*') return consumeBlockComment(source, i, out);
+  if (slashStartsRegex(out)) return consumeRegexLiteral(source, i, out);
   return -1;
 }
 
@@ -129,6 +214,8 @@ function stripCommentsRange(source: string, start: number, out: string[], stopOn
  * preserving newlines and leaving string literals (single, double, and
  * template literals including nested `${...}` expressions) intact so comment
  * markers inside strings (e.g. `'https://example.com'`) never hide code.
+ * Regex literals are recognized before comment markers and their bodies are
+ * blanked, so `/\//` or `/'/` never hide or re-quote the code that follows.
  */
 function stripComments(source: string): string {
   const out: string[] = [];
@@ -366,6 +453,82 @@ describe('send-result static guard (omni-F1)', () => {
       }
     `;
     expect(findUncheckedPluginSendMessages(commentedOut, 'synthetic-commented.ts')).toEqual([]);
+  });
+
+  test('self-test keeps calls after a regex literal with an escaped slash (same line and next line)', () => {
+    const sameLine = `
+      async function send(plugin: any, id: string, message: any) {
+        const slash = /\\//; await plugin.sendMessage(id, message);
+      }
+    `;
+    const sameLineHits = findUncheckedPluginSendMessages(sameLine, 'synthetic-regex-same-line.ts');
+    expect(sameLineHits).toHaveLength(1);
+    expect(sameLineHits[0]?.reason).toBe('bare-await');
+    expect(sameLineHits[0]?.line).toBe(3);
+
+    const nextLine = `
+      async function send(plugin: any, id: string, message: any) {
+        const slash = /\\//;
+        await plugin.sendMessage(id, message);
+      }
+    `;
+    const nextLineHits = findUncheckedPluginSendMessages(nextLine, 'synthetic-regex-next-line.ts');
+    expect(nextLineHits).toHaveLength(1);
+    expect(nextLineHits[0]?.reason).toBe('bare-await');
+    expect(nextLineHits[0]?.line).toBe(4);
+  });
+
+  test('self-test keeps calls after regex literals with quotes, classes and flags', () => {
+    // A quote inside a regex must not open a string: otherwise the real string
+    // below is read as code and its `res.success` text passes as a check.
+    const quoteInRegex = `
+      async function send(plugin: any, id: string, message: any) {
+        const res = await plugin.sendMessage(id, message);
+        const quotes = /['"\`/]+/g;
+        const label = 'res.success';
+      }
+    `;
+    const quoteHits = findUncheckedPluginSendMessages(quoteInRegex, 'synthetic-regex-quotes.ts');
+    expect(quoteHits).toHaveLength(1);
+    expect(quoteHits[0]?.reason).toBe('unchecked-result');
+
+    const afterKeyword = `
+      function isPath(s: string) { return /^\\/\\//.test(s); }
+      async function send(plugin: any, id: string, message: any) {
+        await plugin.sendMessage(id, message);
+      }
+    `;
+    const keywordHits = findUncheckedPluginSendMessages(afterKeyword, 'synthetic-regex-keyword.ts');
+    expect(keywordHits).toHaveLength(1);
+    expect(keywordHits[0]?.line).toBe(4);
+
+    const checkedAfterRegex = `
+      async function send(plugin: any, id: string, message: any) {
+        const re = /\\//; const res = await plugin.sendMessage(id, message);
+        if (!res.success) throw new Error(res.error);
+      }
+    `;
+    expect(findUncheckedPluginSendMessages(checkedAfterRegex, 'synthetic-regex-checked.ts')).toEqual([]);
+  });
+
+  test('self-test still strips comments that follow a regex literal or a division', () => {
+    const commentAfterRegex = `
+      async function send(plugin: any, id: string, message: any) {
+        const slash = /\\//; // await plugin.sendMessage(id, message);
+        const half = total / 2; // await plugin.sendMessage(id, message);
+        const ratio = a / b / c; /* await plugin.sendMessage(id, message); */
+      }
+    `;
+    expect(findUncheckedPluginSendMessages(commentAfterRegex, 'synthetic-regex-comment.ts')).toEqual([]);
+
+    const divisionThenCall = `
+      async function send(plugin: any, id: string, message: any) {
+        const ratio = a / b / c; await plugin.sendMessage(id, message);
+      }
+    `;
+    const divisionHits = findUncheckedPluginSendMessages(divisionThenCall, 'synthetic-division.ts');
+    expect(divisionHits).toHaveLength(1);
+    expect(divisionHits[0]?.reason).toBe('bare-await');
   });
 
   test('self-test does NOT accept another function or shadowed variable success check', () => {
