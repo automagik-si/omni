@@ -3,8 +3,11 @@
  *
  * omni update [--yes] [--no-restart]
  *
- * Self-update from npm: checks latest @automagik/omni version, prompts the
- * user (unless --yes), installs with `bun add -g`, and restarts PM2 services
+ * Self-update from Omni's GitHub releases: reads the version the channel
+ * points at from the signed release lane (omni-lane/channels.json, see
+ * release-assets.ts), downloads that release's package, checks its sha256
+ * against the signed manifest, prompts the user (unless --yes), installs the
+ * file with `bun add -g`, and restarts PM2 services
  * only if they were already running. When that restart path runs, update
  * performs a 3-step visible verification:
  *
@@ -16,6 +19,9 @@
  *      not, update exits non-zero and tells the operator to run
  *      `omni doctor --fix`.
  *
+ * When the release lane cannot be read (offline mirror, an Omni older than
+ * the lane), update falls back to the npm registry as it always did.
+ *
  * This replaces the previous silent-success path where the CLI would report
  * "updated to vX" even when the server was still running the old version or
  * when the stored key no longer validated.
@@ -24,16 +30,25 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { compareOmniVersions } from '@omni/core/release-channels';
 import { createOmniClient } from '@omni/sdk';
 import chalk from 'chalk';
 import { Command } from 'commander';
 import ora from 'ora';
-import { type Config, loadConfig, loadLocalRuntimeConfig, loadServerConfig, saveConfig } from '../config.js';
+import {
+  type Config,
+  getConfigDir,
+  loadConfig,
+  loadLocalRuntimeConfig,
+  loadServerConfig,
+  saveConfig,
+} from '../config.js';
 import { getHealthCheckUrl } from '../health.js';
 import { recreateManagedNatsForUpdate } from '../install-helpers.js';
 import { type CleanupReport, cleanupLegacyArtifacts } from '../legacy-cleanup.js';
 import * as output from '../output.js';
 import { PM2_PROCESSES } from '../pm2.js';
+import { channelReleaseOf, ensureReleasePackage, pruneReleasePackages } from '../release-assets.js';
 import { buildRuntimeEnv } from '../runtime-env.js';
 import {
   type ParallelInstallReport,
@@ -130,12 +145,34 @@ function persistChannel(channel: UpdateChannel): void {
 
 type Pm2ProcessName = (typeof PM2_PROCESSES)[keyof typeof PM2_PROCESSES];
 
+/** Where `omni update` keeps the verified package it installed (bun's global manifest names it). */
+export function releasesDir(): string {
+  return join(getConfigDir(), 'releases');
+}
+
+/** What a channel publishes now, and where that answer came from. */
+export interface ChannelTarget {
+  version: string;
+  source: 'release-lane' | 'npm';
+}
+
+/**
+ * The version the channel points at: the signed release lane first, else the npm registry
+ * (an unreachable lane must not stop an update that works today).
+ */
+async function fetchLatestTarget(channel: UpdateChannel): Promise<ChannelTarget | null> {
+  const release = await channelReleaseOf(channel);
+  if (release) return { version: release.version, source: 'release-lane' };
+  const version = await fetchNpmVersion(channel);
+  return version ? { version, source: 'npm' } : null;
+}
+
 /**
  * Fetch the latest published version for the given channel from the npm registry.
  * `channel='latest'` returns the stable release; `channel='next'` returns the
- * most recent dev build.
+ * most recent dev build. The fallback when the release lane cannot be read.
  */
-async function fetchLatestVersion(channel: UpdateChannel): Promise<string | null> {
+async function fetchNpmVersion(channel: UpdateChannel): Promise<string | null> {
   try {
     const proc = Bun.spawn({
       cmd: ['bunx', 'npm', 'view', `${PACKAGE_NAME}@${channel}`, 'version'],
@@ -195,9 +232,23 @@ function getRunningPm2Services(): Pm2ProcessName[] {
  * without these flags, switching channels (e.g. next → latest) may silently
  * reuse a cached version. Mirrors the genie CLI update behavior.
  */
-async function installLatest(channel: UpdateChannel): Promise<boolean> {
+async function installLatest(channel: UpdateChannel, target: ChannelTarget, warnings: string[]): Promise<boolean> {
+  let spec = `${PACKAGE_NAME}@${channel}`;
+  if (target.source === 'release-lane') {
+    try {
+      const pkg = await ensureReleasePackage(target.version, releasesDir());
+      if (!pkg) {
+        warnings.push(`The release lane does not list v${target.version}'s package; nothing was installed.`);
+        return false;
+      }
+      spec = pkg.path;
+    } catch (error) {
+      warnings.push(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
   const proc = Bun.spawn({
-    cmd: ['bun', 'add', '-g', '--force', '--no-cache', `${PACKAGE_NAME}@${channel}`],
+    cmd: ['bun', 'add', '-g', '--force', '--no-cache', spec],
     stdin: 'inherit',
     stdout: 'inherit',
     stderr: 'inherit',
@@ -205,6 +256,7 @@ async function installLatest(channel: UpdateChannel): Promise<boolean> {
   });
 
   const exitCode = await proc.exited;
+  if (exitCode === 0 && target.source === 'release-lane') pruneReleasePackages(releasesDir(), [target.version]);
   return exitCode === 0;
 }
 
@@ -840,17 +892,25 @@ async function runUpdate(options: UpdateOptions): Promise<void> {
 
   // Check latest version on the resolved channel
   const versionSpinner = ora(`Checking ${channel} version of ${PACKAGE_NAME}...`).start();
-  const latest = await fetchLatestVersion(channel);
+  const target = await fetchLatestTarget(channel);
   versionSpinner.stop();
+  const latest = target?.version ?? null;
   diagnostics.registry.latestVersion = latest;
 
-  if (latest === null) {
-    output.warn('Could not reach npm registry. Check your network connection and try again.');
+  if (target === null || latest === null) {
+    output.warn("Could not read Omni's release lane or the npm registry. Check your network connection and try again.");
     return finalize(1);
   }
 
   if (currentClean === latest) {
     output.success(`Already up to date (v${latest}, channel: ${channel})`);
+    return finalize(0);
+  }
+
+  // Never step back on the same channel: the npm `latest` tag can lag the GitHub releases by
+  // weeks. Switching channels (--stable/--next) still installs what the channel names.
+  if (!options.next && !options.stable && compareOmniVersions(latest, currentClean) < 0) {
+    output.success(`Already up to date (v${currentClean} is newer than ${channel}'s v${latest})`);
     return finalize(0);
   }
 
@@ -875,9 +935,11 @@ async function runUpdate(options: UpdateOptions): Promise<void> {
   const installSpinner = ora(`Updating ${PACKAGE_NAME}@${channel}...`).start();
   diagnostics.install.attempted = true;
   diagnostics.install.targetVersion = latest;
-  const installed = await installLatest(channel);
+  const installWarnings: string[] = [];
+  const installed = await installLatest(channel, target, installWarnings);
   installSpinner.stop();
   diagnostics.install.succeeded = installed;
+  for (const warning of installWarnings) output.warn(warning);
 
   if (!installed) {
     output.warn(`Installation failed. Your current version (v${currentClean}) is still intact.`);
@@ -951,8 +1013,8 @@ export function createUpdateCommand(): Command {
       '--skip-cleanup <names>',
       'Comma-separated list of legacy-cleanup registry entries to skip (e.g. "nats-reply-sidecar")',
     )
-    .option('--next', 'Switch to dev builds (npm @next tag) and persist as default')
-    .option('--stable', 'Switch to stable releases (npm @latest tag) and persist as default')
+    .option('--next', 'Switch to dev builds (the next channel) and persist as default')
+    .option('--stable', 'Switch to stable releases (the latest channel) and persist as default')
     .option(
       '--skip-maintenance',
       `Skip the post-update maintenance hook (read-only \`omni doctor\` sweep). Also honored via the ${OMNI_UPDATE_SKIP_MAINTENANCE_ENV} env var.`,
@@ -961,8 +1023,14 @@ export function createUpdateCommand(): Command {
       'after',
       `
 Channels:
-  - stable (default) — tracks the npm @latest tag, bumped from main branch releases.
-  - next (dev builds) — tracks the npm @next tag, bumped on every CI-green dev merge.
+  - stable (default) — the latest channel: Omni's newest stable GitHub release.
+  - next (dev builds) — the next channel: Omni's newest release of any channel.
+
+  Both are read from Omni's signed release lane
+  (github.com/automagik-si/omni/releases/download/omni-lane/channels.json); the
+  package is downloaded from the release and checked against its signed sha256
+  before 'bun add -g' installs it. No npm token or .npmrc is needed. If the lane
+  cannot be read, update falls back to the npm registry.
 
   Use --next to switch to dev builds; --stable to switch back. The choice is
   persisted to ~/.omni/config.json under 'updateChannel' so subsequent

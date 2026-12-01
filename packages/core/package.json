@@ -19,6 +19,10 @@
       "types": "./src/logger/index.ts",
       "default": "./src/logger/index.ts"
     },
+    "./release-channels": {
+      "types": "./src/release-channels.ts",
+      "default": "./src/release-channels.ts"
+    },
     "./schemas": {
       "types": "./src/schemas/index.ts",
       "default": "./src/schemas/index.ts"

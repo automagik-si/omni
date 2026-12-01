@@ -28,6 +28,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { EventBus } from '@omni/core';
 import { createLogger } from '@omni/core';
+import { fetchReleaseChannels, releaseChannelsUrl } from '@omni/core/release-channels';
 import { z } from 'zod';
 import { type Login, ownerAccount } from '../login';
 import {
@@ -86,6 +87,12 @@ export interface UpdateConfig {
   command: string[] | null;
   confirm: UpdateConfirm;
   channel: UpdateChannel;
+  /**
+   * Where the channel's version is read: Omni's signed release lane (channels.json on its
+   * GitHub releases, OMNI_RELEASE_CHANNELS_URL overrides it), then the npm registry's dist-tags
+   * when the lane cannot be read. Setting OMNI_UPDATE_REGISTRY keeps that registry only.
+   */
+  lane: string | null;
   registry: string;
   stateFile: string;
   /** OMNI_UPDATE_LOG: where the update command writes its result (a sandbox's logs/update.log), or null. */
@@ -132,6 +139,7 @@ export function readUpdateConfig(version: string, env: NodeJS.ProcessEnv = proce
     command: check ? commandOf(env.OMNI_UPDATE_COMMAND) : null,
     confirm: confirmOf(env),
     channel: channel.success ? channel.data : version.includes('-') ? 'next' : 'latest',
+    lane: env.OMNI_UPDATE_REGISTRY?.trim() ? null : releaseChannelsUrl(env),
     registry: (env.OMNI_UPDATE_REGISTRY?.trim() || DEFAULT_REGISTRY).replace(/\/+$/, ''),
     stateFile: join(env.OMNI_UPDATE_STATE_DIR?.trim() || './data', 'system-update.json'),
     updateLog: env.OMNI_UPDATE_LOG?.trim() || null,
@@ -186,6 +194,8 @@ export interface SystemUpdaterDeps {
   requests?: UpdateRequestStore | null;
   env?: NodeJS.ProcessEnv;
   fetch?: Fetch;
+  /** The release lane's public keys; tests pass their own. Default: Omni's pinned key. */
+  releaseKeys?: readonly { keyId: string; publicKey: string }[];
   spawn?: Spawn;
   now?: () => number;
 }
@@ -231,21 +241,44 @@ export function createSystemUpdater(deps: SystemUpdaterDeps): SystemUpdater {
   let requesting = false;
   let wrongCodes = 0;
 
-  async function latest(): Promise<string | null> {
-    if (!config.check) return null;
-    if (latestCache && now() - latestCache.at < latestCache.ttl) return latestCache.value;
-    let value: string | null = null;
+  const published = (tagged: string | undefined) =>
+    tagged && UpdateVersionSchema.safeParse(tagged).success ? tagged : null;
+
+  /** The channel's version on Omni's signed release lane, or null when it cannot be read or does not verify. */
+  async function laneVersion(lane: string): Promise<string | null> {
+    try {
+      const channels = await fetchReleaseChannels({
+        url: lane,
+        fetch: fetchImpl,
+        timeoutMs: REGISTRY_TIMEOUT_MS,
+        keys: deps.releaseKeys,
+      });
+      return published(channels.channels[config.channel]);
+    } catch (error) {
+      log.debug('Could not read the release lane; asking the npm registry', { error: String(error) });
+      return null;
+    }
+  }
+
+  /** The channel's dist-tag on the npm registry, or null. */
+  async function registryVersion(): Promise<string | null> {
     try {
       const response = await fetchImpl(`${config.registry}/-/package/${encodeURIComponent(PACKAGE)}/dist-tags`, {
         signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
         headers: { accept: 'application/json' },
       });
       const tags = response.ok ? DistTagsSchema.safeParse(await response.json()) : null;
-      const tagged = tags?.success ? tags.data[config.channel] : undefined;
-      value = tagged && UpdateVersionSchema.safeParse(tagged).success ? tagged : null;
+      return published(tags?.success ? tags.data[config.channel] : undefined);
     } catch (error) {
       log.debug('Could not read the update channel', { error: String(error) });
+      return null;
     }
+  }
+
+  async function latest(): Promise<string | null> {
+    if (!config.check) return null;
+    if (latestCache && now() - latestCache.at < latestCache.ttl) return latestCache.value;
+    const value = (config.lane ? await laneVersion(config.lane) : null) ?? (await registryVersion());
     latestCache = { value, at: now(), ttl: value ? LATEST_TTL_MS : LATEST_FAILURE_TTL_MS };
     return value;
   }

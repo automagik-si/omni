@@ -202,10 +202,15 @@ describe('update status', () => {
       confirm: 'whatsapp',
     });
     await updater.status();
-    expect(fetched).toEqual(['https://registry.npmjs.org/-/package/%40automagik%2Fomni/dist-tags']);
+    // The signed release lane first (here it does not verify), then the npm registry.
+    expect(fetched).toEqual([
+      'https://github.com/automagik-si/omni/releases/download/omni-lane/channels.json',
+      'https://github.com/automagik-si/omni/releases/download/omni-lane/channels.json.sig',
+      'https://registry.npmjs.org/-/package/%40automagik%2Fomni/dist-tags',
+    ]);
     clock.at += 10 * 60 * 1000;
     await updater.status();
-    expect(fetched.length).toBe(2);
+    expect(fetched.length).toBe(6);
   });
 
   test('a registry that cannot be read reads as unknown, never as an error', async () => {
