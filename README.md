@@ -60,20 +60,36 @@ Also in the box: **Harness** (`--channel harness`), an E2E agent-testing channel
 
 ## Install
 
-### Global CLI package
-
-```bash
-bun add -g @automagik/omni
-omni install              # bootstrap the local server/runtime with PM2
-```
-
-> **Migrating from `@omni/cli`?** Run `bun remove -g @omni/cli` first.
-
-### Via install script
+### Install script (recommended)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
+# CLI only, without the server wizard:
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli
+# dev builds:
+OMNI_CHANNEL=next curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
 ```
+
+Omni installs from its own GitHub releases, not from the npm registry. The script reads the
+signed release lane ([`omni-lane/README.md`](omni-lane/README.md)), downloads the release's
+package (`automagik-omni-<version>.tgz`), checks its sha256 (and its cosign signature when
+cosign is available), and installs it with `bun add -g <file>`. No npm token or `.npmrc` is
+needed. `omni update` updates the same way.
+
+> **Migrating from `@omni/cli`?** Run `bun remove -g @omni/cli` first.
+
+### From a release file
+
+Every release on [GitHub Releases](https://github.com/automagik-si/omni/releases) carries
+`automagik-omni-<version>.tgz` (with `.sha256`, a cosign `.bundle` and build provenance) and
+compiled binaries per platform:
+
+```bash
+bun add -g ./automagik-omni-<version>.tgz
+omni install              # bootstrap the local server/runtime with PM2
+```
+
+The old npm package (`@automagik/omni`) is no longer updated; npm is only a pointer here.
 
 ### Full server from source
 

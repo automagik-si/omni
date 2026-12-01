@@ -209,7 +209,7 @@ async function startServices(
   const bundlePath = getServerBundlePath();
   if (!existsSync(bundlePath)) {
     output.warn(
-      `Server bundle not found at: ${bundlePath}\n  Install @automagik/omni from npm: bun add -g @automagik/omni\n  Or build locally: make cli-build-full`,
+      `Server bundle not found at: ${bundlePath}\n  Install Omni's release package: curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli\n  Or build locally: make cli-build-full`,
     );
     return false;
   }
