@@ -160,7 +160,11 @@ describe('handleWebhook', () => {
     await boot({ webhookVerifyToken: 'secret' });
 
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=wrong')).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=secreX')).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=secret-extra')).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=')).status).toBe(401);
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '', { 'x-webhook-token': 'wrong' })).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '', { 'x-webhook-token': 'secreX' })).status).toBe(401);
     expect((await post({ codAtendimento: '1', chatInput: 'x' })).status).toBe(401);
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=secret')).status).toBe(200);
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '', { 'x-webhook-token': 'secret' })).status).toBe(200);
