@@ -10,6 +10,13 @@ name: Build Tarballs
 #   omni       — bun --compile static executable
 #   VERSION    — plain-text stamp
 #
+# The npm-pack job also packs packages/cli exactly as `npm publish` would
+# (`npm pack`, prepack included) into `automagik-omni-${VERSION}.tgz`, uploaded
+# as `automagik-omni-${VERSION}-pack`. That package carries what the compiled
+# binary does not (the server bundle, the migrations, the plugin market), so it
+# is what `bun add -g <file>` and `omni install --sandbox` install without the
+# npm registry. sign-attest.yml signs it like the binaries.
+#
 # Size budget: each tarball ≤120 MB compressed (CI fails if exceeded; omni's
 # bundled-server-entry brings more deps than genie's CLI — 97 MB binary
 # observed empirically, 120 MB budget leaves headroom for legitimate growth).
@@ -211,5 +218,101 @@ jobs:
         with:
           name: omni-${{ steps.ver.outputs.version }}-${{ matrix.platform }}-tarball
           path: dist/omni-${{ steps.ver.outputs.version }}-${{ matrix.platform }}.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+
+  npm-pack:
+    name: Pack the npm package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          PACKAGE_VERSION=$(node -p "require('./packages/cli/package.json').version")
+          [[ "${PACKAGE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::packages/cli/package.json contains an invalid release version"
+            exit 1
+          }
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            [[ "${INPUT_VERSION}" == "${PACKAGE_VERSION}" ]] || {
+              echo "::error::version override does not match packages/cli/package.json"
+              exit 1
+            }
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            [[ "${GITHUB_REF_NAME#v}" == "${PACKAGE_VERSION}" ]] || {
+              echo "::error::release tag does not match packages/cli/package.json"
+              exit 1
+            }
+          fi
+          echo "version=${PACKAGE_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build workspace dependencies
+        shell: bash
+        run: bunx turbo run build --filter=@automagik/omni
+
+      # The same `npm pack` `npm publish` runs (prepack builds the server bundle,
+      # migrations and market). Nothing is sent to any registry.
+      - name: npm pack packages/cli
+        shell: bash
+        env:
+          HUSKY: '0'
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd packages/cli && npm pack --pack-destination ../../dist)
+          PACK="dist/automagik-omni-${VERSION}.tgz"
+          [[ -s "${PACK}" ]] || { echo "::error::npm pack did not write ${PACK}"; ls -la dist; exit 1; }
+
+      - name: Smoke test (the package installs and runs without the registry's copy)
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          PACK="${PWD}/dist/automagik-omni-${VERSION}.tgz"
+          STAGE="$(mktemp -d)"
+          tar -xzf "${PACK}" -C "${STAGE}"
+          [[ "$(node -p "require('${STAGE}/package/package.json').version")" == "${VERSION}" ]]
+          for file in bin/omni dist/index.js dist/server/index.js db/drizzle; do
+            [[ -e "${STAGE}/package/${file}" ]] || { echo "::error::the package lacks ${file}"; exit 1; }
+          done
+          # Installed the way install.sh and `omni update` install it: from the file.
+          export BUN_INSTALL="${STAGE}/bun-home"
+          mkdir -p "${BUN_INSTALL}/bin"
+          ln -s "$(command -v bun)" "${BUN_INSTALL}/bin/bun"
+          (cd "${STAGE}" && "${BUN_INSTALL}/bin/bun" add -g "${PACK}")
+          ACTUAL=$("${BUN_INSTALL}/bin/omni" --version | awk 'NR==1 {print $NF}' | sed 's/^v//')
+          [[ "${ACTUAL}" == "${VERSION}" ]] || { echo "::error::omni --version is '${ACTUAL}', not ${VERSION}"; exit 1; }
+          echo "smoke ok: bun add -g ${PACK##*/} → omni ${ACTUAL}"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: automagik-omni-${{ steps.ver.outputs.version }}-pack
+          path: dist/automagik-omni-${{ steps.ver.outputs.version }}.tgz
           retention-days: 14
           if-no-files-found: error

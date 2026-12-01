@@ -226,6 +226,20 @@ jobs:
                 --source-digest "${SOURCE_SHA}" \
                 --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/sign-attest.yml"
             done
+            # Releases cut since the npm-pack package also carry automagik-omni-<v>.tgz.
+            for pack in "${verify_dir}"/automagik-omni-*.tgz; do
+              [[ -f "${pack}" ]] || continue
+              cosign verify-blob \
+                --bundle "${pack}.bundle" \
+                --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/sign-attest.yml@refs/tags/v${VERSION}" \
+                --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+                "${pack}"
+              gh attestation verify "${pack}" \
+                --bundle "${pack}.provenance.json" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --source-digest "${SOURCE_SHA}" \
+                --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/sign-attest.yml"
+            done
             echo "Existing public release assets already match immutable v${VERSION} identity"
           else
             release_before=$(list_runs release.yml)

@@ -472,7 +472,7 @@ else:
     for pattern, message in (
         (r"EXPECTED_ASSETS=\(\)", "release publication does not construct the exact expected signed inventory"),
         (r"unexpected=\(\)", "release publication does not reject unexpected downloaded assets"),
-        (r'"\$\{#ASSETS\[@\]\}"\s+-ne\s+"\$\{#EXPECTED_ASSETS\[@\]\}"', "release publication does not require exactly the expected 12 downloaded assets"),
+        (r'"\$\{#ASSETS\[@\]\}"\s+-ne\s+"\$\{#EXPECTED_ASSETS\[@\]\}"', "release publication does not require exactly the expected 16 downloaded assets"),
     ):
         require(release_meta, pattern, message)
 release_cosign_match = re.search(
@@ -570,7 +570,7 @@ forbid(
     "release publication substitutes a remote tag for an empty expected SHA",
 )
 publish_step_match = re.search(
-    r"- name: Create or update GitHub Release with all 12 signed assets(?P<body>.*)$",
+    r"- name: Create or update GitHub Release with all 16 signed assets(?P<body>.*)$",
     release_publish,
     flags=re.DOTALL,
 )

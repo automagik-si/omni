@@ -305,8 +305,9 @@ verify-rfcs:
 # which package manager installs each plugin folder and each DSH profile, and that each plugin
 # works with the oldest Omni it declares (engines.omni, against that release's API), and the signed
 # plugin lane the desktop app updates Omni's plugins from (scripts/plugin-lane.ts).
+# The release lane (scripts/release-channels.ts) is the signed channel manifest Omni installs from.
 marketplace-check:
-	bun test scripts/marketplace.test.ts scripts/pack-market.test.ts scripts/plugin-lane.test.ts scripts/admin-ui-image.test.ts scripts/package-managers.test.ts scripts/plugin-compat.test.ts scripts/disposable-pg-cluster.test.ts
+	bun test scripts/marketplace.test.ts scripts/pack-market.test.ts scripts/plugin-lane.test.ts scripts/release-channels.test.ts scripts/admin-ui-image.test.ts scripts/package-managers.test.ts scripts/plugin-compat.test.ts scripts/disposable-pg-cluster.test.ts
 	bun scripts/marketplace.ts check
 	bun scripts/plugin-compat.ts
 
