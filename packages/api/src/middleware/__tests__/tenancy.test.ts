@@ -342,3 +342,42 @@ describe('tenancy edge — the single-construction guard is not caller-addressab
     expect(seen).not.toContain('collide-on-me');
   });
 });
+
+describe('tenancy edge — rateLimit and budget projection (omni-F2)', () => {
+  test('projectTenantApiKey propagates rateLimit and budget onto c.get("apiKey")', async () => {
+    const app = new Hono<{ Variables: AppVariables }>();
+    const db = {
+      __handle: 'pool',
+      transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ __handle: 'tx', execute: async () => [] }),
+    };
+    app.use('*', async (c, next) => {
+      c.set('db', db as never);
+      c.set('requestId', 'req-rl');
+      c.set('services', {
+        requestAuthenticator: {
+          authenticate: async () => ({
+            ok: true,
+            context: tenantContext(TENANT_A, { rateLimit: 15, budget: 250 }),
+            tenantSource: 'credential',
+          }),
+          release: () => {},
+        },
+      } as never);
+      await next();
+    });
+    const protectedApp = new Hono<{ Variables: AppVariables }>();
+    protectedApp.use('*', tenancyMiddleware);
+    protectedApp.get('/instances', (c) => {
+      const apiKey = c.get('apiKey') as Record<string, unknown> | undefined;
+      return c.json({
+        rateLimit: apiKey?.rateLimit ?? null,
+        budget: apiKey?.budget ?? null,
+      });
+    });
+    app.route('/api/v2', protectedApp);
+
+    const res = await app.request('/api/v2/instances', { headers: { 'x-api-key': 'tenant-key' } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ rateLimit: 15, budget: 250 });
+  });
+});

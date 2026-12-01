@@ -34,7 +34,7 @@ import { explicitChatInstance, getActiveInstanceId, isChatUuid, resolveChatRow }
 import { readSignedHostScopeContext } from '../lib/signed-host-scope-context';
 import { ApiKeyService } from '../services/api-keys';
 import type { ApiKeyData, AppVariables } from '../types';
-import { servedRouteKey } from './tenancy';
+import { runWithRequestTenantScope, servedRouteKey } from './tenancy';
 
 const log = createLogger('api:scope-enforcer');
 
@@ -482,23 +482,28 @@ async function lockChatRoute(
   });
   const native = !isChatUuid(raw);
   const explicit = await explicitChatInstance(c);
-  // The instance a native id is looked up on; for a UUID, only the explicit one is checked.
-  const lookupInstance = explicit ?? (native ? await getActiveInstanceId(c) : null);
-  if (native && !lookupInstance) return refuseChat();
-  if (lookupInstance) {
-    const instanceResult = enforceInstanceAllowlist(apiKey, lookupInstance);
-    if (!instanceResult.allowed) return { deny: lockDenyResponse(c, 'instanceAllowlist', instanceResult) };
-  }
+  // Run the read-only chat lookup inside a short tenant scope if executing
+  // between `tenancyAuthMiddleware` and `tenancyScopeMiddleware`, so RLS lets
+  // tenant keys carrying `instanceAllowlist` resolve their own chats.
+  return runWithRequestTenantScope(c, async () => {
+    // The instance a native id is looked up on; for a UUID, only the explicit one is checked.
+    const lookupInstance = explicit ?? (native ? await getActiveInstanceId(c) : null);
+    if (native && !lookupInstance) return refuseChat();
+    if (lookupInstance) {
+      const instanceResult = enforceInstanceAllowlist(apiKey, lookupInstance);
+      if (!instanceResult.allowed) return { deny: lockDenyResponse(c, 'instanceAllowlist', instanceResult) };
+    }
 
-  const chat = await resolveChatRow(c, raw, lookupInstance ?? undefined);
-  // A UUID row on an instance outside the lock is refused exactly like a
-  // missing row, so the answer never tells which instance a row lives on.
-  if (!chat || !chatInsideInstanceLock(apiKey, chat.instanceId)) return refuseChat();
-  const chatName = chatNameInLock(apiKey, raw, chat);
-  if (chatName === undefined) return refuseChat();
+    const chat = await resolveChatRow(c, raw, lookupInstance ?? undefined);
+    // A UUID row on an instance outside the lock is refused exactly like a
+    // missing row, so the answer never tells which instance a row lives on.
+    if (!chat || !chatInsideInstanceLock(apiKey, chat.instanceId)) return refuseChat();
+    const chatName = chatNameInLock(apiKey, raw, chat);
+    if (chatName === undefined) return refuseChat();
 
-  c.set('resolvedChat', { raw, chat });
-  return { chat, chatName };
+    c.set('resolvedChat', { raw, chat });
+    return { chat, chatName };
+  });
 }
 
 /**

@@ -258,6 +258,21 @@ function childEventBase(child: ApiKey): { keyId: string; parentKeyId: string; ch
   };
 }
 
+function projectCachedValidatedKey(cached: CachedApiKey): ValidatedApiKey {
+  return {
+    id: cached.id,
+    name: cached.name,
+    scopes: cached.scopes,
+    instanceIds: cached.instanceIds,
+    rateLimit: cached.rateLimit ?? null,
+    profile: cached.profile ?? null,
+    chatAllowlist: cached.chatAllowlist ?? [],
+    instanceAllowlist: cached.instanceAllowlist ?? [],
+    outboundRecipientAllowlist: cached.outboundRecipientAllowlist ?? [],
+    profileOverrides: (cached.profileOverrides as ApiKeyProfileOverrides | null | undefined) ?? null,
+  };
+}
+
 export class ApiKeyService {
   private readonly eventBus: EventBus | null;
   private pendingSettlement: KeySettlement | null = null;
@@ -343,8 +358,8 @@ export class ApiKeyService {
 
     // Check cache first
     const cached = await apiKeyCache.get<CachedApiKey>(cacheKey);
-    if (cached && cached.createdBy === undefined) {
-      // Old entries cannot distinguish operator keys from system agent keys.
+    if (cached && (cached.createdBy === undefined || cached.rateLimit === undefined)) {
+      // Old entries cannot distinguish operator keys from system agent keys or carry rateLimit.
       await apiKeyCache.delete(cacheKey);
     } else if (cached) {
       if (!isValidCachedKey(cached)) {
@@ -354,19 +369,7 @@ export class ApiKeyService {
 
       // Update usage asynchronously (fire and forget)
       this.updateUsageAsync(cached.id, ip);
-
-      return {
-        id: cached.id,
-        name: cached.name,
-        scopes: cached.scopes,
-        instanceIds: cached.instanceIds,
-        rateLimit: null, // Rate limit checked separately
-        profile: cached.profile ?? null,
-        chatAllowlist: cached.chatAllowlist ?? [],
-        instanceAllowlist: cached.instanceAllowlist ?? [],
-        outboundRecipientAllowlist: cached.outboundRecipientAllowlist ?? [],
-        profileOverrides: (cached.profileOverrides as ApiKeyProfileOverrides | null | undefined) ?? null,
-      };
+      return projectCachedValidatedKey(cached);
     }
 
     // Cache miss - look up the key in database
@@ -395,6 +398,7 @@ export class ApiKeyService {
       expiresAt: apiKey.expiresAt,
       scopes: apiKey.scopes,
       instanceIds: apiKey.instanceIds,
+      rateLimit: apiKey.rateLimit ?? null,
       createdBy: apiKey.createdBy ?? null,
       profile: apiKey.profile,
       chatAllowlist: apiKey.chatAllowlist,

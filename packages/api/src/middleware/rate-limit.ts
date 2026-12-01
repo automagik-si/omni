@@ -26,6 +26,17 @@ interface RateLimitEntry {
 // In-memory store (replace with Redis for production)
 const rateLimitStore = new Map<string, RateLimitEntry>();
 
+// Safe HTTP methods and read-only validation endpoints do not consume
+// cumulative tenant key action budgets (prevents 402s on ordinary reads/polling).
+const BUDGET_EXEMPT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function isBudgetExemptRequest(method: string, path: string): boolean {
+  const upper = method.toUpperCase();
+  if (BUDGET_EXEMPT_METHODS.has(upper)) return true;
+  if (upper === 'POST' && (path === '/api/v2/auth/validate' || path === '/auth/validate')) return true;
+  return false;
+}
+
 // Cleanup old entries periodically
 const cleanupTimer = setInterval(() => {
   const now = Date.now();
@@ -119,6 +130,28 @@ export function requestClientIp(c: Context): string | undefined {
   return normalizedIp;
 }
 
+function resolveEffectiveMaxRequests(configMax: number, keyLimit: number | null | undefined): number {
+  if (typeof keyLimit !== 'number') return configMax;
+  if (!Number.isFinite(keyLimit)) return 0;
+  return Math.max(0, Math.min(configMax, Math.floor(keyLimit)));
+}
+
+function shouldPreserveExistingRateLimitHeaders(
+  res: Response,
+  effectiveMaxRequests: number,
+  remaining: number,
+): boolean {
+  if (res.status === 429) return true;
+  const existingLimitRaw = res.headers.get('X-RateLimit-Limit');
+  if (existingLimitRaw === null) return false;
+  const existingLimit = Number(existingLimitRaw);
+  if (!Number.isFinite(existingLimit)) return false;
+  if (existingLimit < effectiveMaxRequests) return true;
+  if (existingLimit > effectiveMaxRequests) return false;
+  const existingRemaining = Number(res.headers.get('X-RateLimit-Remaining'));
+  return Number.isFinite(existingRemaining) && existingRemaining < remaining;
+}
+
 /**
  * Create rate limiting middleware.
  *
@@ -136,6 +169,8 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general, keyPre
     const normalizedIp = requestClientIp(c);
     const identifier = apiKey?.id ? `api:${apiKey.id}` : normalizedIp ? `ip:${normalizedIp}` : 'anon';
 
+    const effectiveMaxRequests = resolveEffectiveMaxRequests(config.maxRequests, apiKey?.rateLimit);
+
     const key = `${keyPrefix}:${identifier}`;
     const now = Date.now();
 
@@ -152,15 +187,19 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general, keyPre
       entry.count++;
     }
 
-    // Helper: set rate-limit headers on any response path
-    const setRateLimitHeaders = () => {
-      const remaining = Math.max(0, config.maxRequests - entry.count);
-      c.res.headers.set('X-RateLimit-Limit', config.maxRequests.toString());
-      c.res.headers.set('X-RateLimit-Remaining', remaining.toString());
-      c.res.headers.set('X-RateLimit-Reset', Math.ceil(entry.resetAt / 1000).toString());
+    // Helper: set rate-limit headers on any response path without clobbering
+    // a tighter downstream category limiter or a downstream 429 response.
+    const setRateLimitHeaders = (res: Response, targetEntry: RateLimitEntry, force = false) => {
+      const remaining = Math.max(0, effectiveMaxRequests - targetEntry.count);
+      if (!force && shouldPreserveExistingRateLimitHeaders(res, effectiveMaxRequests, remaining)) {
+        return;
+      }
+      res.headers.set('X-RateLimit-Limit', effectiveMaxRequests.toString());
+      res.headers.set('X-RateLimit-Remaining', remaining.toString());
+      res.headers.set('X-RateLimit-Reset', Math.ceil(targetEntry.resetAt / 1000).toString());
     };
 
-    if (entry.count > config.maxRequests) {
+    if (entry.count > effectiveMaxRequests) {
       const res = c.json(
         {
           error: {
@@ -168,7 +207,7 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general, keyPre
             message: 'Too many requests. Please slow down.',
             details: {
               retryAfterMs: entry.resetAt - now,
-              limit: config.maxRequests,
+              limit: effectiveMaxRequests,
               windowMs: config.windowMs,
             },
           },
@@ -176,14 +215,28 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general, keyPre
         429,
       );
       // Set headers on the 429 response so clients can determine retry timing
-      setRateLimitHeaders();
+      setRateLimitHeaders(res, entry, true);
       return res;
     }
 
     await next();
 
+    // Resolve the currently active window without incrementing its counter so
+    // a slow handler that completes past resetAt does not publish an expired
+    // window's reset time or stale remaining count.
+    const postNow = Date.now();
+    const liveEntry = rateLimitStore.get(key);
+    let headerEntry: RateLimitEntry;
+    if (liveEntry && liveEntry.resetAt >= postNow) {
+      headerEntry = liveEntry;
+    } else if (entry.resetAt >= postNow) {
+      headerEntry = entry;
+    } else {
+      headerEntry = { count: 0, resetAt: postNow + config.windowMs };
+    }
+
     // Set after next() so headers survive response replacement
-    setRateLimitHeaders();
+    setRateLimitHeaders(c.res, headerEntry, false);
   });
 }
 
@@ -191,6 +244,128 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general, keyPre
  * Default rate limiter for general endpoints
  */
 export const rateLimitMiddleware = createRateLimiter(RATE_LIMITS.general);
+
+/**
+ * Category rate limiter for `/api/v2/messages/*`
+ */
+export const messagesRateLimitMiddleware = createRateLimiter(RATE_LIMITS.messages, 'ratelimit:messages');
+
+/**
+ * Category rate limiter for `/api/v2/instances/*`
+ */
+export const instancesRateLimitMiddleware = createRateLimiter(RATE_LIMITS.instances, 'ratelimit:instances');
+
+function budgetExceededResponse(c: Context<{ Variables: AppVariables }>, limit: number, used: number): Response {
+  const res = c.json(
+    {
+      error: {
+        code: 'BUDGET_EXCEEDED',
+        message: 'API key budget exhausted.',
+        details: { budget: limit, used },
+      },
+    },
+    402,
+  );
+  res.headers.set('X-Budget-Limit', String(limit));
+  res.headers.set('X-Budget-Remaining', '0');
+  return res;
+}
+
+function budgetCheckFailedResponse(c: Context<{ Variables: AppVariables }>): Response {
+  return c.json(
+    {
+      error: {
+        code: 'BUDGET_CHECK_FAILED',
+        message: 'Unable to verify API key budget.',
+      },
+    },
+    503,
+  );
+}
+
+async function applyPostHandlerBudgetHeaders(
+  c: Context<{ Variables: AppVariables }>,
+  getBudgetUsed: ((actor: NonNullable<AppVariables['authContext']>) => Promise<number | null>) | undefined,
+  authContext: NonNullable<AppVariables['authContext']>,
+  reservation: { used: number; limit: number },
+): Promise<void> {
+  if (c.res.status === 402) return;
+  let latestUsed = reservation.used;
+  if (typeof getBudgetUsed === 'function') {
+    try {
+      const refreshed = await getBudgetUsed(authContext);
+      if (typeof refreshed === 'number' && Number.isFinite(refreshed)) {
+        latestUsed = Math.max(latestUsed, refreshed);
+      }
+    } catch {
+      // Best-effort refresh; fall back to our committed reservation count.
+    }
+  }
+  c.res.headers.set('X-Budget-Limit', String(reservation.limit));
+  c.res.headers.set('X-Budget-Remaining', String(Math.max(0, reservation.limit - latestUsed)));
+}
+
+/**
+ * Durable cumulative per-key budget enforcement middleware.
+ *
+ * Enforces `tenant_key_lineage.budget` on mutating/action requests (`POST`,
+ * `PUT`, `PATCH`, `DELETE`, excluding read-only `/auth/validate`) using a
+ * single atomic PostgreSQL reservation (`budget_used < budget`) via
+ * `services.tenantKeys.reserveBudgetUnit`. Safe read-only methods (`GET`,
+ * `HEAD`, `OPTIONS`) do not consume budget so tenant dashboards and polling
+ * clients never hit 402 on ordinary reads.
+ *
+ * Fails closed: exhausted/non-positive budgets return `402 BUDGET_EXCEEDED`,
+ * and reservation backend failures return `503 BUDGET_CHECK_FAILED` without
+ * admitting the request.
+ */
+export const budgetMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
+  const authContext = c.get('authContext');
+  const apiKey = c.get('apiKey');
+  const budget = authContext?.budget ?? apiKey?.budget ?? null;
+
+  if (budget === null || budget === undefined || isBudgetExemptRequest(c.req.method, c.req.path)) {
+    return next();
+  }
+
+  if (!Number.isFinite(budget) || budget <= 0) {
+    const clampedLimit = Number.isFinite(budget) ? Math.max(0, Math.floor(budget)) : 0;
+    return budgetExceededResponse(c, clampedLimit, 0);
+  }
+
+  const effectiveBudget = Math.floor(budget);
+  if (!authContext || authContext.credentialClass !== 'tenant' || !authContext.tenantKeyLineageId) {
+    return budgetExceededResponse(c, effectiveBudget, effectiveBudget);
+  }
+
+  const tenantKeys = c.get('services')?.tenantKeys;
+  if (!tenantKeys || typeof tenantKeys.reserveBudgetUnit !== 'function') {
+    log.error('Budget enforcement service unavailable; failing closed', {
+      lineageId: authContext.tenantKeyLineageId,
+      tenantId: authContext.tenantId,
+    });
+    return budgetCheckFailedResponse(c);
+  }
+
+  let reservation: { allowed: boolean; used: number; limit: number };
+  try {
+    reservation = await tenantKeys.reserveBudgetUnit(authContext, effectiveBudget);
+  } catch (error) {
+    log.error('Atomic budget reservation failed; refusing budgeted request', {
+      lineageId: authContext.tenantKeyLineageId,
+      tenantId: authContext.tenantId,
+      error: String(error),
+    });
+    return budgetCheckFailedResponse(c);
+  }
+
+  if (!reservation.allowed) {
+    return budgetExceededResponse(c, reservation.limit, reservation.used);
+  }
+
+  await next();
+  await applyPostHandlerBudgetHeaders(c, tenantKeys.getBudgetUsed?.bind(tenantKeys), authContext, reservation);
+});
 
 /**
  * Rate limiter for the auth-exempt generic webhook ingress (issue #928).
