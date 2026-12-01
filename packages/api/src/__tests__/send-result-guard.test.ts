@@ -109,29 +109,87 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'yield',
 ]);
 
+/** Statement keywords whose `( ... )` header may be followed by a regex literal. */
+const CONTROL_HEADER_KEYWORDS = new Set(['for', 'if', 'while', 'with']);
+
 const IDENTIFIER_CHAR = /[\w$]/;
 
-/**
- * Decide whether a `/` (already known not to open a comment) starts a regex
- * literal, using the previous significant character of the cleaned output.
- * After an operand (identifier, number, closing bracket, string or regex end)
- * it is a division; after an operator, punctuation, line start or one of
- * `REGEX_PRECEDING_KEYWORDS` it is a regex.
- */
-function slashStartsRegex(out: string[]): boolean {
-  let j = out.length - 1;
+/** Output indexes where a regex literal (including its flags) ends, per output buffer. */
+const regexLiteralEnds = new WeakMap<string[], Set<number>>();
+
+function markRegexLiteralEnd(out: string[]): void {
+  let ends = regexLiteralEnds.get(out);
+  if (!ends) {
+    ends = new Set();
+    regexLiteralEnds.set(out, ends);
+  }
+  ends.add(out.length - 1);
+}
+
+function skipWhitespaceBack(out: string[], from: number): number {
+  let j = from;
   while (j >= 0 && /\s/.test(out[j] as string)) j -= 1;
-  if (j < 0) return true;
-  const prev = out[j] as string;
-  if (!IDENTIFIER_CHAR.test(prev)) return !/[)\]}'"`]/.test(prev);
+  return j;
+}
+
+interface WordBefore {
+  word: string;
+  /** Index of the first character of `word` in the output. */
+  start: number;
+  /** `true` when the word is a property name (`obj.word`), never a keyword. */
+  isProperty: boolean;
+}
+
+function wordEndingAt(out: string[], end: number): WordBefore {
+  let j = end;
   let word = '';
   while (j >= 0 && IDENTIFIER_CHAR.test(out[j] as string)) {
     word = (out[j] as string) + word;
     j -= 1;
   }
-  // `obj.return / 2` is a property access, not the keyword.
-  if (j >= 0 && out[j] === '.') return false;
-  return REGEX_PRECEDING_KEYWORDS.has(word);
+  const beforeWord = skipWhitespaceBack(out, j);
+  return { word, start: j + 1, isProperty: beforeWord >= 0 && out[beforeWord] === '.' };
+}
+
+/** `of` is contextual: a keyword only inside an unclosed `for (... of` header. */
+function isForOfKeyword(out: string[], wordStart: number): boolean {
+  const before = out.slice(Math.max(0, wordStart - 200), wordStart).join('');
+  return /\bfor\s*(?:await\s*)?\([^;()]*$/.test(before);
+}
+
+/** Whether the `)` at `closeIdx` closes an `if|for|while|with ( ... )` header. */
+function closesControlHeader(out: string[], closeIdx: number): boolean {
+  let depth = 0;
+  for (let j = closeIdx; j >= 0; j -= 1) {
+    const ch = out[j];
+    if (ch === ')') depth += 1;
+    else if (ch === '(') depth -= 1;
+    if (depth === 0) {
+      const before = wordEndingAt(out, skipWhitespaceBack(out, j - 1));
+      return !before.isProperty && CONTROL_HEADER_KEYWORDS.has(before.word);
+    }
+  }
+  return false;
+}
+
+/**
+ * Decide whether a `/` (already known not to open a comment) starts a regex
+ * literal, using the previous significant token of the cleaned output.
+ * After an operand (identifier, number, closing bracket, string or a whole
+ * regex literal) it is a division; after an operator, punctuation, line start,
+ * a control-statement header `if (...)`, or one of `REGEX_PRECEDING_KEYWORDS`
+ * it is a regex.
+ */
+function slashStartsRegex(out: string[]): boolean {
+  const j = skipWhitespaceBack(out, out.length - 1);
+  if (j < 0) return true;
+  if (regexLiteralEnds.get(out)?.has(j)) return false;
+  const prev = out[j] as string;
+  if (prev === ')') return closesControlHeader(out, j);
+  if (!IDENTIFIER_CHAR.test(prev)) return !/[\]}'"`]/.test(prev);
+  const { word, start, isProperty } = wordEndingAt(out, j);
+  if (isProperty || !REGEX_PRECEDING_KEYWORDS.has(word)) return false;
+  return word !== 'of' || isForOfKeyword(out, start);
 }
 
 function consumeRegexFlags(source: string, start: number, out: string[]): number {
@@ -140,6 +198,7 @@ function consumeRegexFlags(source: string, start: number, out: string[]): number
     out.push(source[i] as string);
     i += 1;
   }
+  markRegexLiteralEnd(out);
   return i;
 }
 
@@ -529,6 +588,40 @@ describe('send-result static guard (omni-F1)', () => {
     const divisionHits = findUncheckedPluginSendMessages(divisionThenCall, 'synthetic-division.ts');
     expect(divisionHits).toHaveLength(1);
     expect(divisionHits[0]?.reason).toBe('bare-await');
+  });
+
+  test('self-test classifies slash after a flagless regex, an identifier named of, and parentheses', () => {
+    const cases: Array<[string, string]> = [
+      // A whole regex literal without flags is an operand: the next `/` divides.
+      ['regex-then-division', 'const n = +/x/ / 2; await plugin.sendMessage(id, message);'],
+      // `of` outside a for header is an identifier, so `/` divides.
+      ['identifier-of', 'const half = of / 2; await plugin.sendMessage(id, message);'],
+      // `of` inside a for header is the keyword, so `/` opens a regex.
+      ['for-of-regex', 'for (const s of /\\/\\//.exec(text) ?? []) {} await plugin.sendMessage(id, message);'],
+      // `)` closing an `if` header is not an operand, so `/` opens a regex.
+      ['if-header-regex', 'if (ready) /\\/\\//.test(text); await plugin.sendMessage(id, message);'],
+      // `)` closing an expression is an operand, so `/` divides.
+      ['paren-division', 'const half = (total) / 2; await plugin.sendMessage(id, message);'],
+    ];
+    for (const [label, line] of cases) {
+      const src = `
+      async function send(plugin: any, id: string, message: any, text: string, ready: boolean) {
+        ${line}
+      }
+    `;
+      const hits = findUncheckedPluginSendMessages(src, `synthetic-${label}.ts`);
+      expect({ label, hits: hits.map((h) => [h.reason, h.line]) }).toEqual({ label, hits: [['bare-await', 3]] });
+    }
+
+    const commentsStayStripped = `
+      async function send(plugin: any, id: string, message: any) {
+        const n = +/x/ / 2; // await plugin.sendMessage(id, message);
+        const half = of / 2; // await plugin.sendMessage(id, message);
+        const ratio = (total) / 2; // await plugin.sendMessage(id, message);
+        if (ready) /\\//.test(text); // await plugin.sendMessage(id, message);
+      }
+    `;
+    expect(findUncheckedPluginSendMessages(commentsStayStripped, 'synthetic-slash-comments.ts')).toEqual([]);
   });
 
   test('self-test does NOT accept another function or shadowed variable success check', () => {
