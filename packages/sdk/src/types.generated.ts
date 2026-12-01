@@ -409,7 +409,7 @@ export interface paths {
         };
         /**
          * Internal health check
-         * @description Detailed health information for internal monitoring. Only accessible from localhost.
+         * @description Detailed process diagnostics for internal monitoring. Requires a direct loopback peer (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`, matched on the parsed address in any textual form, e.g. `::ffff:127.0.0.1`, `::ffff:7f00:1`, `0:0:0:0:0:ffff:7f00:1`) and rejects any request carrying proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), even from a loopback peer.
          */
         get: operations["getInternalHealth"];
         put?: never;
@@ -13317,6 +13317,27 @@ export interface operations {
                             heapUsed: number;
                             external: number;
                             arrayBuffers: number;
+                        };
+                    };
+                };
+            };
+            /** @description FORBIDDEN — the socket peer is not loopback, or the request carries a forwarding header. Same error envelope as every other route: `{ error: { code, message } }`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
                         };
                     };
                 };

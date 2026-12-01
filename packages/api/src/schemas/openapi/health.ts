@@ -4,6 +4,7 @@
 
 import type { OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
 import { z } from '../../lib/zod-openapi';
+import { ErrorSchema } from './common';
 
 /**
  * Health check status
@@ -125,7 +126,7 @@ export function registerHealthSchemas(registry: OpenAPIRegistry): void {
     tags: ['System'],
     summary: 'Internal health check',
     description:
-      'Detailed process diagnostics for internal monitoring. Requires a direct loopback peer (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`) and rejects any request carrying proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), even from a loopback peer.',
+      'Detailed process diagnostics for internal monitoring. Requires a direct loopback peer (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`, matched on the parsed address in any textual form, e.g. `::ffff:127.0.0.1`, `::ffff:7f00:1`, `0:0:0:0:0:ffff:7f00:1`) and rejects any request carrying proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), even from a loopback peer.',
     security: [],
     responses: {
       200: {
@@ -135,13 +136,10 @@ export function registerHealthSchemas(registry: OpenAPIRegistry): void {
         },
       },
       403: {
-        description: 'Forbidden — request did not originate from a direct loopback peer or included forwarding headers',
+        description:
+          'FORBIDDEN — the socket peer is not loopback, or the request carries a forwarding header. Same error envelope as every other route: `{ error: { code, message } }`.',
         content: {
-          'application/json': {
-            schema: z.object({
-              error: z.string().openapi({ description: 'Access denial reason' }),
-            }),
-          },
+          'application/json': { schema: ErrorSchema },
         },
       },
     },

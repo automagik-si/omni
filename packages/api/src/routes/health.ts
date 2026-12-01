@@ -37,9 +37,9 @@ import { createLogger } from '@omni/core';
 import { consumerOffsets } from '@omni/db';
 import { sql } from 'drizzle-orm';
 import { type Context, Hono } from 'hono';
-import { z } from 'zod';
 import packageJson from '../../package.json';
 import { getAgentKeyRepairHealth } from '../agent-key-repair-state';
+import { isLoopbackAddress } from '../lib/loopback-address';
 import { safeErrorMessage } from '../middleware/error';
 import { arePluginsDegraded, getPluginsDegradedReason } from '../plugin-state';
 import type { AppVariables, HealthCheck, HealthResponse } from '../types';
@@ -170,8 +170,6 @@ healthRoutes.get('/info', async (c) => {
   });
 });
 
-const peerIpSchema = z.string().ip();
-
 function isLoopbackPeer(c: Context<{ Variables: AppVariables }>): boolean {
   // Reject proxy-forwarded requests so a reverse proxy running on 127.0.0.1
   // cannot expose internal process diagnostics to remote callers.
@@ -186,16 +184,8 @@ function isLoopbackPeer(c: Context<{ Variables: AppVariables }>): boolean {
     | { remoteAddr?: string; requestIP?: (req: Request) => { address?: string } | null }
     | undefined;
   const rawPeer = server?.remoteAddr ?? server?.requestIP?.(c.req.raw)?.address;
-  const parsed = peerIpSchema.safeParse(rawPeer);
-  if (!parsed.success) return false;
-  const ip = parsed.data.toLowerCase();
-  return (
-    ip === '::1' ||
-    ip === '0:0:0:0:0:0:0:1' ||
-    ip.startsWith('127.') ||
-    ip.startsWith('::ffff:127.') ||
-    ip === '::ffff:7f00:1'
-  );
+  // Byte-level range check: 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/104 in any spelling.
+  return isLoopbackAddress(rawPeer);
 }
 
 /**
