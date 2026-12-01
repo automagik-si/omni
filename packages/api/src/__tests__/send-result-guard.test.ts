@@ -178,14 +178,21 @@ function closesControlHeader(out: string[], closeIdx: number): boolean {
  * After an operand (identifier, number, closing bracket, string or a whole
  * regex literal) it is a division; after an operator, punctuation, line start,
  * a control-statement header `if (...)`, or one of `REGEX_PRECEDING_KEYWORDS`
- * it is a regex.
+ * it is a regex. Postfix `++`/`--` and the TS non-null `!` end an operand.
  */
-function slashStartsRegex(out: string[]): boolean {
-  const j = skipWhitespaceBack(out, out.length - 1);
+function slashStartsRegex(out: string[], end = out.length - 1): boolean {
+  const j = skipWhitespaceBack(out, end);
   if (j < 0) return true;
   if (regexLiteralEnds.get(out)?.has(j)) return false;
   const prev = out[j] as string;
   if (prev === ')') return closesControlHeader(out, j);
+  // `++`/`--` right before `/` can only be postfix (`i++ / 2`): a division.
+  if ((prev === '+' || prev === '-') && out[j - 1] === prev) return false;
+  // A trailing `.` after a digit ends a number literal (`1. / 2`).
+  if (prev === '.' && /\d/.test(out[j - 1] ?? '')) return false;
+  // `!` after an operand is a TS non-null assertion (`total! / n`, a division);
+  // otherwise it is the prefix not (`!/re/.test(s)`, a regex).
+  if (prev === '!') return slashStartsRegex(out, j - 1);
   if (!IDENTIFIER_CHAR.test(prev)) return !/[\]}'"`]/.test(prev);
   const { word, start, isProperty } = wordEndingAt(out, j);
   if (isProperty || !REGEX_PRECEDING_KEYWORDS.has(word)) return false;
@@ -207,15 +214,18 @@ function consumeRegexFlags(source: string, start: number, out: string[]): number
  * delimiters and flags but blanking the body, so neither comment markers
  * (`/\//`) nor quotes (`/'/`) inside it are mistaken for comments or strings
  * by this pass or by the later scans of the cleaned source. Length is kept.
+ * Regex literals cannot span lines: when no closing `/` appears before the end
+ * of the line, the guess was wrong, so nothing is consumed and -1 tells the
+ * caller to keep the `/` as a division instead of blanking the rest of the line.
  */
 function consumeRegexLiteral(source: string, start: number, out: string[]): number {
+  const outStart = out.length;
   out.push('/');
   let i = start + 1;
   let inClass = false;
   while (i < source.length) {
     const ch = source[i] as string;
-    // Regex literals cannot span lines; stop and let the caller handle the newline.
-    if (ch === '\n') return i;
+    if (ch === '\n') break;
     if (ch === '\\' && i + 1 < source.length && source[i + 1] !== '\n') {
       out.push(' ', ' ');
       i += 2;
@@ -230,7 +240,8 @@ function consumeRegexLiteral(source: string, start: number, out: string[]): numb
     out.push(' ');
     i += 1;
   }
-  return i;
+  out.length = outStart;
+  return -1;
 }
 
 function consumeCommentOrLiteral(source: string, i: number, out: string[]): number {
@@ -602,10 +613,24 @@ describe('send-result static guard (omni-F1)', () => {
       ['if-header-regex', 'if (ready) /\\/\\//.test(text); await plugin.sendMessage(id, message);'],
       // `)` closing an expression is an operand, so `/` divides.
       ['paren-division', 'const half = (total) / 2; await plugin.sendMessage(id, message);'],
+      // Postfix update and the TS non-null assertion end an operand, so `/` divides.
+      ['postfix-increment-division', 'const half = i++ / 2; await plugin.sendMessage(id, message);'],
+      ['postfix-decrement-division', 'const half = i-- / 2; await plugin.sendMessage(id, message);'],
+      ['non-null-division', 'const avg = total! / count; await plugin.sendMessage(id, message);'],
+      ['non-null-property-division', 'const avg = o.len! / count; await plugin.sendMessage(id, message);'],
+      ['non-null-call-division', 'const avg = f()! / count; await plugin.sendMessage(id, message);'],
+      // Prefix `!` is an operator, so `/` opens a regex.
+      ['prefix-not-regex', 'const ok = !/\\/\\//.test(text); await plugin.sendMessage(id, message);'],
+      ['double-not-regex', 'const ok = !!/\\/\\//.test(text); await plugin.sendMessage(id, message);'],
+      // A number literal with a trailing dot is an operand, so `/` divides.
+      ['number-dot-division', 'const half = 1. / 2; await plugin.sendMessage(id, message);'],
+      // Safety net for any wrong regex guess: a `/` read as a regex that never
+      // closes on its line is kept as a plain character, never blanking the line.
+      ['unterminated-guess-kept', 'count; / count; await plugin.sendMessage(id, message);'],
     ];
     for (const [label, line] of cases) {
       const src = `
-      async function send(plugin: any, id: string, message: any, text: string, ready: boolean) {
+      async function send(plugin: any, id: string, message: any, text: string, ready: boolean, total: number, count: number, i: number) {
         ${line}
       }
     `;
@@ -619,6 +644,9 @@ describe('send-result static guard (omni-F1)', () => {
         const half = of / 2; // await plugin.sendMessage(id, message);
         const ratio = (total) / 2; // await plugin.sendMessage(id, message);
         if (ready) /\\//.test(text); // await plugin.sendMessage(id, message);
+        const avg = total! / count; // await plugin.sendMessage(id, message);
+        const next = i-- / 2; // await plugin.sendMessage(id, message);
+        const odd = 1. / 2; // await plugin.sendMessage(id, message);
       }
     `;
     expect(findUncheckedPluginSendMessages(commentsStayStripped, 'synthetic-slash-comments.ts')).toEqual([]);
