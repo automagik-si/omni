@@ -19,7 +19,6 @@ import {
   chatParticipants,
   chats,
   omniGroups,
-  unwrapDbError,
 } from '@omni/db';
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
@@ -130,28 +129,6 @@ export class ChatService {
     private readonly pool: Database,
     private eventBus: EventBus | null,
   ) {}
-
-  private isCanonicalUniqueViolation(rawError: unknown): boolean {
-    const error = unwrapDbError(rawError);
-    if (!error || typeof error !== 'object') return false;
-    if (!('code' in error) || (error as { code?: unknown }).code !== '23505') return false;
-
-    const constraint =
-      ('constraint' in error && typeof (error as { constraint?: unknown }).constraint === 'string'
-        ? (error as { constraint: string }).constraint
-        : undefined) ??
-      ('constraint_name' in error && typeof (error as { constraint_name?: unknown }).constraint_name === 'string'
-        ? (error as { constraint_name: string }).constraint_name
-        : undefined);
-
-    if (constraint === 'chats_instance_canonical_unique_idx') return true;
-
-    const message =
-      'message' in error && typeof (error as { message?: unknown }).message === 'string'
-        ? (error as { message: string }).message
-        : '';
-    return message.includes('chats_instance_canonical_unique_idx');
-  }
 
   private async getByCanonicalId(instanceId: string, canonicalId: string): Promise<Chat | null> {
     const [result] = await this.db
@@ -580,14 +557,26 @@ export class ChatService {
    * Create a new chat
    */
   async create(data: NewChat): Promise<Chat> {
-    if (data.name) data.name = sanitizeText(data.name) ?? data.name;
-    if (data.lastMessagePreview)
-      data.lastMessagePreview = sanitizeText(data.lastMessagePreview) ?? data.lastMessagePreview;
-    const [created] = await this.db.insert(chats).values(data).returning();
-
+    const created = await this.insertChat(data, false);
     if (!created) {
       throw new Error('Failed to create chat');
     }
+    return created;
+  }
+
+  /**
+   * Insert a chat and publish chat.created. With `skipIfExists`, an insert that
+   * hits any unique index (the same externalId, or the same canonicalId through
+   * another address) returns null instead of raising, which would abort the
+   * caller's transaction.
+   */
+  private async insertChat(data: NewChat, skipIfExists: boolean): Promise<Chat | null> {
+    if (data.name) data.name = sanitizeText(data.name) ?? data.name;
+    if (data.lastMessagePreview)
+      data.lastMessagePreview = sanitizeText(data.lastMessagePreview) ?? data.lastMessagePreview;
+    const insert = this.db.insert(chats).values(data);
+    const [created] = skipIfExists ? await insert.onConflictDoNothing().returning() : await insert.returning();
+    if (!created) return null;
 
     publishRecordChange(
       this.eventBus,
@@ -622,27 +611,13 @@ export class ChatService {
         if (existingCanonical) return { chat: existingCanonical, created: false };
       }
 
-      try {
-        // Attempt to create chat
-        const chat = await this.create({
-          instanceId,
-          externalId,
-          ...defaults,
-        });
-
-        return { chat, created: true };
-      } catch (error) {
-        if (this.isCanonicalUniqueViolation(error) && attempt < maxRetries) {
-          // Concurrent request created chat with same canonicalId - retry lookup
-          continue;
-        }
-
-        // Different error or max retries exceeded
-        throw error;
-      }
+      // Two lanes can create the same chat at once; the loser re-reads the winner's row.
+      const chat = await this.insertChat({ instanceId, externalId, ...defaults }, true);
+      if (chat) return { chat, created: true };
     }
 
-    throw new Error(`Failed to create or find chat after ${maxRetries + 1} attempts: ${externalId}`);
+    // The external id is a phone number on WhatsApp: keep it out of the error.
+    throw new Error(`Failed to create or find chat after ${maxRetries + 1} attempts (instance ${instanceId})`);
   }
 
   /**
