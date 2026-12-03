@@ -535,6 +535,7 @@ export class NatsEventBus implements EventBus, ConnectorEventPublisher {
       // Was dropped here, so every subscription ran at the wrapper default of
       // 1 regardless of what the caller asked for (#1181).
       concurrency: options.concurrency,
+      orderingKey: options.orderingKey,
       onDeadLetter: async (event, error, retryCount) => {
         // Publish to system.dead_letter
         await this.publishGeneric(

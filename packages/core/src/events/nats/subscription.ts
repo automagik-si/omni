@@ -111,6 +111,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
     maxRetries = DEFAULT_CONSUMER_CONFIG.maxRetries,
     retryDelayMs = DEFAULT_CONSUMER_CONFIG.retryDelayMs,
     concurrency = 1,
+    orderingKey,
     onDeadLetter,
     onQuarantine,
     shutdownGraceMs = SHUTDOWN_GRACE_MS,
@@ -122,6 +123,9 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   let activeCount = 0;
   const pendingMessages: Array<() => void> = [];
   let onIdle: (() => void) | null = null;
+  // Last queued run per ordering key; a message starts after the previous one
+  // with its key settles. Waiting messages hold a slot, so memory stays bounded.
+  const keyed = keyedQueue();
 
   // Start message processing loop
   processMessages();
@@ -144,7 +148,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
         activeCount++;
 
         // Process message without awaiting (fire and forget with semaphore)
-        processMessage(msg)
+        runInOrder(msg)
           .catch((error) => {
             log.error('Error processing message', { subscriptionId, error: String(error) });
           })
@@ -179,6 +183,13 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
         log.error('Consumer error', { subscriptionId, error: String(error) });
       }
     }
+  }
+
+  function runInOrder(msg: JsMsg): Promise<void> {
+    const key = orderingKey ? keyOf(msg, orderingKey) : null;
+    if (key === null) return processMessage(msg);
+    // A message whose turn comes after shutdown began goes back to the server.
+    return keyed.run(key, () => (isActive ? processMessage(msg) : msg.nak()));
   }
 
   async function processMessage(msg: JsMsg): Promise<void> {
@@ -318,6 +329,42 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
       }
     },
   };
+}
+
+/**
+ * Runs tasks with the same key one after another, in call order; tasks with
+ * different keys do not wait for each other. A failed task does not block the
+ * next one. A key is forgotten once its last task settles, so the map holds
+ * only keys with work in flight.
+ */
+export function keyedQueue() {
+  const tails = new Map<string, Promise<void>>();
+  return {
+    run(key: string, task: () => Promise<void> | void): Promise<void> {
+      const previous = tails.get(key) ?? Promise.resolve();
+      const run = previous.then(task);
+      const tail = run.catch(() => undefined);
+      tails.set(key, tail);
+      void tail.then(() => {
+        if (tails.get(key) === tail) tails.delete(key);
+      });
+      return run;
+    },
+    /** Keys with work in flight. */
+    size: () => tails.size,
+  };
+}
+
+/**
+ * Ordering key of a message. A message that does not parse gets its own key:
+ * processMessage terms it, and it must not hold up anything else.
+ */
+function keyOf(msg: JsMsg, orderingKey: (event: OmniEvent) => string): string {
+  try {
+    return orderingKey(parseMessage(msg));
+  } catch {
+    return `unparsed:${msg.info.streamSequence}`;
+  }
 }
 
 /**

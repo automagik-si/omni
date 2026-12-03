@@ -57,7 +57,7 @@
  * byte-identical down to the call order.
  */
 
-import type { EventBus, MessageReceivedPayload, MessageSentPayload, TypedOmniEvent } from '@omni/core';
+import type { EventBus, MessageReceivedPayload, MessageSentPayload, OmniEvent, TypedOmniEvent } from '@omni/core';
 import { classifyEnvelope, createLogger, isValidUuid } from '@omni/core';
 import type { ChannelType, ChatType, Database, MessageType } from '@omni/db';
 import { omniEvents } from '@omni/db';
@@ -238,6 +238,22 @@ export function extractPlatformTimestamp(
 
   // WhatsApp timestamps are in seconds, convert to milliseconds
   return new Date(tsNum < 1e12 ? tsNum * 1000 : tsNum);
+}
+
+/**
+ * Parallel handlers for each of the received and sent persistence lanes. They
+ * share the process pool (10 connections by default) with the API and the other
+ * consumers, event persistence among them at concurrency 10. Without a tenant a
+ * handler holds a connection only inside its queries and messages.create; with a
+ * tenant it holds one for the whole work item. Raise it only after measuring API
+ * latency and postgres.js queueing under load.
+ */
+const PERSISTENCE_CONCURRENCY = 4;
+
+/** Ordering key for persistence: one chat of one instance. */
+function byChat(event: OmniEvent): string {
+  const chatId = (event.payload as { chatId?: unknown }).chatId;
+  return typeof chatId === 'string' && chatId ? `${event.metadata.instanceId}:${chatId}` : `event:${event.id}`;
 }
 
 const OUTBOUND_MEDIA_TYPES = new Set(['audio', 'image', 'video', 'document', 'sticker']);
@@ -1418,7 +1434,11 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
         startFrom: 'first',
         ackWaitMs: 15 * 60_000,
         batchSize: 10,
-        concurrency: 1, // serial (#1200): a message row must exist before edits/deletes/receipts for it apply
+        // One chat at a time, in order: a message row must exist before edits and
+        // deletes for it apply (#1200). Different chats run in parallel, because one
+        // serial lane cannot keep up with peak traffic when the DB is remote.
+        concurrency: PERSISTENCE_CONCURRENCY,
+        orderingKey: byChat,
       },
     );
 
@@ -1545,7 +1565,10 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
         startFrom: 'first',
         ackWaitMs: 15 * 60_000,
         batchSize: 10,
-        concurrency: 1, // serial (#1200): sent-message row must exist before its edits/receipts apply
+        // One chat at a time, in order: a sent-message row must exist before its
+        // edits apply (#1200). Different chats run in parallel.
+        concurrency: PERSISTENCE_CONCURRENCY,
+        orderingKey: byChat,
       },
     );
 

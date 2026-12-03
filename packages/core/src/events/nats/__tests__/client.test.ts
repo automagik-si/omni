@@ -49,8 +49,35 @@ class FakeNatsConnection {
     };
   }
 
-  jetstream(): { publish: FakeNatsConnection['publish'] } {
-    return { publish: this.publish };
+  /** Messages a pull consumer hands out; ends when the subscription closes it. */
+  pulled: unknown[] = [];
+
+  jetstream(): unknown {
+    const pulled = this.pulled;
+    return {
+      publish: this.publish,
+      consumers: {
+        get: async () => ({
+          consume: async () => {
+            let closed = false;
+            const waiter: { wake?: () => void } = {};
+            return {
+              async *[Symbol.asyncIterator]() {
+                yield* pulled;
+                while (!closed)
+                  await new Promise<void>((resolve) => {
+                    waiter.wake = resolve;
+                  });
+              },
+              async close() {
+                closed = true;
+                waiter.wake?.();
+              },
+            };
+          },
+        }),
+      },
+    };
   }
 
   jetstreamManager(): unknown {
@@ -62,6 +89,7 @@ class FakeNatsConnection {
         add: async () => ({}),
         update: async () => ({}),
       },
+      consumers: { add: async () => ({}) },
     };
   }
 
@@ -196,6 +224,36 @@ describe('NatsEventBus connection resilience', () => {
 
     // Let the background rebuild settle before cleanup
     await flushReconnect();
+    await bus.close();
+  });
+});
+
+describe('NatsEventBus subscribe wiring', () => {
+  it('passes orderingKey to the subscription', async () => {
+    const bus = new NatsEventBus();
+    await bus.connect();
+    const event = {
+      id: 'evt-1',
+      type: 'message.received',
+      payload: { chatId: 'chat-1' },
+      timestamp: Date.now(),
+      metadata: { correlationId: 'corr-1', instanceId: 'inst-1' },
+    };
+    connections[0]!.pulled.push({
+      data: new TextEncoder().encode(JSON.stringify(event)),
+      headers: undefined,
+      info: { streamSequence: 1, redeliveryCount: 0 },
+      ack: () => {},
+      nak: () => {},
+      term: () => {},
+    });
+    const orderingKey = mock(() => 'inst-1:chat-1');
+
+    const sub = await bus.subscribe('message.received', async () => {}, { concurrency: 2, orderingKey });
+    await flushReconnect();
+    expect(orderingKey).toHaveBeenCalledTimes(1);
+
+    await sub.unsubscribe();
     await bus.close();
   });
 });
