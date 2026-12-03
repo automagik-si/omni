@@ -12,7 +12,7 @@
  *
  * Routes are read from the Hono app itself rather than from a hand-kept list,
  * under the UNION of the feature-flag combinations that change which routes
- * exist (`A2A_ENABLED`, `OMNI_MULTITENANCY_ENABLED`). A route that only exists
+ * exist (`A2A_ENABLED`, `OMNI_MULTITENANCY_ENABLED`, Doctor configuration). A route that only exists
  * when a flag is on is still a route.
  *
  * `app.routes` contains middleware registrations alongside handlers. They are
@@ -22,6 +22,7 @@
  * A2A-disabled 503 stub, the SPA fallback) is kept and must be declared.
  */
 
+import type { EventBus } from '@omni/core';
 import { createApp } from '../app';
 import type { RouteKey } from './route-ownership';
 
@@ -33,11 +34,28 @@ import type { RouteKey } from './route-ownership';
  * surface must be the union -- independent of whether the UI bundle happens to
  * be built in this checkout (CI's typecheck builds it; a bare checkout has not).
  */
-const FLAG_COMBINATIONS: readonly Record<string, string>[] = [
-  { A2A_ENABLED: 'true', OMNI_MULTITENANCY_ENABLED: 'true', OMNI_FORCE_UI_ROUTES: 'true' },
-  { A2A_ENABLED: 'true', OMNI_MULTITENANCY_ENABLED: '', OMNI_FORCE_UI_ROUTES: 'true' },
-  { A2A_ENABLED: '', OMNI_MULTITENANCY_ENABLED: 'true', OMNI_FORCE_UI_ROUTES: 'true' },
-  { A2A_ENABLED: '', OMNI_MULTITENANCY_ENABLED: '', OMNI_FORCE_UI_ROUTES: 'true' },
+const DEFAULT_FLAGS = {
+  A2A_ENABLED: '',
+  OMNI_MULTITENANCY_ENABLED: '',
+  OMNI_FORCE_UI_ROUTES: 'true',
+  OMNI_DOCTOR_INSTANCE_ID: '',
+};
+
+const DOCTOR_FIXTURE = {
+  OMNI_DOCTOR_INSTANCE_ID: '11111111-1111-4111-8111-111111111111',
+  OMNI_DOCTOR_IDENTITY_URL: 'https://identity.example.test/lookup',
+  OMNI_DOCTOR_ROUTER_ORIGIN: 'https://router.example.test',
+  OMNI_DOCTOR_BRIDGE_TOKEN: 'b'.repeat(32),
+  OMNI_DOCTOR_ROUTER_TOKEN: 'r'.repeat(32),
+  OMNI_DOCTOR_REPLY_KEY: 'k'.repeat(32),
+};
+
+const FLAG_COMBINATIONS = [
+  { A2A_ENABLED: 'true', OMNI_MULTITENANCY_ENABLED: 'true' },
+  { A2A_ENABLED: 'true' },
+  { OMNI_MULTITENANCY_ENABLED: 'true' },
+  {},
+  DOCTOR_FIXTURE,
 ];
 
 /**
@@ -48,17 +66,13 @@ const FLAG_COMBINATIONS: readonly Record<string, string>[] = [
  */
 export function enumerateRegisteredRoutes(
   appFactory: () => { routes: { method: string; path: string; handler: { length: number } }[] } = () =>
-    createApp(undefined as never, null, null).app,
+    createApp(undefined as never, process.env.OMNI_DOCTOR_INSTANCE_ID ? ({} as EventBus) : null, null).app,
 ): RouteKey[] {
   const seen = new Set<RouteKey>();
-  const restore = {
-    A2A_ENABLED: process.env.A2A_ENABLED,
-    OMNI_MULTITENANCY_ENABLED: process.env.OMNI_MULTITENANCY_ENABLED,
-    OMNI_FORCE_UI_ROUTES: process.env.OMNI_FORCE_UI_ROUTES,
-  };
+  const restore = Object.keys({ ...DEFAULT_FLAGS, ...DOCTOR_FIXTURE }).map((key) => [key, process.env[key]] as const);
   try {
     for (const combo of FLAG_COMBINATIONS) {
-      for (const [key, value] of Object.entries(combo)) process.env[key] = value;
+      Object.assign(process.env, DEFAULT_FLAGS, combo);
       for (const route of appFactory().routes) {
         // Middleware, not a route: `(c, next)`.
         if (route.method === 'ALL' && route.handler.length >= 2) continue;
@@ -66,7 +80,7 @@ export function enumerateRegisteredRoutes(
       }
     }
   } finally {
-    for (const [key, value] of Object.entries(restore)) {
+    for (const [key, value] of restore) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }

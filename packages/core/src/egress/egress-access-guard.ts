@@ -305,6 +305,14 @@ export const REGISTERED_EGRESS: readonly RegisteredEgress[] = [
 
   // --- platform-vendor: compile-time-fixed vendor/first-party hosts --------
   {
+    file: 'packages/api/src/services/doctor-client.ts',
+    class: 'platform-vendor',
+    sites: 1,
+    justification:
+      'Doctor identity and router destinations come from validated platform deployment settings. Inbound messages ' +
+      'supply turn data only. Requests use HTTPS and reject redirects.',
+  },
+  {
     file: 'packages/api/src/routes/v2/whatsapp-business.ts',
     class: 'platform-vendor',
     sites: 1,

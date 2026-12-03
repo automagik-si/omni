@@ -7,11 +7,12 @@ const APPROVAL_BASE = 'https://arca.automagik.si/ap/';
 export const doctorApprovalIdSchema = z
   .string()
   .min(1)
+  .max(256)
   .refine((id) => !/[^A-Za-z0-9_-]/.test(id));
 export const doctorDirectChatSchema = z.string().regex(/^\d+(?::\d+)?@(?:lid|s\.whatsapp\.net)(?![\s\S])/);
 
 export const doctorApprovalCompletionSchema = z.object({
-  approvalId: doctorApprovalIdSchema.pipe(z.string().max(256)),
+  approvalId: doctorApprovalIdSchema,
   outcome: z.enum(['approved', 'declined', 'expired']),
 });
 

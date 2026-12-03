@@ -239,6 +239,14 @@ const PUBLIC_PRIVACY_CONTRACTS: readonly RouteOwnershipDeclaration[] = [
       'and reveals only that the feature is disabled — which is a deployment configuration fact, not tenant data.',
   },
   {
+    route: 'POST /api/v2/doctor/approval-completed',
+    class: 'public-by-contract',
+    justification:
+      'Doctor bridge callback uses its configured bearer credential. The HMAC-signed reply token binds the instance, ' +
+      'tenant, chat, and turn. Responses return fixed status and error messages without revealing identifiers, ' +
+      'approval records, or tenant inventory.',
+  },
+  {
     route: 'POST /api/v2/instances/:id/telegram/webhook',
     class: 'public-by-contract',
     justification:

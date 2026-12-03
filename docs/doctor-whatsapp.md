@@ -8,9 +8,9 @@ The `answer_mode` profile is enabled when `OMNI_DOCTOR_INSTANCE_ID` is set to th
 | --- | --- |
 | `OMNI_DOCTOR_INSTANCE_ID` | The dedicated Baileys instance UUID |
 | `OMNI_DOCTOR_IDENTITY_URL` | HTTPS endpoint for the verified phone-to-Doctor identity bridge |
-| `OMNI_DOCTOR_BRIDGE_TOKEN` | Shared bearer credential for identity lookups and approval completion callbacks |
+| `OMNI_DOCTOR_BRIDGE_TOKEN` | Shared bearer credential for identity lookups and approval completion callbacks, at least 32 characters |
 | `OMNI_DOCTOR_ROUTER_ORIGIN` | HTTPS origin of the web Doctor router |
-| `OMNI_DOCTOR_ROUTER_TOKEN` | Service bearer credential accepted by that router |
+| `OMNI_DOCTOR_ROUTER_TOKEN` | Service bearer credential accepted by that router, at least 32 characters |
 | `OMNI_DOCTOR_REPLY_KEY` | Private signing key for the originating WhatsApp address, at least 32 characters. Keep this key in Omni. |
 
 Omni posts `{ "phone": "+15551234567" }` to the identity endpoint. The bridge returns `{ issuer, subject, invite, session? }` using the verified Automagik ID and the same invite context as the existing web conversation. An unbound or ambiguous number returns 404 or 409. If the web Doctor needs a scoped session for the requested operation, the bridge supplies it in `session`.

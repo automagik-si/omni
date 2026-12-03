@@ -16,15 +16,15 @@
  *
  * Semantics: **at-most-once** for the side-effect. If the body throws AFTER
  * the claim commits we propagate the error (subscription wrapper NAKs, the
- * retry will re-enter and skip). We deliberately do NOT release the claim on
- * failure — we would rather leave a partially-completed side-effect as-is
- * than re-fire it on the customer (e.g. the send already succeeded but the
- * post-send bookkeeping threw).
+ * retry will re-enter and skip). The guard retains the claim on exceptions,
+ * since the side effect may already have happened. A handler can explicitly
+ * release its claim after a confirmed failure that had no side effect.
  */
 
 import { createLogger } from '@omni/core';
 import type { Database } from '@omni/db';
 import { processedEvents } from '@omni/db';
+import { and, eq } from 'drizzle-orm';
 
 const log = createLogger('idempotency');
 
@@ -75,4 +75,11 @@ export async function withIdempotency(
   // will see the row exists and skip, then ack normally.
   await fn();
   return { executed: true };
+}
+
+/** Release the caller's claim from inside the guarded handler after confirmed non-delivery. */
+export async function releaseIdempotencyClaim(db: Database, eventId: string, handler: string): Promise<void> {
+  await db
+    .delete(processedEvents)
+    .where(and(eq(processedEvents.eventId, eventId), eq(processedEvents.handler, handler)));
 }

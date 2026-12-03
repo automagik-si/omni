@@ -10,20 +10,21 @@ import {
 } from '@omni/core';
 import type { Database, Instance } from '@omni/db';
 import { z } from 'zod';
-import { withIdempotency } from '../lib/idempotency';
+import { releaseIdempotencyClaim, withIdempotency } from '../lib/idempotency';
 import type { Services } from '../services';
 import {
   doctorCallbackSource,
   doctorCompletionEventSchema,
   doctorReplyToken,
 } from '../services/doctor-approval-callback';
-import { type DoctorAnswerConfig, DoctorClient } from '../services/doctor-client';
+import { type DoctorAnswerConfig, DoctorClient, type DoctorRequest } from '../services/doctor-client';
 import { runTenantWorkDb, trustedEnvelopeTenant } from '../tenancy/worker-tenant-context';
 import { awaitDoctorAudioTranscription, isInboundTooStale } from './agent-dispatcher';
 import { getPlugin } from './loader';
 
 const log = createLogger('doctor-answer-mode');
 const channel = DOCTOR_WHATSAPP_CHANNEL;
+const replyHandler = 'doctor-whatsapp-reply';
 const unableToTranscribe = 'Não consegui transcrever o áudio. Pode reenviá-lo ou mandar uma mensagem de texto?';
 const identityRequired = 'Abra a conversa na web com seu Automagik ID e confirme seu número de WhatsApp.';
 const outcomeText = {
@@ -35,6 +36,12 @@ const outcomeText = {
 const phoneSchema = z.string().regex(/^\+?[1-9]\d{6,14}(?![\s\S])/);
 type Inbound = z.infer<typeof doctorWhatsAppMessageSchema>;
 type DoctorInstance = Pick<Instance, 'id' | 'accessMode' | 'inboundMaxAgeMinutes'>;
+
+class DoctorDeliveryError extends Error {
+  constructor(readonly code: 'whatsapp_disconnected' | 'whatsapp_send_failed') {
+    super(code);
+  }
+}
 
 function phoneFromChat(chatId: string): string | undefined {
   const digits = chatId.match(/^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/)?.[1];
@@ -50,7 +57,12 @@ interface DoctorAnswerDependencies {
   transcribe: (message: Inbound, tenantId: string | undefined) => Promise<string | null>;
   resolvePhone: (message: Inbound, tenantId: string | undefined) => Promise<string | undefined>;
   activeInstance: (tenantId: string | undefined) => Promise<DoctorInstance | null>;
-  canReply: (instance: DoctorInstance, phone: string, tenantId: string | undefined) => Promise<boolean>;
+  canReply: (
+    instance: DoctorInstance,
+    chatId: string,
+    phone: string | undefined,
+    tenantId: string | undefined,
+  ) => Promise<boolean>;
   send: (chatId: string, text: string, deliveryId: string) => Promise<void>;
 }
 
@@ -76,10 +88,9 @@ async function answerInbound(config: DoctorAnswerConfig, deps: DoctorAnswerDepen
   const { chatId, externalId } = inbound;
   const turnId = digest(tenantId ?? '', config.instanceId, externalId);
   const phone = await deps.resolvePhone(inbound, tenantId);
-  if (phone && !(await deps.canReply(instance, phone, tenantId))) return;
+  if (!(await deps.canReply(instance, chatId, phone, tenantId))) return;
   const message = phone ? await readMessage(deps, inbound, tenantId) : null;
   let reply = identityRequired;
-  if (!phone && instance.accessMode === 'allowlist') return;
   if (phone && !message) reply = unableToTranscribe;
   if (phone && message) {
     const replyToken = doctorReplyToken(config.replyKey, { instanceId: config.instanceId, chatId, turnId, tenantId });
@@ -107,19 +118,26 @@ export async function startDoctorAnswerMode(bus: EventBus, config: DoctorAnswerC
   const accept = (event: OmniEvent) =>
     event.metadata.instanceId === config.instanceId && event.metadata.channelType === channel;
 
-  const inbound = await bus.subscribePattern(
-    buildSubject('message.received', channel, config.instanceId),
-    async (event) => {
-      if (!accept(event) || event.type !== 'message.received') return;
-      try {
-        await answerInbound(config, deps, event);
-      } catch {
-        // The event bus retains failure details on retries and dead letters.
-        throw new Error('Doctor answer mode could not process the message');
-      }
-    },
-    { durable: `doctor-answer-${config.instanceId}`, startFrom: 'new', ackWaitMs: 160_000, maxRetries: 5 },
-  );
+  const inbound = await bus
+    .subscribePattern(
+      buildSubject('message.received', channel, config.instanceId),
+      async (event) => {
+        if (!accept(event) || event.type !== 'message.received') return;
+        try {
+          await answerInbound(config, deps, event);
+        } catch (error) {
+          log.warn('Doctor answer mode could not process the message', {
+            code: error instanceof DoctorDeliveryError ? error.code : 'inbound_processing_failed',
+          });
+          throw new Error('Doctor answer mode could not process the message');
+        }
+      },
+      { durable: `doctor-answer-${config.instanceId}`, startFrom: 'new', ackWaitMs: 160_000, maxRetries: 5 },
+    )
+    .catch(() => {
+      log.error('Doctor inbound subscription failed', { code: 'inbound_subscription_failed' });
+      throw new Error('Doctor inbound subscription failed');
+    });
 
   try {
     const completion = await bus.subscribePattern(
@@ -128,7 +146,10 @@ export async function startDoctorAnswerMode(bus: EventBus, config: DoctorAnswerC
         if (!accept(event) || event.type !== DOCTOR_APPROVAL_COMPLETED) return;
         try {
           await notifyCompletion(config, deps, event);
-        } catch {
+        } catch (error) {
+          log.warn('Doctor approval confirmation could not be delivered', {
+            code: error instanceof DoctorDeliveryError ? error.code : 'approval_notification_failed',
+          });
           throw new Error('Doctor approval confirmation could not be delivered');
         }
       },
@@ -138,9 +159,12 @@ export async function startDoctorAnswerMode(bus: EventBus, config: DoctorAnswerC
     return async () => {
       await Promise.all([inbound.unsubscribe(), completion.unsubscribe()]);
     };
-  } catch (error) {
-    await inbound.unsubscribe();
-    throw error;
+  } catch {
+    log.error('Doctor approval subscription failed', { code: 'approval_subscription_failed' });
+    await inbound.unsubscribe().catch(() => {
+      log.error('Doctor inbound subscription cleanup failed', { code: 'inbound_unsubscribe_failed' });
+    });
+    throw new Error('Doctor approval subscription failed');
   }
 }
 
@@ -164,7 +188,7 @@ export function buildDoctorAnswerDependencies(
   db: Database,
   config: DoctorAnswerConfig,
   options: {
-    request?: typeof fetch;
+    request?: DoctorRequest;
     resolvePlugin?: (channelId: string) => Promise<Pick<ChannelPlugin, 'getStatus' | 'sendMessage'> | undefined>;
   } = {},
 ): DoctorAnswerDependencies {
@@ -182,18 +206,26 @@ export function buildDoctorAnswerDependencies(
       );
       return instance?.channel === channel && instance.isActive ? instance : null;
     },
-    canReply: async (instance, phone, tenantId) =>
-      (await services.access.checkAccess(instance, phone.slice(1), channel, tenantId)).allowed,
+    canReply: async (instance, chatId, phone, tenantId) => {
+      const chatAccess = await services.access.checkAccess(instance, chatId, channel, tenantId);
+      const phoneAccess = phone
+        ? await services.access.checkAccess(instance, phone.slice(1), channel, tenantId)
+        : undefined;
+      if (chatAccess.rule?.ruleType === 'deny' || phoneAccess?.rule?.ruleType === 'deny') return false;
+      if (instance.accessMode === 'blocklist') return chatAccess.allowed && (phoneAccess?.allowed ?? true);
+      return chatAccess.allowed || (phoneAccess?.allowed ?? false);
+    },
     send: async (chatId, text, deliveryId) => {
       const plugin = await resolvePlugin(channel);
       if (!plugin || (await plugin.getStatus(instanceId)).state !== 'connected') {
-        throw new Error('Doctor WhatsApp instance is disconnected');
+        throw new DoctorDeliveryError('whatsapp_disconnected');
       }
-      // Check connection before claiming. Once sending has started, the common at-most-once
-      // guard avoids a repeated confirmation if the platform accepted it before a crash.
-      await withIdempotency(db, deliveryId, 'doctor-whatsapp-reply', async () => {
+      await withIdempotency(db, deliveryId, replyHandler, async () => {
         const sent = await plugin.sendMessage(instanceId, { to: chatId, content: { type: 'text', text } });
-        if (!sent.success) throw new Error('Doctor WhatsApp send failed');
+        if (sent.success) return;
+        if (sent.success === false && !sent.platformAccepted)
+          await releaseIdempotencyClaim(db, deliveryId, replyHandler);
+        throw new DoctorDeliveryError('whatsapp_send_failed');
       });
     },
   };

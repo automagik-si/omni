@@ -397,5 +397,29 @@ describe('WhatsAppPlugin', () => {
         });
       });
     });
+
+    it('reports platform acceptance when publishing the sent event fails', async () => {
+      await withHumanDelayDisabled(async () => {
+        const plugin = new WhatsAppPlugin();
+        const sendMessage = mock(async () => ({ key: { id: 'SENT-MESSAGE-ID' } }));
+        const publish = mock(async (type: string) => {
+          if (type === 'message.sent') throw new Error('Event bus unavailable');
+        });
+        const mockSocket = { sendMessage, user: { id: '5511999999999@s.whatsapp.net' } };
+        Object.assign(plugin, {
+          sockets: new Map([[INSTANCE_ID, mockSocket]]),
+          eventBus: { publish },
+          logger: { info: mock(), debug: mock(), warn: mock(), error: mock() },
+        });
+
+        const result = await plugin.sendMessage(INSTANCE_ID, {
+          to: '5511888888888@s.whatsapp.net',
+          content: { type: 'text', text: 'Approval confirmed' },
+        });
+
+        expect(result).toMatchObject({ success: false, platformAccepted: true });
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      });
+    });
   });
 });

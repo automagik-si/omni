@@ -123,7 +123,6 @@ export function createApp(
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
     return defaultTimeoutMiddleware(c, next);
   });
-  app.use('*', defaultBodyLimitMiddleware);
 
   // HTTP logging
   app.use('*', async (c, next) => {
@@ -156,6 +155,13 @@ export function createApp(
   // Error handler - must be registered with onError, not as middleware
   app.onError(errorHandler);
 
+  const doctor = readDoctorAnswerConfig();
+  if (doctor && eventBus) {
+    // The callback applies its own tighter body limit before a stream can reach the general limiter.
+    app.route('/api/v2', createDoctorApprovalCallback(doctor, eventBus));
+  }
+  app.use('*', defaultBodyLimitMiddleware);
+
   // Root-level health redirect for external checkers (k8s probes, genie providers)
   app.get('/health', getHealth);
 
@@ -164,11 +170,6 @@ export function createApp(
 
   // OpenAPI spec and Swagger UI (no auth required)
   app.route('/api/v2', openapiRoutes);
-
-  const doctor = readDoctorAnswerConfig();
-  if (doctor && eventBus) {
-    app.route('/api/v2', createDoctorApprovalCallback(doctor, eventBus));
-  }
 
   // ── A2A protocol endpoints — feature-flagged, disabled by default ───────────
   if (process.env.A2A_ENABLED === 'true') {

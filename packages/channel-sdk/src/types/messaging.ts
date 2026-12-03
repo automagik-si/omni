@@ -137,6 +137,8 @@ export interface OutgoingMessage {
 export interface SendResult {
   /** Whether the send was successful */
   success: boolean;
+  /** The platform accepted the message before a subsequent local failure. */
+  platformAccepted?: boolean;
 
   /** Platform-assigned message ID */
   messageId?: string;

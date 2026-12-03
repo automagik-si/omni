@@ -44,7 +44,7 @@ const RATE_LIMITS = {
 /**
  * Create rate limiting middleware
  */
-function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general) {
+function createRateLimiter(config: RateLimitConfig, scope = 'general') {
   return createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
     // Use API key ID as identifier, then only trusted infra-provided address data.
     // Do not trust client-supplied IP headers unless explicitly configured.
@@ -56,7 +56,7 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general) {
     const normalizedIp = rawIp?.split(',')[0]?.trim() || undefined;
     const identifier = apiKey?.id ? `api:${apiKey.id}` : normalizedIp ? `ip:${normalizedIp}` : 'anon';
 
-    const key = `ratelimit:${identifier}`;
+    const key = `ratelimit:${scope}:${identifier}`;
     const now = Date.now();
 
     let entry = rateLimitStore.get(key);
@@ -111,3 +111,4 @@ function createRateLimiter(config: RateLimitConfig = RATE_LIMITS.general) {
  * Default rate limiter for general endpoints
  */
 export const rateLimitMiddleware = createRateLimiter(RATE_LIMITS.general);
+export const doctorApprovalRateLimitMiddleware = createRateLimiter(RATE_LIMITS.messages, 'doctor-approval');

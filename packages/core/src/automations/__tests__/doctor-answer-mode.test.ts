@@ -10,6 +10,10 @@ describe('Doctor approval links', () => {
     expect(doctorApprovalLink({ approvalId: 'Approval_19-1', apUrl: link, url: link })).toBe(link);
   });
 
+  test('rejects an approval ID longer than 256 characters', () => {
+    expect(doctorApprovalLink({ approvalId: 'a'.repeat(300) })).toBeUndefined();
+  });
+
   test.each(['', '.', '..', 'x/y', 'x%2fy', 'x?y', 'x#y', 'x\n', '☃', 'https://example.test/ap/x'])(
     'rejects an invalid ID %j even when a canonical URL is also present',
     (approvalId) => {

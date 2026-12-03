@@ -1,16 +1,20 @@
-import { doctorApprovalLink, doctorApprovalUnavailable } from '@omni/core';
+import { isIP } from 'node:net';
+import { classifyResolvedAddress, doctorApprovalLink, doctorApprovalUnavailable } from '@omni/core';
 import { z } from 'zod';
 
-const httpsUrl = z
+const httpsUrl = z.string().refine((value) => {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: URL parsing can silently strip these characters.
+  if (/[\x00-\x1f\x7f]/.test(value)) return false;
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.username || url.password || url.href.includes('#')) return false;
+  if (value !== url.href && value !== url.origin) return false;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  return !isIP(host) || classifyResolvedAddress(host) === null;
+});
+export const doctorCredentialSchema = z
   .string()
-  .url()
-  .refine((value) => {
-    const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
-  });
-const credential = z
-  .string()
-  .min(1)
+  .min(32)
   .regex(/^[!-~]+$/);
 const configSchema = z.object({
   instanceId: z
@@ -18,13 +22,14 @@ const configSchema = z.object({
     .uuid()
     .transform((id) => id.toLowerCase()),
   identityUrl: httpsUrl,
-  bridgeToken: credential,
-  routerOrigin: httpsUrl.refine((value) => new URL(value).origin === value),
-  routerToken: credential,
-  replyKey: credential.min(32),
+  bridgeToken: doctorCredentialSchema,
+  routerOrigin: httpsUrl.pipe(z.string().refine((value) => new URL(value).origin === value)),
+  routerToken: doctorCredentialSchema,
+  replyKey: doctorCredentialSchema,
 });
 
 export type DoctorAnswerConfig = z.infer<typeof configSchema>;
+export type DoctorRequest = (url: string, init: RequestInit) => Promise<Response>;
 
 export function readDoctorAnswerConfig(): DoctorAnswerConfig | undefined {
   if (!process.env.OMNI_DOCTOR_INSTANCE_ID) return undefined;
@@ -62,7 +67,8 @@ const identitySchema = z.object({
     .optional(),
 });
 
-const turnResultSchema = z.object({ turnId: z.string() });
+const turnIdSchema = z.string().min(1);
+const turnResultSchema = z.object({ turnId: turnIdSchema });
 const textFrameSchema = z.object({ text: z.string().max(65_536) });
 const cardElementSchema = z.object({ type: z.string(), props: z.unknown() });
 const cardSpecSchema = z.object({ elements: z.record(z.unknown()) });
@@ -74,8 +80,29 @@ const candidateSchema = z.object({
   props: z.unknown(),
 });
 
+const MAX_JSON_BYTES = 64 * 1024;
 const MAX_STREAM_BYTES = 512 * 1024;
 const FRAME_END = /\r?\n\r?\n/;
+
+async function readDoctorJson(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Doctor JSON response missing body');
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let size = 0;
+  let text = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return JSON.parse(text + decoder.decode());
+      size += value.byteLength;
+      if (size > MAX_JSON_BYTES) throw new Error('Doctor JSON response exceeded its size limit');
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 
 function approvalCandidates(value: unknown): unknown[] {
   const card = cardSpecSchema.safeParse(value);
@@ -161,11 +188,16 @@ function formatDoctorReply(parts: string[], links: string[], invalidApproval: bo
 export class DoctorClient {
   constructor(
     private readonly config: DoctorAnswerConfig,
-    private readonly request: typeof fetch = fetch,
+    private readonly request?: DoctorRequest,
   ) {}
 
+  private makeRequest(url: string, init: RequestInit): Promise<Response> {
+    return this.request ? this.request(url, init) : fetch(url, init);
+  }
+
   async answer(input: { phone: string; turnId: string; message: string; replyToken: string }): Promise<string | null> {
-    const identityResponse = await this.request(this.config.identityUrl, {
+    turnIdSchema.parse(input.turnId);
+    const identityResponse = await this.makeRequest(this.config.identityUrl, {
       method: 'POST',
       headers: { authorization: `Bearer ${this.config.bridgeToken}`, 'content-type': 'application/json' },
       body: JSON.stringify({ phone: input.phone }),
@@ -174,7 +206,7 @@ export class DoctorClient {
     });
     if ([403, 404, 409].includes(identityResponse.status)) return null;
     if (!identityResponse.ok) throw new Error('Doctor identity lookup failed');
-    const identity = identitySchema.parse(await identityResponse.json());
+    const identity = identitySchema.parse(await readDoctorJson(identityResponse));
 
     const headers = new Headers({
       authorization: `Bearer ${this.config.routerToken}`,
@@ -185,7 +217,7 @@ export class DoctorClient {
     });
     const turnHeaders = new Headers(headers);
     turnHeaders.set('content-type', 'application/json');
-    const created = await this.request(`${this.config.routerOrigin}/v1/doctor/message`, {
+    const created = await this.makeRequest(`${this.config.routerOrigin}/v1/doctor/message`, {
       method: 'POST',
       headers: turnHeaders,
       body: JSON.stringify({
@@ -198,15 +230,18 @@ export class DoctorClient {
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     });
-    if (!created.ok || turnResultSchema.parse(await created.json()).turnId !== input.turnId) {
+    if (!created.ok || turnResultSchema.parse(await readDoctorJson(created)).turnId !== input.turnId) {
       throw new Error('Doctor did not accept the turn');
     }
     headers.set('accept', 'text/event-stream');
-    const response = await this.request(`${this.config.routerOrigin}/v1/doctor/stream?turn=${input.turnId}`, {
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(90_000),
-    });
+    const response = await this.makeRequest(
+      `${this.config.routerOrigin}/v1/doctor/stream?turn=${encodeURIComponent(input.turnId)}`,
+      {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(90_000),
+      },
+    );
     if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
       throw new Error('Doctor stream unavailable');
     }

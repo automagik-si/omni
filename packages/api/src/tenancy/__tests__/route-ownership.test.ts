@@ -26,6 +26,7 @@ describe('route ownership coverage gate', () => {
     expect(registered).toContain('GET /api/v2/platform/tenants');
     expect(registered).toContain('POST /a2a/:instanceId');
     expect(registered).toContain('ALL /a2a/*');
+    expect(registered).toContain('POST /api/v2/doctor/approval-completed');
   });
 
   it('has an explicit ownership declaration for every registered route', () => {

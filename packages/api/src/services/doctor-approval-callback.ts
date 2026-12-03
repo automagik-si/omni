@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
   DOCTOR_APPROVAL_COMPLETED,
   DOCTOR_WHATSAPP_CHANNEL,
@@ -7,8 +7,11 @@ import {
 } from '@omni/core';
 import type { EventBus } from '@omni/core';
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import type { DoctorAnswerConfig } from './doctor-client';
+import { doctorApprovalRateLimitMiddleware } from '../middleware/rate-limit';
+import type { AppVariables } from '../types';
+import { type DoctorAnswerConfig, doctorCredentialSchema } from './doctor-client';
 
 export const doctorCallbackSource = 'doctor-approval-callback';
 
@@ -34,10 +37,10 @@ const callbackBodySchema = doctorApprovalCompletionSchema
   })
   .strict();
 
-function equal(left: string, right: string): boolean {
-  const first = Buffer.from(left);
-  const second = Buffer.from(right);
-  return first.length === second.length && timingSafeEqual(first, second);
+const callbackCredentialsSchema = z.object({ bridgeToken: doctorCredentialSchema, replyKey: doctorCredentialSchema });
+
+function hash(value: string): Buffer {
+  return createHash('sha256').update(value).digest();
 }
 
 function sign(key: string, body: string): string {
@@ -49,12 +52,12 @@ export function doctorReplyToken(key: string, address: ReplyAddress): string {
   return `${body}.${sign(key, body)}`;
 }
 
-function verifyReplyAddress(config: DoctorAnswerConfig, token: string): ReplyAddress | undefined {
+function verifyReplyAddress(instanceId: string, replyKey: string, token: string): ReplyAddress | undefined {
   const [body, signature] = token.split('.');
-  if (!body || !signature || !equal(signature, sign(config.replyKey, body))) return;
+  if (!body || !signature || !timingSafeEqual(hash(signature), hash(sign(replyKey, body)))) return;
   try {
     const address = replyAddressSchema.parse(JSON.parse(Buffer.from(body, 'base64url').toString('utf8')));
-    if (address.instanceId === config.instanceId) return address;
+    if (address.instanceId === instanceId) return address;
   } catch {
     return undefined;
   }
@@ -62,33 +65,46 @@ function verifyReplyAddress(config: DoctorAnswerConfig, token: string): ReplyAdd
 
 /** The bridge calls this after the approval authority settles the original turn. */
 export function createDoctorApprovalCallback(config: DoctorAnswerConfig, bus: EventBus) {
-  const routes = new Hono();
+  const credentials = callbackCredentialsSchema.safeParse(config);
+  if (!credentials.success) throw new Error('Invalid Doctor approval callback credentials');
+  const { instanceId } = config;
+  const { bridgeToken, replyKey } = credentials.data;
+  const authorizationHash = hash(`Bearer ${bridgeToken}`);
+  const routes = new Hono<{ Variables: AppVariables }>();
 
-  return routes.post('/doctor/approval-completed', async (c) => {
-    if (!equal(c.req.header('authorization') ?? '', `Bearer ${config.bridgeToken}`)) {
-      return c.json({ error: 'Unauthorized' }, 401);
-    }
-    const parsed = callbackBodySchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: 'Invalid approval completion' }, 400);
+  return routes.post(
+    '/doctor/approval-completed',
+    bodyLimit({ maxSize: 4096, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c, next) => {
+      if (!timingSafeEqual(hash(c.req.header('authorization') ?? ''), authorizationHash)) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
+      await next();
+    },
+    doctorApprovalRateLimitMiddleware,
+    async (c) => {
+      const parsed = callbackBodySchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) return c.json({ error: 'Invalid approval completion' }, 400);
 
-    const { approvalId, outcome, replyToken } = parsed.data;
-    const address = verifyReplyAddress(config, replyToken);
-    if (!address) return c.json({ error: 'Invalid reply token' }, 403);
-    try {
-      await bus.publishGeneric(
-        DOCTOR_APPROVAL_COMPLETED,
-        { approvalId, outcome, address },
-        {
-          correlationId: address.turnId,
-          instanceId: address.instanceId,
-          tenantId: address.tenantId,
-          channelType: DOCTOR_WHATSAPP_CHANNEL,
-          source: doctorCallbackSource,
-        },
-      );
-      return c.body(null, 202);
-    } catch {
-      return c.json({ error: 'Approval notification unavailable' }, 503);
-    }
-  });
+      const { approvalId, outcome, replyToken } = parsed.data;
+      const address = verifyReplyAddress(instanceId, replyKey, replyToken);
+      if (!address) return c.json({ error: 'Invalid reply token' }, 403);
+      try {
+        await bus.publishGeneric(
+          DOCTOR_APPROVAL_COMPLETED,
+          { approvalId, outcome, address },
+          {
+            correlationId: address.turnId,
+            instanceId: address.instanceId,
+            tenantId: address.tenantId,
+            channelType: DOCTOR_WHATSAPP_CHANNEL,
+            source: doctorCallbackSource,
+          },
+        );
+        return c.body(null, 202);
+      } catch {
+        return c.json({ error: 'Approval notification unavailable' }, 503);
+      }
+    },
+  );
 }

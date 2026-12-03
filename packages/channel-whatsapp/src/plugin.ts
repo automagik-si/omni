@@ -1478,6 +1478,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     const sock = this.getSocket(instanceId);
     const jid = await this.resolveSendTarget(sock, instanceId, message.to);
     const rateLimiter = await this.waitForRateLimitBackoff(instanceId);
+    let platformAccepted = false;
 
     try {
       // ── Reaction dispatch (separate path — not a normal message) ──
@@ -1507,6 +1508,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       correlationId && this.captureT10(correlationId);
 
       const result = await sock.sendMessage(jid, content, quotedOptions as never);
+      platformAccepted = true;
       correlationId && this.captureT11(correlationId);
 
       const externalId = result?.key?.id || '';
@@ -1549,6 +1551,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
       return {
         success: false,
+        ...(platformAccepted && { platformAccepted: true }),
         error: waError.message,
         errorCode: waError.channelCode,
         retryable: waError.recoverable || isRateLimitError(error),
