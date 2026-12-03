@@ -242,7 +242,7 @@ describe('NatsEventBus subscribe wiring', () => {
     connections[0]!.pulled.push({
       data: new TextEncoder().encode(JSON.stringify(event)),
       headers: undefined,
-      info: { streamSequence: 1, redeliveryCount: 0 },
+      info: { streamSequence: 1, deliveryCount: 1, redeliveryCount: 1 },
       ack: () => {},
       nak: () => {},
       term: () => {},

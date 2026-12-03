@@ -24,7 +24,7 @@ function fakeMsg(outcomes: Outcome[], index: number, chatId: string) {
   return {
     data: new TextEncoder().encode(JSON.stringify(event)),
     headers: undefined,
-    info: { streamSequence: index + 1, redeliveryCount: 0 },
+    info: { streamSequence: index + 1, deliveryCount: 1, redeliveryCount: 1 },
     ack: () => {
       outcomes[index] = 'acked';
     },

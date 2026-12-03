@@ -265,25 +265,28 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   }
 
   async function handleProcessingError(msg: JsMsg, event: OmniEvent, error: Error): Promise<void> {
-    const redeliveryCount = msg.info.redeliveryCount;
+    // nats.js counts deliveries from 1 (its redeliveryCount is the same number),
+    // so the retries already used are one less.
+    const attempt = msg.info.deliveryCount;
+    const retriesUsed = attempt - 1;
 
     log.error('Handler error', {
       subscriptionId,
       eventType: event.type,
-      attempt: redeliveryCount + 1,
+      attempt,
       maxAttempts: maxRetries + 1,
       error: error.message,
     });
 
-    if (redeliveryCount < maxRetries) {
+    if (retriesUsed < maxRetries) {
       // Schedule retry with backoff
-      const delay = calculateBackoffDelay(redeliveryCount, retryDelayMs);
+      const delay = calculateBackoffDelay(retriesUsed, retryDelayMs);
       msg.nak(delay);
     } else {
       // Max retries exceeded, send to dead letter
       if (onDeadLetter) {
         try {
-          await onDeadLetter(event, error, redeliveryCount);
+          await onDeadLetter(event, error, retriesUsed);
         } catch (dlError) {
           log.error('Dead letter handler failed', { subscriptionId, error: String(dlError) });
         }
