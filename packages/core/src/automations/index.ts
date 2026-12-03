@@ -15,3 +15,5 @@ export * from './follow-up/lifecycle';
 export * from './follow-up/resolve-config';
 export * from './follow-up/schedule';
 export * from './follow-up/sweeper';
+
+export * from './doctor-answer-mode';

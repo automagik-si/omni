@@ -83,9 +83,11 @@ import {
   setupSyncWorker,
 } from './plugins';
 import { buildAutomationEngineDeps } from './plugins/automation-actions';
+import { buildDoctorAnswerDependencies, startDoctorAnswerMode } from './plugins/doctor-answer-mode';
 import { setupScheduler, stopScheduler } from './scheduler';
 import { closeAgentHeartbeat, initAgentHeartbeat } from './services/agent-heartbeat';
 import { ApiKeyService } from './services/api-keys';
+import { readDoctorAnswerConfig } from './services/doctor-client';
 import { closeTurnEvents, getTurnEventsConnection, initTurnEvents } from './services/turn-events';
 import { TurnMonitor } from './services/turn-monitor';
 import { resolveAuthPlaneConnection } from './tenancy/auth-plane-connection';
@@ -115,6 +117,7 @@ export { voiceStreamRegistry };
 let globalEventBus: EventBus | null = null;
 let globalChannelRegistry: ChannelRegistry | null = null;
 let globalInstanceMonitor: InstanceMonitor | null = null;
+let globalDoctorCleanup: (() => Promise<void>) | null = null;
 let globalDispatcherCleanup: (() => Promise<void>) | null = null;
 let globalTurnMonitor: TurnMonitor | null = null;
 
@@ -500,6 +503,8 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
         globalStreamSweeper = null;
       }
 
+      await globalDoctorCleanup?.();
+
       if (globalDispatcherCleanup) {
         shutdownLog.info('Stopping agent dispatcher');
         await globalDispatcherCleanup();
@@ -597,6 +602,15 @@ async function setupEventBusServices(
     await services.automations.startEngine(buildAutomationEngineDeps(services, db));
   } catch (error) {
     log.error('Failed to start automation engine', { error: String(error) });
+  }
+
+  const doctor = readDoctorAnswerConfig();
+  if (doctor) {
+    globalDoctorCleanup = await startDoctorAnswerMode(
+      eventBus,
+      doctor,
+      buildDoctorAnswerDependencies(services, db, doctor),
+    );
   }
 
   // Session cleaner (clears agent sessions on trash emoji)

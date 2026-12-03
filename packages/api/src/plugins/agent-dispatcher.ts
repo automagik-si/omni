@@ -1369,6 +1369,17 @@ async function awaitMediaProcessing(
   return { content: result.content, localPath };
 }
 
+export async function awaitDoctorAudioTranscription(
+  services: Services,
+  instanceId: string,
+  chatId: string,
+  externalId: string,
+  trustedTenantId?: string,
+): Promise<string | null> {
+  const result = await awaitMediaProcessing(services, instanceId, chatId, externalId, 'audio', trustedTenantId);
+  return result.content;
+}
+
 /**
  * Format processed media content for the agent.
  */
@@ -4901,6 +4912,8 @@ async function processReactionTrigger(
  * Check if an instance is configured to trigger on a given event type
  */
 function instanceTriggersOnEvent(instance: Instance, eventType: string): boolean {
+  if (instance.channel === 'whatsapp-baileys' && instance.id === process.env.OMNI_DOCTOR_INSTANCE_ID?.toLowerCase())
+    return false;
   const triggerEvents = (instance as Record<string, unknown>).triggerEvents as string[] | undefined;
   if (!triggerEvents || triggerEvents.length === 0) {
     // Default: only trigger on message.received

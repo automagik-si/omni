@@ -86,6 +86,8 @@ import { v2Routes } from './routes/v2';
 import { platformTenantRoutes } from './routes/v2/platform-tenants';
 import type { Services } from './services';
 import { resolveA2AAgentCard } from './services/a2a-discovery';
+import { createDoctorApprovalCallback } from './services/doctor-approval-callback';
+import { readDoctorAnswerConfig } from './services/doctor-client';
 import { isMultitenancyEnabled } from './tenancy/feature-flag';
 import type { AppVariables } from './types';
 
@@ -162,6 +164,11 @@ export function createApp(
 
   // OpenAPI spec and Swagger UI (no auth required)
   app.route('/api/v2', openapiRoutes);
+
+  const doctor = readDoctorAnswerConfig();
+  if (doctor && eventBus) {
+    app.route('/api/v2', createDoctorApprovalCallback(doctor, eventBus));
+  }
 
   // ── A2A protocol endpoints — feature-flagged, disabled by default ───────────
   if (process.env.A2A_ENABLED === 'true') {

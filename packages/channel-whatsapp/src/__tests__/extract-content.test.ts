@@ -46,6 +46,11 @@ describe('extractContent — mediaUrl hoist (omni#500)', () => {
     expect(content?.mediaUrl).toBe('https://mmg.whatsapp.net/v/t62.7117-24/audio.enc?oe=2');
   });
 
+  it.each([true, false])('keeps voice notes and audio files on the audio path (ptt=%s)', (ptt) => {
+    const content = extractContent(wrap({ audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt } }));
+    expect(content).toMatchObject({ type: 'audio', mimeType: 'audio/ogg; codecs=opus', isVoiceNote: ptt });
+  });
+
   it('hoists videoMessage.url into mediaUrl', () => {
     const content = extractContent(
       wrap({

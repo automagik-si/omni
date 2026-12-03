@@ -44,6 +44,7 @@ interface ExtractedContent {
   text?: string;
   mediaUrl?: string;
   mediaLocalPath?: string;
+  isVoiceNote?: boolean;
   mimeType?: string;
   caption?: string;
   filename?: string;
@@ -235,6 +236,7 @@ const contentExtractors: Array<{ check: (m: MessageContent) => boolean; extract:
     extract: (m) => ({
       type: 'audio',
       mimeType: m.audioMessage?.mimetype ?? 'audio/ogg',
+      isVoiceNote: m.audioMessage?.ptt === true,
       mediaUrl: m.audioMessage?.url ?? undefined,
     }),
   },

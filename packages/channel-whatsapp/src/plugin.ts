@@ -3022,6 +3022,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       mediaUrl?: string;
       mediaLocalPath?: string;
       mimeType?: string;
+      isVoiceNote?: boolean;
       caption?: string;
       filename?: string;
       location?: { latitude: number; longitude: number; name?: string; address?: string };
@@ -3158,6 +3159,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         text: content.text || content.caption,
         mediaUrl: content.mediaUrl,
         mimeType: content.mimeType,
+        ...(content.isVoiceNote ? { isVoiceNote: true } : {}),
       },
       replyToId,
       rawPayload: extendedPayload,
