@@ -35,7 +35,6 @@ async function harness(stored: Record<string, unknown> | null) {
         upsertLidMapping: async () => undefined,
         findOrCreateParticipant: async () => ({ participant: { displayName: null } }),
         recordParticipantActivity: async () => undefined,
-        updateLastMessage: async () => undefined,
       },
       messages: {
         findStoredInInstanceChat: findStored,

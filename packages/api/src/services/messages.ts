@@ -209,6 +209,16 @@ const MEDIA_BADGES: Record<string, string> = {
   poll: '[Poll]',
 };
 
+/**
+ * A platform timestamp ahead of Omni's clock is read as now. With any allowance
+ * above zero, a reply sent inside it would lose to the future-stamped message
+ * and the chat would read "lead waiting".
+ */
+function clampFuture(timestamp: Date): Date {
+  const now = Date.now();
+  return timestamp.getTime() > now ? new Date(now) : timestamp;
+}
+
 /** Build a rich preview string for the chat's lastMessagePreview */
 function buildMessagePreview(options: CreateMessageOptions): string {
   const sender = options.isFromMe ? 'You' : (options.senderDisplayName ?? null);
@@ -777,23 +787,26 @@ export class MessageService {
         throw new Error('Failed to create message');
       }
 
-      // Update chat stats (in same transaction - ATOMIC)
+      // Chat summary, in the same transaction as the message: the only writer of
+      // last_message_at / _preview / _from_me for stored messages.
+      // Newer-only for every source: a late delivery (backlog, redelivery, history
+      // sync) must not roll back the summary of a newer message. On an equal
+      // timestamp an outbound message wins, so a tie never reads as "lead waiting".
+      // The comparison assumes both directions carry comparable clocks: outbound
+      // uses Omni's clock in ms; inbound uses the platform's time, which is Omni's
+      // receive time on GupShup but whole seconds on Baileys, where an inbound
+      // within 1 s after a send can lose to it. The clamp uses the clock at write
+      // time, so a future-stamped message stored late in a backlog is not caught.
       const preview = buildMessagePreview(options);
-      const timestamp = options.platformTimestamp.toISOString();
-      const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp}`;
+      const isFromMe = options.isFromMe ?? false;
+      const timestamp = clampFuture(options.platformTimestamp).toISOString();
+      const newer = sql`(${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${chats.lastMessageAt} = ${timestamp} AND ${isFromMe}))`;
       await tx
         .update(chats)
         .set({
-          // History arrives backwards. Compare against the row being updated so
-          // an older insert cannot replace a concurrent live message's summary.
-          lastMessageAt:
-            options.source === 'sync'
-              ? sql`CASE WHEN ${newer} THEN ${timestamp} ELSE ${chats.lastMessageAt} END`
-              : options.platformTimestamp,
-          lastMessagePreview:
-            options.source === 'sync'
-              ? sql`CASE WHEN ${newer} THEN ${preview} ELSE ${chats.lastMessagePreview} END`
-              : preview,
+          lastMessageAt: sql`CASE WHEN ${newer} THEN ${timestamp} ELSE ${chats.lastMessageAt} END`,
+          lastMessagePreview: sql`CASE WHEN ${newer} THEN ${preview} ELSE ${chats.lastMessagePreview} END`,
+          lastMessageFromMe: sql`CASE WHEN ${newer} THEN ${isFromMe} ELSE ${chats.lastMessageFromMe} END`,
           messageCount: sql`${chats.messageCount} + 1`,
           // Unread count is managed by platform-native events (chat.unread-updated)
           updatedAt: new Date(),

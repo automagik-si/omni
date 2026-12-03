@@ -483,7 +483,6 @@ test('actual native self send and message.sent consumers produce a readable real
       async findOrCreate() {
         return { chat: { id: OTHER }, created: false };
       },
-      async updateLastMessage() {},
     },
     messages: {
       async findOrCreate(chatId: string, externalId: string, input: Record<string, unknown>) {
@@ -776,7 +775,6 @@ test('actual received consumers join persisted chat/message identity without ori
         return { participant: { displayName: 'Fictional human' } };
       },
       async recordParticipantActivity() {},
-      async updateLastMessage() {},
     },
     messages: {
       async findOrCreate(chatId: string, externalId: string, values: Record<string, unknown>) {

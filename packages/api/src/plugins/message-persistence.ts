@@ -47,7 +47,7 @@
  * THE FIRE-AND-FORGET TRAP (G4 leg-2)
  * -----------------------------------
  * This handler spawns several unawaited writes — the LID mapping upserts, the
- * chat/instance recency bumps, and the new-identity profile fetch. They outlive
+ * instance recency bump, and the new-identity profile fetch. They outlive
  * the handler, so they must NOT inherit its transaction: by the time their
  * continuations run it is committed and its connection is back in the pool, and
  * a query on it is a use-after-commit. Each therefore takes the trusted tenant
@@ -240,39 +240,6 @@ export function extractPlatformTimestamp(
   return new Date(tsNum < 1e12 ? tsNum * 1000 : tsNum);
 }
 
-/**
- * Build a chat preview string from a message payload.
- * For groups, prefixes with sender name. Includes media type badges.
- */
-function buildChatPreview(payload: MessageReceivedPayload, rawPayload: Record<string, unknown> | undefined): string {
-  const isGroup = payload.chatId.endsWith('@g.us') || rawPayload?.isGroup === true;
-  const isFromMe = rawPayload?.isFromMe === true;
-
-  const text = payload.content.text ?? '';
-  const badge =
-    payload.content.type !== 'text' ? (MEDIA_BADGES[payload.content.type] ?? `[${payload.content.type}]`) : '';
-  let preview = badge ? (text ? `${badge} ${text}` : badge) : text;
-
-  // Prefix with sender name for groups (not from self)
-  if (isGroup && !isFromMe) {
-    const sender = payload.senderName || (rawPayload?.pushName as string) || (rawPayload?.displayName as string) || '';
-    if (sender) preview = `${sender}: ${preview}`;
-  }
-
-  return preview.substring(0, 500);
-}
-
-const MEDIA_BADGES: Record<string, string> = {
-  image: '[Image]',
-  audio: '[Audio]',
-  video: '[Video]',
-  document: '[Document]',
-  sticker: '[Sticker]',
-  contact: '[Contact]',
-  location: '[Location]',
-  poll: '[Poll]',
-};
-
 const OUTBOUND_MEDIA_TYPES = new Set(['audio', 'image', 'video', 'document', 'sticker']);
 
 function compactRecord(record: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -320,13 +287,6 @@ export function buildSentMessageContentFields(payload: MessageSentPayload): {
     // like an answer to the turn (#912 review)
     rawPayload: payload.systemNotice ? { ...(sanitizedRawPayload ?? {}), omniSystemNotice: true } : sanitizedRawPayload,
   };
-}
-
-function buildSentChatPreview(payload: MessageSentPayload): string {
-  const text = payload.content.text ?? payload.content.caption ?? '';
-  const badge =
-    payload.content.type !== 'text' ? (MEDIA_BADGES[payload.content.type] ?? `[${payload.content.type}]`) : '';
-  return badge ? (text ? `${badge} ${text}` : badge) : text;
 }
 
 // ============================================================================
@@ -759,28 +719,18 @@ async function maybeRecordParticipantActivity(
   await services.chats.recordParticipantActivity(chatId, activityUserId);
 }
 
-function maybeUpdateRecency(
+function maybeUpdateInstanceRecency(
   services: Services,
   instanceId: string,
-  chatId: string,
   rawPayload: Record<string, unknown> | undefined,
   payload: MessageReceivedPayload,
   platformTimestamp: Date,
   trustedTenantId: string | null,
 ): void {
-  // Edits should not bump recency.
+  // Edits should not bump recency. The chat summary is written by messages.create.
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
 
-  const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
-  const isFromMe = rawPayload?.isFromMe === true;
-  // Both writes are unawaited and outlive the handler transaction, so each opens
-  // its own worker scope rather than inheriting one that is about to commit.
-  runTenantWorkDb(services.db, trustedTenantId, () =>
-    services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe),
-  ).catch((error) => {
-    log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
-  });
-
+  // Unawaited and outlives the handler transaction, so it opens its own worker scope.
   runTenantWorkDb(services.db, trustedTenantId, () =>
     services.instances.updateLastMessageAt(instanceId, platformTimestamp),
   ).catch((error) => {
@@ -1165,11 +1115,10 @@ async function handleMessageReceived(
   // Step 6: Record participant activity
   await maybeRecordParticipantActivity(services, chat.id, payload.from);
 
-  // Step 7/8: Update chat + instance recency (edits should not bump recency)
-  maybeUpdateRecency(
+  // Step 7: Update instance recency (edits should not bump recency)
+  maybeUpdateInstanceRecency(
     services,
     metadata.instanceId,
-    chat.id,
     rawPayload,
     payload,
     platformTimestamp ?? new Date(eventTimestamp),
@@ -1560,18 +1509,6 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
               chatId: chat.id,
             });
           }
-
-          // Update chat recency — marks lastMessageFromMe=true so the chat no longer
-          // shows as pending/attention-needing after we send a reply.
-          // Unawaited: own worker scope, never the transaction that just committed.
-          runTenantWorkDb(services.db, sentTenantId, () =>
-            services.chats.updateLastMessage(
-              chat.id,
-              sanitizeText(buildSentChatPreview(payload)) ?? '',
-              new Date(event.timestamp),
-              true,
-            ),
-          ).catch((err: unknown) => log.debug('Failed to update chat recency (sent)', { error: String(err) }));
 
           // Track consumer offset after successful processing
           if (metadata.streamSequence) {

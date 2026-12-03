@@ -741,23 +741,6 @@ export class ChatService {
   }
 
   /**
-   * Update last message preview
-   */
-  async updateLastMessage(chatId: string, preview: string, timestamp: Date, isFromMe?: boolean): Promise<void> {
-    const safePreview = sanitizeText(preview) ?? preview;
-    await this.db
-      .update(chats)
-      .set({
-        lastMessageAt: timestamp,
-        lastMessagePreview: safePreview.substring(0, 500),
-        // messageCount increment removed - already incremented in messages.create() transaction
-        ...(isFromMe !== undefined && { lastMessageFromMe: isFromMe }),
-        updatedAt: new Date(),
-      })
-      .where(eq(chats.id, chatId));
-  }
-
-  /**
    * Reset unread count for a chat (e.g., when marked as read)
    */
   async resetUnreadCount(chatId: string): Promise<void> {

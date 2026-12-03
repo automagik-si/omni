@@ -24,7 +24,6 @@ async function harness(options: { hasTarget?: boolean } = {}) {
   });
   const findOrCreateMessage = mock(async () => ({ message: { id: 'synthetic-message' }, created: false }));
   const findOrCreateChat = mock(async () => ({ chat, created: false }));
-  const updateLastMessage = mock(async () => undefined);
   const updateOffset = mock(async () => undefined);
   const handlers = new Map<string, (event: TypedOmniEvent<'message.received'>) => Promise<void>>();
 
@@ -41,7 +40,6 @@ async function harness(options: { hasTarget?: boolean } = {}) {
         findOrCreate: findOrCreateChat,
         findOrCreateParticipant: async () => ({ participant: {} }),
         recordParticipantActivity: async () => undefined,
-        updateLastMessage,
       },
       messages: {
         getSlackMessageParts: slackTargets,
@@ -66,7 +64,6 @@ async function harness(options: { hasTarget?: boolean } = {}) {
     markDeleted,
     findOrCreateMessage,
     findOrCreateChat,
-    updateLastMessage,
     updateOffset,
   };
 }
@@ -102,7 +99,6 @@ describe('message.received deletion persistence', () => {
     expect(h.getTarget).toHaveBeenCalledWith('chat-uuid', TARGET_EXTERNAL_ID);
     expect(h.findOrCreateChat).not.toHaveBeenCalled();
     expect(h.findOrCreateMessage).not.toHaveBeenCalled();
-    expect(h.updateLastMessage).not.toHaveBeenCalled();
     expect(h.updateOffset).toHaveBeenCalledWith('message-persistence-received', 'MESSAGE', 5, EVENT_ID);
   });
 
@@ -159,7 +155,6 @@ describe('passive Slack mutations', () => {
       expect(h.recordEdit).toHaveBeenCalledTimes(hasTarget ? 2 : 0);
       expect(h.findOrCreateMessage).not.toHaveBeenCalled();
       expect(h.findOrCreateChat).not.toHaveBeenCalled();
-      expect(h.updateLastMessage).not.toHaveBeenCalled();
     });
   }
 });
