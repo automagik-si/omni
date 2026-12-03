@@ -1292,6 +1292,16 @@ export async function handleReactionState(
 // ============================================================================
 
 /**
+ * Redeliveries before a received or sent message goes to the dead letter. NATS
+ * counts every delivery, including a message pulled and handed back unrun at
+ * shutdown, so each deploy while a message is pending uses one. 9 leaves room
+ * for hand-backs on top of the real attempts. Retry backoff is capped at 30 s,
+ * so a message that always fails reaches the dead letter a few minutes later
+ * than before.
+ */
+const PERSISTENCE_MAX_RETRIES = 9;
+
+/**
  * Set up message persistence - subscribes to message events and writes to chats/messages tables
  */
 export async function setupMessagePersistence(eventBus: EventBus, services: Services): Promise<void> {
@@ -1403,7 +1413,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
       {
         durable: 'message-persistence-received',
         queue: 'message-persistence',
-        maxRetries: 3,
+        maxRetries: PERSISTENCE_MAX_RETRIES,
         retryDelayMs: 1000,
         startFrom: 'first',
         ackWaitMs: 15 * 60_000,
@@ -1530,7 +1540,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
       {
         durable: 'message-persistence-sent',
         queue: 'message-persistence',
-        maxRetries: 3,
+        maxRetries: PERSISTENCE_MAX_RETRIES,
         retryDelayMs: 1000,
         startFrom: 'first',
         ackWaitMs: 15 * 60_000,

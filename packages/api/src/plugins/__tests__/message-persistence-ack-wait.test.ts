@@ -4,13 +4,16 @@ import type { Services } from '../../services';
 import { setupMessagePersistence } from '../message-persistence';
 
 async function subscribeOptions() {
-  const options = new Map<string, { ackWaitMs?: number; concurrency?: number; batchSize?: number } | undefined>();
+  const options = new Map<
+    string,
+    { ackWaitMs?: number; concurrency?: number; batchSize?: number; maxRetries?: number } | undefined
+  >();
   await setupMessagePersistence(
     {
       subscribe: async (
         type: string,
         _handler: unknown,
-        opts?: { ackWaitMs?: number; concurrency?: number; batchSize?: number },
+        opts?: { ackWaitMs?: number; concurrency?: number; batchSize?: number; maxRetries?: number },
       ) => {
         options.set(type, opts);
       },
@@ -43,5 +46,11 @@ describe('message persistence ack wait', () => {
     const options = await subscribeOptions();
     expect(options.get('message.delivered')?.batchSize).toBeUndefined();
     expect(options.get('message.read')?.batchSize).toBeUndefined();
+  });
+
+  test('received and sent messages survive shutdown hand-backs before the dead letter', async () => {
+    const options = await subscribeOptions();
+    expect(options.get('message.received')?.maxRetries).toBe(9);
+    expect(options.get('message.sent')?.maxRetries).toBe(9);
   });
 });
