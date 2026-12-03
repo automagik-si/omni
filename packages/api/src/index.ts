@@ -564,10 +564,12 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
 
     shutdownLog.info('Shutting down gracefully');
 
+    // Room for the subscription grace (8 s), the steps around it and the Sentry
+    // flush (5 s), inside a 60 s draining window of the hosting platform.
     const forceExitTimer = setTimeout(() => {
       shutdownLog.warn('Force exiting (timeout)');
       process.exit(1);
-    }, 15000);
+    }, 40_000);
     forceExitTimer.unref();
 
     try {

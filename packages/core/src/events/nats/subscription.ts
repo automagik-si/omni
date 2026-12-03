@@ -65,6 +65,13 @@ function extractSpanContextFromMessage(msg: JsMsg): SpanContext | null {
 }
 
 /**
+ * How long unsubscribe waits for the pull loop to stop and running handlers to
+ * finish. Well below the 40 s force-exit of the API process, leaving room for the
+ * NATS drain and the DB pool close.
+ */
+const SHUTDOWN_GRACE_MS = 8_000;
+
+/**
  * Options for creating a subscription wrapper
  */
 export interface SubscriptionWrapperOptions extends SubscribeOptions {
@@ -72,6 +79,8 @@ export interface SubscriptionWrapperOptions extends SubscribeOptions {
   pattern: string;
   /** The consumer messages iterator */
   consumer: ConsumerMessages;
+  /** How long unsubscribe waits; defaults to SHUTDOWN_GRACE_MS. Tests shorten it. */
+  shutdownGraceMs?: number;
   /** Handler function for events */
   handler: GenericEventHandler;
   /** Optional callback when event processing fails permanently */
@@ -104,6 +113,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
     concurrency = 1,
     onDeadLetter,
     onQuarantine,
+    shutdownGraceMs = SHUTDOWN_GRACE_MS,
   } = options;
 
   const subscriptionId = crypto.randomUUID();
@@ -111,6 +121,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   let isActive = true;
   let activeCount = 0;
   const pendingMessages: Array<() => void> = [];
+  let onIdle: (() => void) | null = null;
 
   // Start message processing loop
   processMessages();
@@ -118,11 +129,16 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   async function processMessages(): Promise<void> {
     try {
       for await (const msg of consumer) {
-        if (!isActive) break;
-
         // Wait if at concurrency limit
-        if (activeCount >= concurrency) {
+        if (isActive && activeCount >= concurrency) {
           await new Promise<void>((resolve) => pendingMessages.push(resolve));
+        }
+
+        // Pulled but not started when shutdown began: hand it back now, or it
+        // stays ack-pending on the server until ack_wait expires.
+        if (!isActive) {
+          msg.nak();
+          continue;
         }
 
         activeCount++;
@@ -137,6 +153,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
             // Wake up next waiting message
             const next = pendingMessages.shift();
             if (next) next();
+            if (activeCount === 0) onIdle?.();
           });
       }
 
@@ -276,11 +293,28 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
       isActive = false;
       abortController.abort();
 
-      try {
-        // Drain remaining messages
-        await consumer.close();
-      } catch {
-        // Ignore close errors
+      // Release the message waiting for a slot first: the loop hands it back,
+      // and close() only settles once the loop has moved on.
+      for (const wake of pendingMessages.splice(0)) wake();
+
+      // Stop pulling and let running handlers ack before the caller drains NATS
+      // and closes the DB pool. One deadline covers both, because a stuck
+      // handler also keeps the loop, and so close(), from finishing.
+      const closed = consumer.close().catch(() => {});
+      const idle =
+        activeCount === 0
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              onIdle = resolve;
+            });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), shutdownGraceMs);
+      });
+      const timedOut = await Promise.race([Promise.all([closed, idle]).then(() => false), expired]);
+      clearTimeout(timer);
+      if (timedOut) {
+        log.warn('Shutdown grace expired before the subscription stopped', { subscriptionId, pattern, activeCount });
       }
     },
   };
