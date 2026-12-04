@@ -146,6 +146,29 @@ describe('media-processor deferred sticker download (issue #1304)', () => {
     }
   });
 
+  it('acks a sticker it has no way to download instead of retrying it', async () => {
+    const h = await makeHarness();
+    try {
+      const event = stickerEvent({ mediaId: 'sticker-no-channel' });
+      (event.metadata as { channelType?: string }).channelType = undefined;
+      await expect(handleMessageReceived(h.ctx, event)).resolves.toBeUndefined();
+      expect(h.pluginCalls).toHaveLength(0);
+    } finally {
+      await rm(h.tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a sticker whose message row is not stored yet', async () => {
+    const h = await makeHarness();
+    h.ctx.services.messages.getByExternalId = (async () => null) as typeof h.ctx.services.messages.getByExternalId;
+    h.ctx.persistedRowWait = { maxWaitMs: 0, initialDelayMs: 0, maxDelayMs: 0 };
+    try {
+      await expect(handleMessageReceived(h.ctx, stickerEvent({ mediaId: 'sticker-late' }))).rejects.toThrow();
+    } finally {
+      await rm(h.tempBase, { recursive: true, force: true });
+    }
+  });
+
   it('downloads a Cloud API sticker via the plugin and stores it, without AI processing', async () => {
     const h = await makeHarness();
     try {
