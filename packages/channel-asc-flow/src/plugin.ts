@@ -975,6 +975,10 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     const cod = chatId.trim();
     const entry = state.inFlight.get(cod);
 
+    // The poll may expire and collect the turn while delivery is on the network.
+    // Its answer cannot become a proactive send: nobody can collect that body.
+    if (answering && !entry) return false;
+
     // The trace is the strongest signal: an answer carries the correlationId of
     // the turn that asked for it, so a mismatch is proof this body belongs to a
     // turn that already closed — the case identity alone cannot catch, since a
@@ -1690,8 +1694,8 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     // `resposta` is the same shape a `/mensagem`-delivered turn answers with,
     // so the message node renders nothing and the flow moves on to wait for the
     // next input. A real answer is never lost to this — `entry.ready` is
-    // checked first, and a late `sendMessage` re-parks its answer for the next
-    // poll.
+    // checked first. A send whose turn expires while delivery is in flight can
+    // only succeed if its push reached the handset.
     if (!entry.ready) {
       if (ageMs <= IN_FLIGHT_TTL_MS) return null;
       state.inFlight.delete(codAtendimento);
