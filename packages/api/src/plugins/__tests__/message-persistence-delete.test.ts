@@ -63,6 +63,7 @@ async function harness(options: { hasTarget?: boolean; hasChat?: boolean } = {})
   if (!receive) throw new Error('Missing message.received handler');
   return {
     receive,
+    handlers,
     slackTargets,
     recordEdit,
     findChat,
@@ -242,6 +243,31 @@ describe('a deletion that arrives before its target row', () => {
     const again = numbered(0);
     again.metadata.deliveryAttempt = 2;
     await expect(h.receive(again)).rejects.toBeInstanceOf(RetryLaterError);
+  });
+
+  test('waiting reactions do not take the places of deletes', async () => {
+    const h = await harness({ hasTarget: false });
+    const react = h.handlers.get('reaction.received') as unknown as (event: unknown) => Promise<void>;
+    for (let k = 0; k < MUTATION_WAIT_CAP; k++) {
+      const reaction = {
+        id: `reaction-${k}`,
+        type: 'reaction.received',
+        timestamp: EVENT_TIMESTAMP,
+        metadata: { instanceId: 'instance-uuid', deliveryAttempt: 1 },
+        payload: { chatId: CHAT_EXTERNAL_ID, messageId: `missing-${k}`, from: 'actor', emoji: '+' },
+      };
+      await expect(react(reaction)).rejects.toBeInstanceOf(RetryLaterError);
+    }
+    const event = deletionEvent({ deletedMessageId: TARGET_EXTERNAL_ID });
+    event.metadata.deliveryAttempt = 1;
+    await expect(h.receive(event)).rejects.toBeInstanceOf(RetryLaterError);
+  });
+
+  test('a mutation that found its target gives back its place', () => {
+    const waits = new MutationWaits(1);
+    expect(waits.admit('a')).toBe(true);
+    waits.release('a');
+    expect(waits.admit('b')).toBe(true);
   });
 
   test('a waiting mutation frees its place after a minute', () => {

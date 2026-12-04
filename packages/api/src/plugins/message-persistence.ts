@@ -841,6 +841,11 @@ export class MutationWaits {
     this.until.set(eventId, now + MUTATION_WAIT_TTL_MS);
     return true;
   }
+
+  /** Give back the place of a mutation that found its target. */
+  release(eventId: string): void {
+    this.until.delete(eventId);
+  }
 }
 
 function waitForMutationTarget(
@@ -905,6 +910,7 @@ async function handleStoredMessageMutation(
     waitForMutationTarget(event, 'target', waits);
     return;
   }
+  waits.release(event.id);
   for (const target of targets) {
     if (edit) {
       await services.messages.recordEdit(
@@ -1372,6 +1378,7 @@ export async function handleReactionState(
         waitForMutationTarget(event, chat ? 'target' : 'chat', waits);
         return;
       }
+      waits.release(event.id);
 
       if (added) {
         // The chat's channel decides the semantics: on WhatsApp a new emoji
@@ -1421,6 +1428,8 @@ export const PERSISTENCE_MAX_RETRIES = 9;
  */
 export async function setupMessagePersistence(eventBus: EventBus, services: Services): Promise<void> {
   const mutationWaits = new MutationWaits();
+  // Reactions wait in their own budget, so a burst of them cannot make a delete ack unapplied.
+  const reactionWaits = new MutationWaits();
   try {
     // Subscribe to message.received with durable consumer for reliability
     // - durable: survives API restarts, resumes from last acked message
@@ -1824,7 +1833,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
     // Subscribe to reaction.received / reaction.removed — per-message reactions (#1033)
     await eventBus.subscribe(
       'reaction.received',
-      (event) => handleReactionState(services, event, true, mutationWaits),
+      (event) => handleReactionState(services, event, true, reactionWaits),
       {
         durable: 'message-persistence-reaction-received',
         queue: 'message-persistence',
@@ -1837,7 +1846,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
 
     await eventBus.subscribe(
       'reaction.removed',
-      (event) => handleReactionState(services, event, false, mutationWaits),
+      (event) => handleReactionState(services, event, false, reactionWaits),
       {
         durable: 'message-persistence-reaction-removed',
         queue: 'message-persistence',

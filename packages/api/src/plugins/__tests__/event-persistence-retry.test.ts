@@ -47,6 +47,14 @@ describe('event journal persistence', () => {
       await expect(handler(eventOf(type))).resolves.toBeUndefined();
     });
 
+    test(`${type} propagates a missing table privilege for retry`, async () => {
+      const denied = Object.assign(new Error('insert failed'), {
+        cause: Object.assign(new Error('permission denied for table omni_events'), { code: '42501' }),
+      });
+      const handler = await handlerFailingWith(type, denied);
+      await expect(handler(eventOf(type))).rejects.toBe(denied);
+    });
+
     test(`${type} propagates a journal write failure for retry`, async () => {
       const handlers = new Map<string, (event: OmniEvent) => Promise<void>>();
       const failure = new Error('journal unavailable');
