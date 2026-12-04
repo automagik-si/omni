@@ -63,6 +63,8 @@ describe('message persistence ack wait', () => {
       expect(key).toBeDefined();
       expect(key?.(event('chat-1', 'inst-1', 'e1'))).toBe(key?.(event('chat-1', 'inst-1', 'e2')));
       expect(key?.(event('chat-1', 'inst-1', 'e1'))).not.toBe(key?.(event('chat-1', 'inst-2', 'e1')));
+      // Different chats of one instance run in parallel.
+      expect(key?.(event('chat-1', 'inst-1', 'e1'))).not.toBe(key?.(event('chat-2', 'inst-1', 'e2')));
       // No chat id: each event is its own key, so it never waits behind another.
       expect(key?.(event(undefined, 'inst-1', 'e1'))).not.toBe(key?.(event(undefined, 'inst-1', 'e2')));
     }
