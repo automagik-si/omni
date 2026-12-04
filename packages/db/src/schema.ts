@@ -1014,6 +1014,12 @@ export const instances = pgTable(
     zenviaHandoffGroupId: varchar('zenvia_handoff_group_id', { length: 64 }),
     zenviaHandoffUserId: varchar('zenvia_handoff_user_id', { length: 64 }),
     zenviaHandoffRouting: jsonb('zenvia_handoff_routing').$type<ZenviaHandoffRouting>(),
+    zenviaConnectorSlug: varchar('zenvia_connector_slug', { length: 128 }),
+    zenviaConnectorIntegrationId: varchar('zenvia_connector_integration_id', { length: 128 }),
+    zenviaConnectorAccessToken: text('zenvia_connector_access_token'),
+    zenviaConnectorAccessKey: text('zenvia_connector_access_key'),
+    zenviaConnectorEnv: varchar('zenvia_connector_env', { length: 16 }).$type<'homol' | 'prod'>(),
+    zenviaConnectorReopenExpirationMinutes: integer('zenvia_connector_reopen_expiration_minutes'),
 
     // ---- ASC platform Flow Configuration ----
     // Per-instance credentials for the ASC platform REST API (/rest/v2), the
@@ -4708,6 +4714,8 @@ export const tenantKeyLineage = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true }),
     rateLimit: integer('rate_limit'),
     budget: integer('budget'),
+    /** Durable cumulative count of mutating/action requests consumed against `budget`. */
+    budgetUsed: integer('budget_used').notNull().default(0),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokeReason: text('revoke_reason'),
     revocationEpoch: integer('revocation_epoch').notNull().default(0),
@@ -4740,6 +4748,10 @@ export const tenantKeyLineage = pgTable(
     positiveLimitsCheck: check(
       'tenant_key_lineage_positive_limits_check',
       sql`(${table.rateLimit} IS NULL OR ${table.rateLimit} > 0) AND (${table.budget} IS NULL OR ${table.budget} > 0)`,
+    ),
+    budgetUsedNonnegativeCheck: check(
+      'tenant_key_lineage_budget_used_nonnegative_check',
+      sql`${table.budgetUsed} >= 0`,
     ),
     principalMembershipPairCheck: check(
       'tenant_key_lineage_principal_membership_pair_check',

@@ -39,7 +39,9 @@ import { sql } from 'drizzle-orm';
 import { type Context, Hono } from 'hono';
 import packageJson from '../../package.json';
 import { getAgentKeyRepairHealth } from '../agent-key-repair-state';
+import { isLoopbackAddress } from '../lib/loopback-address';
 import { safeErrorMessage } from '../middleware/error';
+import { hasNatsBootFailed } from '../nats-state';
 import { arePluginsDegraded, getPluginsDegradedReason } from '../plugin-state';
 import type { AppVariables, HealthCheck, HealthResponse } from '../types';
 
@@ -79,6 +81,12 @@ export const getHealth = async (c: Context<{ Variables: AppVariables }>) => {
     natsCheck = connected
       ? { status: 'ok', details: { connected: true } }
       : { status: 'error', details: { connected: false }, error: 'NATS connection is not established' };
+  } else if (hasNatsBootFailed()) {
+    natsCheck = {
+      status: 'error',
+      details: { connected: false, reason: 'Boot connection failed' },
+      error: 'NATS failed to connect at startup',
+    };
   } else {
     natsCheck = { status: 'ok', details: { connected: false, reason: 'Not configured' } };
   }
@@ -169,17 +177,29 @@ healthRoutes.get('/info', async (c) => {
   });
 });
 
+function isLoopbackPeer(c: Context<{ Variables: AppVariables }>): boolean {
+  // Reject proxy-forwarded requests so a reverse proxy running on 127.0.0.1
+  // cannot expose internal process diagnostics to remote callers.
+  if (
+    c.req.header('x-forwarded-for') !== undefined ||
+    c.req.header('x-real-ip') !== undefined ||
+    c.req.header('forwarded') !== undefined
+  ) {
+    return false;
+  }
+  const server = c.env as
+    | { remoteAddr?: string; requestIP?: (req: Request) => { address?: string } | null }
+    | undefined;
+  const rawPeer = server?.remoteAddr ?? server?.requestIP?.(c.req.raw)?.address;
+  // Byte-level range check: 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/104 in any spelling.
+  return isLoopbackAddress(rawPeer);
+}
+
 /**
  * GET /_internal/health - Internal health check (localhost only)
  */
 healthRoutes.get('/_internal/health', async (c) => {
-  // Check if request is from localhost
-  const host = c.req.header('host') ?? '';
-  const forwarded = c.req.header('x-forwarded-for');
-
-  const isLocalhost = host.startsWith('localhost') || host.startsWith('127.0.0.1') || !forwarded;
-
-  if (!isLocalhost) {
+  if (!isLoopbackPeer(c)) {
     return c.json({ error: { code: 'FORBIDDEN', message: 'Internal endpoint' } }, 403);
   }
 

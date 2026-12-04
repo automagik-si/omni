@@ -98,6 +98,84 @@
       },
       "versions": [
         {
+          "version": "2.261201.14",
+          "publishTimestamp": 1796148450,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "acbd684bd187cea664c2431a242cd8cb8c536369",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
+        {
+          "version": "2.261201.12",
+          "publishTimestamp": 1796138273,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "e6dd034522209deac1114056d3e62333b8d50e15",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
+        {
+          "version": "2.261123.1",
+          "publishTimestamp": 1795446024,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "f2546e90f89949a9ef6303c8f82de01fac2e689e",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
+        {
+          "version": "2.261121.11",
+          "publishTimestamp": 1795295155,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "8fdb5c643dd645564867a95c7944aed8c7c0b7a3",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
+        {
+          "version": "2.261121.6",
+          "publishTimestamp": 1795288132,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "b8bbe3bc2ca22fbd6f0f83c384fc74c2c0b6c97f",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
+        {
+          "version": "2.261120.1",
+          "publishTimestamp": 1795189534,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "38807ef8a0805021a05d285bb632b50efa2c3497",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
+        {
           "version": "2.261118.15",
           "publishTimestamp": 1795043128,
           "source": {
@@ -1126,6 +1204,19 @@
         ]
       },
       "versions": [
+        {
+          "version": "2.261121.6",
+          "publishTimestamp": 1795288132,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "b8bbe3bc2ca22fbd6f0f83c384fc74c2c0b6c97f",
+            "path": "apps/omni-canvas-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+          }
+        },
         {
           "version": "2.261118.4",
           "publishTimestamp": 1795039366,

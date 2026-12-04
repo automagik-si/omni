@@ -136,6 +136,7 @@ postgresDescribe('two-tenant automation-actions containment (real PostgreSQL)', 
         ({
           sendMessage: async (instanceId: string, msg: { to: string }) => {
             capture.push({ instanceId, to: msg.to });
+            return { success: true, timestamp: Date.now() };
           },
         }) as never,
     });

@@ -16,7 +16,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { z } from 'zod'
 import { candidates, foundOmni, linkWithKey, managerOf, probe, UNFOLD_RUNS_OMNI, unfoldHost } from './omni-discover.js'
-import { downloadBun, findBun } from './omni-local.js'
+import { atLoginUsable, downloadBun, ensurePackage, findBun, installCommand } from './omni-local.js'
 import { installRelease } from './omni-release.js'
 
 const MAX_OUTPUT = 256 * 1024
@@ -96,8 +96,9 @@ export function install(rt, deps = {}) {
   const home = deps.home ?? homedir()
   const platform = deps.platform ?? process.platform
   const fetchImpl = deps.fetch ?? ((...args) => fetch(...args))
-  // The Omni the install command names: one exact release (omni-release.js).
-  const release = deps.version !== undefined ? async () => deps.version : async () => (await installRelease({ fetchImpl, env })).version
+  // The Omni the install command names: one exact release (omni-release.js), with its package
+  // when the signed release lane lists one.
+  const release = deps.version !== undefined ? async () => ({ version: deps.version }) : async () => installRelease({ fetchImpl, env })
   const spawnPipe = deps.spawn ?? spawnProcess
   // DSH's process service, while it is there: this plugin does not require it, so it reads it
   // from a fiber of its own, as the team reads its optional services (schedules.js there).
@@ -127,11 +128,19 @@ export function install(rt, deps = {}) {
         entry.step = 'download-bun'
         bun = await (deps.downloadBun ?? downloadBun)({ env, home, fetchImpl })
       }
-      const version = await release()
+      const chosen = await release()
+      const version = chosen.version
+      let pkg = null
+      if (chosen.package) {
+        // Downloaded and checked before the command is shown, so what runs is what was verified.
+        entry.step = 'download-omni'
+        pkg = await (deps.ensurePackage ?? ensurePackage)(chosen, { env, home, fetchImpl })
+      }
+      const atLogin = await (deps.atLoginUsable ?? atLoginUsable)({ env, platform, spawn: spawnPipe, uid: deps.uid })
       entry.step = null
       return {
         title: 'Install Omni on this computer',
-        command: `bun x --bun @automagik/omni@${version} install --sandbox --at-login`,
+        command: installCommand(version, { atLogin, pkg }),
         env: { PATH: withPath(env, [dirname(bun), ...bunFolders]) },
         after: () => linkSandbox(version),
       }

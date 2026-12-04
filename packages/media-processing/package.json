@@ -1,6 +1,6 @@
 {
   "name": "@omni/media-processing",
-  "version": "2.261119.2",
+  "version": "2.261201.15",
   "type": "module",
   "exports": {
     ".": {

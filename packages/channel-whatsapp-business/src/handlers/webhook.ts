@@ -32,6 +32,7 @@
  * `meta_webhook_routes.py` (Python original).
  */
 
+import { timingSafeEqualStrings } from '@omni/core';
 import {
   MetaHistoryChunkSchema,
   MetaHistoryMessageSchema,
@@ -63,7 +64,13 @@ export function handleVerifyChallenge(request: Request, verifyToken: string): Re
   const token = url.searchParams.get('hub.verify_token');
   const challenge = url.searchParams.get('hub.challenge');
 
-  if (mode === 'subscribe' && verifyToken && token === verifyToken && challenge !== null) {
+  if (
+    mode === 'subscribe' &&
+    verifyToken &&
+    typeof token === 'string' &&
+    timingSafeEqualStrings(token, verifyToken) &&
+    challenge !== null
+  ) {
     return new Response(challenge, {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8' },

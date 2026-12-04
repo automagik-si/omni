@@ -438,3 +438,114 @@ jobs:
             dist/omni-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz.provenance.json
           retention-days: 30
           if-no-files-found: error
+
+  # The npm-pack package (build-tarballs.yml npm-pack) gets the binaries' three
+  # files plus a sha256 line: automagik-omni-<v>.tgz, .bundle (cosign keyless,
+  # the same sign-attest.yml@refs/tags/v<v> identity), .provenance.json
+  # (GitHub-native provenance) and .sha256 (`sha256sum` format).
+  sign-pack:
+    name: Sign the npm package
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read        # cross-run package artifact download
+      id-token: write       # OIDC for cosign keyless + attest-build-provenance
+      attestations: write   # actions/attest-build-provenance registration
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Download package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: automagik-omni-${{ needs.prepare.outputs.version }}-pack
+          path: dist
+          run-id: ${{ needs.prepare.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Install cosign
+        id: cosign-install
+        continue-on-error: true
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: Retry install cosign
+        if: steps.cosign-install.outcome == 'failure'
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign-release: 'v2.4.1'
+
+      - name: cosign sign-blob the package (keyless OIDC, sigstore bundle)
+        shell: bash
+        env:
+          COSIGN_YES: 'true'
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          PACK="dist/automagik-omni-${VERSION}.tgz"
+          [[ -s "${PACK}" ]] || { echo "::error::missing or empty package ${PACK}"; exit 1; }
+          cosign sign-blob --yes --bundle "${PACK}.bundle" "${PACK}"
+          [[ -s "${PACK}.bundle" ]] || { echo "::error::cosign sign-blob produced an empty bundle"; exit 1; }
+          (cd dist && sha256sum "automagik-omni-${VERSION}.tgz" > "automagik-omni-${VERSION}.tgz.sha256")
+
+      - name: GitHub-native build-provenance attestation of the package
+        id: attest
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: dist/automagik-omni-${{ needs.prepare.outputs.version }}.tgz
+
+      - name: Stage provenance bundle and self-verify the package
+        shell: bash
+        env:
+          ATTEST_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          PACK="dist/automagik-omni-${VERSION}.tgz"
+          [[ -n "${ATTEST_BUNDLE_PATH}" && -s "${ATTEST_BUNDLE_PATH}" ]] || {
+            echo "::error::attest-build-provenance produced no bundle file"
+            exit 1
+          }
+          cp "${ATTEST_BUNDLE_PATH}" "${PACK}.provenance.json"
+          (cd dist && sha256sum --check "automagik-omni-${VERSION}.tgz.sha256")
+          cosign verify-blob \
+            --bundle "${PACK}.bundle" \
+            --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/sign-attest.yml@refs/tags/v${VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${PACK}"
+          gh attestation verify "${PACK}" \
+            --bundle "${PACK}.provenance.json" \
+            --repo "${REPOSITORY}" \
+            --source-digest "${GITHUB_SHA}" \
+            --signer-workflow "${REPOSITORY}/.github/workflows/sign-attest.yml"
+          MUTATED="dist/tampered-automagik-omni-${VERSION}.tgz"
+          cp "${PACK}" "${MUTATED}"
+          printf 'x' >> "${MUTATED}"
+          if cosign verify-blob \
+              --bundle "${PACK}.bundle" \
+              --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/sign-attest.yml@refs/tags/v${VERSION}" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "${MUTATED}" > /tmp/cosign-pack-tamper.log 2>&1; then
+            echo "::error::cosign verify-blob accepted a mutated package — signing contract broken"
+            exit 1
+          fi
+          rm -f "${MUTATED}"
+          echo "OK: package signed, attested, self-verified, and a mutated copy rejected"
+
+      - name: Upload signed package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omni-${{ needs.prepare.outputs.version }}-npm-pack-signed
+          path: |
+            dist/automagik-omni-${{ needs.prepare.outputs.version }}.tgz
+            dist/automagik-omni-${{ needs.prepare.outputs.version }}.tgz.bundle
+            dist/automagik-omni-${{ needs.prepare.outputs.version }}.tgz.provenance.json
+            dist/automagik-omni-${{ needs.prepare.outputs.version }}.tgz.sha256
+          retention-days: 30
+          if-no-files-found: error

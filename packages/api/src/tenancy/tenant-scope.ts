@@ -59,6 +59,8 @@ import { type TenantTx, withTenantTransaction } from './tenant-transaction';
 export interface TenantScopeState {
   /** The open, tenant-stamped transaction for this request. */
   readonly tx: TenantTx;
+  /** The pool that opened `tx`, so services sharing it can reuse `tx` without checking out a 2nd connection. */
+  readonly pool: Database;
   /** The one tenant this request may touch. Resolved by the G3 boundary. */
   readonly tenantId: string;
   /** Callbacks queued by `runAfterTenantCommit`; run after COMMIT, dropped on rollback. */
@@ -110,7 +112,7 @@ export async function runInTenantScope<T>(db: Database, context: AuthContext, fn
   }
   const postCommit: Array<() => void> = [];
   const result = await withTenantTransaction(db, context, async (tx, tenantId) =>
-    storage.run({ tx, tenantId, postCommit }, fn),
+    storage.run({ tx, pool: db, tenantId, postCommit }, fn),
   );
   // withTenantTransaction resolved → the transaction COMMITTED. A throw above
   // (rollback) skips this, so queued callbacks never observe a write that

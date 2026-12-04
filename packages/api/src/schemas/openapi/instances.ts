@@ -6,6 +6,12 @@ import type { OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
 import { ChannelTypeSchema } from '@omni/core';
 import { z } from '../../lib/zod-openapi';
 import { ErrorSchema, PaginationMetaSchema, SuccessSchema } from './common';
+
+/** Contacts cursor contract (omni-F7). Opaque except for the legacy ISO form, which stays accepted. */
+const ContactsCursorDescription =
+  'Opaque cursor from a previous `meta.cursor`; omit (or send empty) for the first page. A bare ISO-8601 datetime ' +
+  '(the stored-identities cursor emitted by earlier releases) is still accepted. Anything else that was not issued ' +
+  'by this endpoint is rejected with 400 INVALID_CURSOR.';
 import { FollowUpSequenceConfigOpenApiSchema } from './follow-up';
 
 /**
@@ -79,11 +85,11 @@ const zenviaRoutingValue = z.string().min(1).max(256);
 const zenviaRoutingGroupId = z.string().trim().min(1).max(64);
 export const ZenviaHandoffRoutingSchema = z
   .object({
-    field: z.string().trim().min(1).max(128).describe('Key of handoffFields whose value picks the Sales group'),
+    field: z.string().trim().min(1).max(128).describe('Key of handoffFields whose value picks the handoff group'),
     groups: z
       .record(zenviaRoutingValue, zenviaRoutingGroupId)
       .describe(
-        'Maps a value of the field to a Sales group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match',
+        'Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match',
       ),
   })
   .strict()
@@ -109,6 +115,8 @@ export const ZenviaHandoffRoutingSchema = z
   });
 
 export const ZENVIA_HANDOFF_SOLUTIONS = ['conversion', 'zenvia_chat', 'nlu'] as const;
+export const ZENVIA_CONNECTOR_ENVS = ['homol', 'prod'] as const;
+export const ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES = 10_080;
 
 type NullableOptional<T extends z.ZodRawShape> = { [K in keyof T]: z.ZodOptional<z.ZodNullable<T[K]>> };
 
@@ -132,24 +140,50 @@ const zenviaInstanceFields = {
   }),
   zenviaSalesApiKey: z.string().openapi({
     description:
-      'Zenvia Sales API key, not the same token as zenviaApiToken. Sealed at rest and write-only: never returned',
+      'Zenvia Sales API key, not the same token as zenviaApiToken. With it a handoff transfers through the Sales API; without it, through the Conversations API with zenviaApiToken. Sealed at rest and write-only: never returned',
     writeOnly: true,
   }),
   zenviaHandoffGroupId: z.string().openapi({
     description:
-      'Sales group dedicated to the chatbot; handoffs transfer the prospect to it. Read by the plugin at connect: restart the instance after changing it',
+      'Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it',
   }),
   zenviaHandoffUserId: z.string().openapi({
     description:
-      'Optional agent inside the handoff group the prospect is transferred to. Read by the plugin at connect: restart the instance after changing it',
+      'Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it',
   }),
   zenviaHandoffRouting: ZenviaHandoffRoutingSchema.openapi({
     description:
-      'Routes a handoff to a Sales group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). Read by the plugin at connect: restart the instance after changing it. null clears it',
+      'Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it',
+  }),
+  zenviaConnectorSlug: z.string().max(128).openapi({
+    description:
+      'Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it',
+  }),
+  zenviaConnectorIntegrationId: z.string().max(128).openapi({
+    description:
+      'Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it',
+  }),
+  zenviaConnectorAccessToken: z.string().openapi({
+    description:
+      'Access token of the Zenvia NLU live chat integration, carried as the access_token claim of every JWT. Required in live chat mode. Sealed at rest and write-only: never returned',
+    writeOnly: true,
+  }),
+  zenviaConnectorAccessKey: z.string().openapi({
+    description:
+      'Access key of the Zenvia NLU live chat integration, the HS256 key that signs and verifies every JWT. Required in live chat mode. Sealed at rest and write-only: never returned',
+    writeOnly: true,
+  }),
+  zenviaConnectorEnv: z.enum(ZENVIA_CONNECTOR_ENVS).openapi({
+    description:
+      'Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it',
+  }),
+  zenviaConnectorReopenExpirationMinutes: z.number().int().min(1).max(ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES).openapi({
+    description:
+      'Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it',
   }),
   webhookVerifyToken: z.string().openapi({
     description:
-      'Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as x-webhook-token and the instance does not connect without it. Sealed at rest and write-only: never returned. null clears it',
+      'Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it',
     writeOnly: true,
   }),
 };
@@ -171,6 +205,10 @@ const zenviaInstanceResponseShape = nullableOptional({
   zenviaHandoffGroupId: zenviaInstanceFields.zenviaHandoffGroupId,
   zenviaHandoffUserId: zenviaInstanceFields.zenviaHandoffUserId,
   zenviaHandoffRouting: zenviaInstanceFields.zenviaHandoffRouting,
+  zenviaConnectorSlug: zenviaInstanceFields.zenviaConnectorSlug,
+  zenviaConnectorIntegrationId: zenviaInstanceFields.zenviaConnectorIntegrationId,
+  zenviaConnectorEnv: zenviaInstanceFields.zenviaConnectorEnv,
+  zenviaConnectorReopenExpirationMinutes: zenviaInstanceFields.zenviaConnectorReopenExpirationMinutes,
 });
 
 /**
@@ -1152,15 +1190,25 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
     operationId: 'listInstanceContacts',
     tags: ['Instances', 'Contacts'],
     summary: 'List contacts',
-    description: 'List contacts for an instance. For Discord, requires guildId query parameter.',
+    description:
+      'List contacts for an instance. For Discord, requires guildId query parameter and pages the guild on the provider ' +
+      '(ascending user id), so guilds larger than 1,000 members are fully reachable. Pass `meta.cursor` back unchanged ' +
+      'to get the next page: a cursor is served from the source that issued it (plugin, Discord guild, or stored ' +
+      'identities) and is bound to that source and guild. Keep `limit`, `search` and `excludeGroups` unchanged while ' +
+      'following a cursor; changing them mid-walk can shift or repeat items.',
     request: {
       params: z.object({
         id: z.string().uuid().openapi({ description: 'Instance UUID' }),
       }),
       query: z.object({
         limit: z.number().int().min(1).max(1000).default(100).openapi({ description: 'Maximum items to return' }),
-        cursor: z.string().optional().openapi({ description: 'Pagination cursor' }),
+        cursor: z.string().optional().openapi({ description: ContactsCursorDescription }),
         guildId: z.string().optional().openapi({ description: 'Guild ID (required for Discord)' }),
+        search: z
+          .string()
+          .optional()
+          .openapi({ description: 'Case-insensitive match on name, phone or platform user id' }),
+        excludeGroups: z.enum(['true', 'false']).optional().openapi({ description: 'Drop group chats from the list' }),
       }),
     },
     responses: {
@@ -1172,15 +1220,21 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
               items: z.array(ContactSchema),
               meta: z.object({
                 totalFetched: z.number(),
+                totalMatched: z
+                  .number()
+                  .optional()
+                  .openapi({ description: 'Items matching the filters across all pages (plugin-listed sources only)' }),
                 hasMore: z.boolean(),
-                cursor: z.string().optional(),
+                cursor: z.string().optional().openapi({ description: 'Next-page cursor; absent on the last page' }),
               }),
             }),
           },
         },
       },
       400: {
-        description: 'Not supported or missing guildId',
+        description:
+          'Not supported, missing guildId (VALIDATION_ERROR), or INVALID_CURSOR: the cursor is malformed, carries a ' +
+          'non-UUID identity id, or was issued for another source or guild',
         content: { 'application/json': { schema: ErrorSchema } },
       },
       404: { description: 'Instance not found', content: { 'application/json': { schema: ErrorSchema } } },
@@ -1201,7 +1255,10 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
       }),
       query: z.object({
         limit: z.number().int().min(1).max(1000).default(100).openapi({ description: 'Maximum items to return' }),
-        cursor: z.string().optional().openapi({ description: 'Pagination cursor' }),
+        cursor: z.string().optional().openapi({
+          description: 'Opaque cursor from a previous `meta.cursor`; omit (or send empty) for the first page',
+        }),
+        search: z.string().optional().openapi({ description: 'Case-insensitive match on group name or id' }),
       }),
     },
     responses: {
@@ -1213,14 +1270,21 @@ export function registerInstanceSchemas(registry: OpenAPIRegistry): void {
               items: z.array(GroupSchema),
               meta: z.object({
                 totalFetched: z.number(),
+                totalMatched: z
+                  .number()
+                  .optional()
+                  .openapi({ description: 'Items matching the filters across all pages (plugin-listed sources only)' }),
                 hasMore: z.boolean(),
-                cursor: z.string().optional(),
+                cursor: z.string().optional().openapi({ description: 'Next-page cursor; absent on the last page' }),
               }),
             }),
           },
         },
       },
-      400: { description: 'Not supported', content: { 'application/json': { schema: ErrorSchema } } },
+      400: {
+        description: 'Not supported, or INVALID_CURSOR: the cursor is malformed or was not issued by this endpoint',
+        content: { 'application/json': { schema: ErrorSchema } },
+      },
       404: { description: 'Instance not found', content: { 'application/json': { schema: ErrorSchema } } },
       500: { description: 'Groups fetch failed', content: { 'application/json': { schema: ErrorSchema } } },
     },

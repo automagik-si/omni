@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### ASC webhook token: legacy and strict modes (upgrade note)
+
+ASC instances with `webhookVerifyToken` now compare a POST token in constant
+time and refuse a wrong or empty one with 401. A POST with **no** token is still
+accepted (legacy mode, the default), because ASC does not echo the setWebhook
+`chave` on deliveries. Each one increments
+`omni_webhook_legacy_unauthenticated_total{channel="asc"}` and logs a throttled
+warning. No existing instance stops receiving messages.
+
+To close an instance: re-register its URL with `?token=<webhookVerifyToken>`
+(`AscPlugin.registerWebhook` does it), confirm the metric stops growing, then
+set `profileMetadata.ascWebhookStrictToken: true` and restart it. Details in
+the [ASC README](packages/channel-asc/README.md#webhook-token).
+
 ### Omni Claude Code plugin (RFC-0005)
 
 The plugin now routes requests directly to peer skills. The 11 duplicated slash

@@ -21,7 +21,7 @@ import type { Database } from '@omni/db';
 // test on the webhook path only (same pattern as agent-dispatcher.test.ts).
 mock.module('../loader', () => ({
   getPlugin: mock(async () => ({
-    sendMessage: mock(async () => undefined),
+    sendMessage: mock(async () => ({ success: true, timestamp: Date.now() })),
     sendTyping: mock(async () => undefined),
   })),
 }));

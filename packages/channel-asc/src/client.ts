@@ -136,6 +136,26 @@ export class AscClient {
   }
 
   // ─────────────────────────────────────────────────────────────
+  // Webhook registration
+  // ─────────────────────────────────────────────────────────────
+
+  /**
+   * POST /api/v1/setWebhook `{url, chave}` — ASC stores `chave` as the
+   * Meta-style `verify_token` (GET challenge only; deliveries do not echo
+   * it), so callers put the token in the URL as well (`buildAscWebhookUrl`).
+   */
+  async setWebhook(url: string, chave?: string): Promise<void> {
+    const body: { url: string; chave?: string } = { url };
+    if (chave) body.chave = chave;
+    const res = await this.request('/api/v1/setWebhook', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      operation: 'setWebhook',
+    });
+    await res.text();
+  }
+
+  // ─────────────────────────────────────────────────────────────
   // Health
   // ─────────────────────────────────────────────────────────────
 

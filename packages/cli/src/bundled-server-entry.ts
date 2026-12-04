@@ -54,5 +54,7 @@ if (process.env.A2A_ENABLED === 'true') {
 }
 
 // Start the API server — must be a dynamic import to guarantee
-// registration happens before the server reads the registry
-await import('@omni/api');
+// registration happens before the server reads the registry. Importing
+// @omni/api has no startup side effect, so the boot is an explicit call.
+const { startApiServer } = await import('@omni/api');
+await startApiServer();

@@ -9,7 +9,8 @@
  *     (`/api/v2/channels/asc/:instanceId/webhook`) — payloads are OFFICIAL
  *     Meta Cloud API webhooks parsed with the shared core schemas. ASC does
  *     not document a signature; an optional verify token (`chave`) guards
- *     the GET challenge and, when echoed, the POST.
+ *     the GET challenge and the POST `?token=` (tokenless POSTs stay
+ *     accepted in legacy mode unless `webhookStrictToken` is on).
  *   - Typing indicator via `POST /api/v1/sendTypingIndicator` — Cloud API
  *     semantics: requires the wamid of the newest RECEIVED message, so the
  *     plugin remembers one per chat (same pattern as whatsapp-business).
@@ -37,7 +38,7 @@ import type {
   PluginContext,
   SendResult,
 } from '@omni/channel-sdk';
-import { markdownToWhatsApp } from '@omni/core';
+import { markdownToWhatsApp, recordWebhookLegacyUnauthenticated } from '@omni/core';
 import type { Logger } from '@omni/core';
 import type { MetaInboundMessage, MetaWebhookStatusEntry } from '@omni/core/schemas';
 import type { ChannelType, ContentType } from '@omni/core/types';
@@ -48,6 +49,7 @@ import { handleAscWebhookRequest } from './handlers/webhook';
 import type { AscConfig, AscOutboundMessage, AscSendResponse, AscTemplatePayload } from './types';
 import { AscApiError, AscErrorCode } from './utils/errors';
 import { toAscPhone } from './utils/identity';
+import { buildAscWebhookUrl } from './utils/webhook-url';
 
 const ASC_MEDIA_TYPES: ReadonlySet<string> = new Set(['image', 'audio', 'video', 'document', 'sticker']);
 
@@ -72,7 +74,12 @@ interface AscInstanceState {
    * message id, so we remember one per chat (`sendTyping` looks it up here).
    */
   lastInboundWamid: Map<string, string>;
+  /** Last time a tokenless legacy-mode delivery was warned about (throttle). */
+  lastLegacyWarnAt?: number;
 }
+
+/** One legacy-mode warning per instance per window; the metric counts every delivery. */
+const LEGACY_WARN_INTERVAL_MS = 10 * 60 * 1000;
 
 export class AscPlugin extends BaseChannelPlugin {
   readonly id = 'asc' as ChannelType;
@@ -111,6 +118,8 @@ export class AscPlugin extends BaseChannelPlugin {
    *   - ascOriginador (required — WABA phone, digits-only E.164)
    *   - ascBaseUrl (optional — defaults to the ASC production gateway)
    *   - webhookVerifyToken (optional — the `chave` registered via setWebhook)
+   *   - webhookStrictToken (optional, default false — reject tokenless POSTs;
+   *     only safe once the webhook URL was registered with `?token=`)
    */
   async connect(instanceId: string, config: InstanceConfig): Promise<void> {
     const ascConfig = readAscConfig(config);
@@ -155,6 +164,13 @@ export class AscPlugin extends BaseChannelPlugin {
       profileName: 'ASC WhatsApp',
       ownerIdentifier: ascConfig.originador,
     });
+
+    if (ascConfig.webhookVerifyToken && !ascConfig.webhookStrictToken) {
+      this.logger.info(
+        '[asc] webhook token in legacy mode — tokenless POSTs are accepted; re-register the URL with ?token= and enable webhookStrictToken to reject them',
+        { instanceId },
+      );
+    }
 
     this.logger.info('ASC instance connected', { instanceId, originador: ascConfig.originador });
   }
@@ -270,7 +286,51 @@ export class AscPlugin extends BaseChannelPlugin {
       return new Response('Instance not found', { status: 404 });
     }
 
-    return handleAscWebhookRequest(request, this, instanceId, state.config.webhookVerifyToken);
+    return handleAscWebhookRequest(
+      request,
+      this,
+      instanceId,
+      state.config.webhookVerifyToken,
+      state.config.webhookStrictToken === true,
+    );
+  }
+
+  /**
+   * Account for a POST accepted WITHOUT a token on an instance that has a
+   * verify token but is not in strict mode: bump
+   * `omni_webhook_legacy_unauthenticated_total{channel="asc"}` on every
+   * delivery and warn at most once per instance per window.
+   */
+  noteLegacyWebhookDelivery(instanceId: string): void {
+    recordWebhookLegacyUnauthenticated('asc');
+    const state = this.ascInstances.get(instanceId);
+    const now = Date.now();
+    if (state?.lastLegacyWarnAt !== undefined && now - state.lastLegacyWarnAt < LEGACY_WARN_INTERVAL_MS) return;
+    if (state) state.lastLegacyWarnAt = now;
+    this.logger.warn(
+      '[asc] webhook delivered without a token (legacy mode) — re-register the URL with ?token= via setWebhook, then enable webhookStrictToken',
+      { instanceId },
+    );
+  }
+
+  /**
+   * (Re-)register this instance's webhook with ASC (`POST /api/v1/setWebhook`).
+   * The URL ALWAYS carries `?token=<webhookVerifyToken>` when one is
+   * configured, and the same value goes as `chave` (ASC's GET-challenge
+   * `verify_token`), so the registration is ready for `webhookStrictToken`.
+   * Returns the URL registered.
+   *
+   * @param omniBaseUrl public origin ASC reaches this Omni on, e.g. `https://omni.example.com`
+   */
+  async registerWebhook(instanceId: string, omniBaseUrl: string): Promise<string> {
+    const state = this.requireInstanceState(instanceId, 'registerWebhook');
+    const url = buildAscWebhookUrl(omniBaseUrl, instanceId, state.config.webhookVerifyToken);
+    await state.client.setWebhook(url, state.config.webhookVerifyToken);
+    this.logger.info('[asc] webhook registered', {
+      instanceId,
+      withToken: Boolean(state.config.webhookVerifyToken),
+    });
+    return url;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -865,6 +925,8 @@ function readAscConfig(config: InstanceConfig): AscConfig {
   const originador = pick('ascOriginador') ?? pick('originador');
   const baseUrl = pick('ascBaseUrl');
   const webhookVerifyToken = pick('webhookVerifyToken');
+  const strictRaw = (creds.webhookStrictToken ?? opts.webhookStrictToken) as unknown;
+  const webhookStrictToken = strictRaw === true || strictRaw === 'true';
 
   if (!ascToken) {
     throw new AscApiError(AscErrorCode.AUTH_FAILED, 'ascToken is required to connect an asc instance');
@@ -881,6 +943,7 @@ function readAscConfig(config: InstanceConfig): AscConfig {
     originador: toAscPhone(originador),
     ascToken,
     webhookVerifyToken,
+    webhookStrictToken,
   };
 }
 

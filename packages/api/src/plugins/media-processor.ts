@@ -28,6 +28,7 @@ import {
   OPENAI_TRANSCRIBE_MODEL,
   OPENAI_VISION_MODEL,
   createMediaProcessingService,
+  formatCostUsdFromCents,
   getMediaHealthTracker,
   setGlobalCircuitBreakerStateChangeCallback,
 } from '@omni/media-processing';
@@ -561,7 +562,7 @@ async function persistProcessingResult(
       language: result.language,
       duration: result.duration,
       tokensUsed: result.inputTokens ? result.inputTokens + (result.outputTokens ?? 0) : undefined,
-      costUsd: result.costCents != null ? String(Math.round(result.costCents)) : null,
+      costUsd: formatCostUsdFromCents(result.costCents),
       processingTimeMs: result.processingTimeMs,
     };
     if (currentTenantScope()) {

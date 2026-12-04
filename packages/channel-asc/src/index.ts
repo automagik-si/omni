@@ -43,6 +43,9 @@ export type { AscErrorCodeType, AscApiErrorContext } from './utils/errors';
 // Identity helpers
 export { toAscPhone } from './utils/identity';
 
+// Webhook URL (with ?token=) to register via ASC setWebhook
+export { buildAscWebhookUrl } from './utils/webhook-url';
+
 // Internal types
 export type {
   AscConfig,
