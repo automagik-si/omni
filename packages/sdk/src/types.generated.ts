@@ -1401,7 +1401,7 @@ export interface paths {
         put?: never;
         /**
          * Close a contact
-         * @description Terminal close: logs the close in close_contact_logs, pauses the agent, sets closed (won/lost, or escalated after repeated soft closes) or a closeUntil cooldown (other outcomes, tunable per instance via closeContactConfig), and disarms follow-ups. Channels declaring canCloseContact send a native close with `text`. `text` is optional: without it the contact is classified/closed with no farewell — channels also declaring canCloseContactWithoutText still receive the native close event with empty text; other channels skip the channel send and only apply the side effects. On a channel without canCloseContact, a `lost` close sends `text` as a plain message, because the paused agent reply is never delivered; if that send fails the close still applies and `messageId` is null. The other outcomes leave the farewell to the agent reply.
+         * @description Terminal close: logs the close in close_contact_logs, pauses the agent, sets closed (won/lost, or escalated after repeated soft closes) or a closeUntil cooldown (other outcomes, tunable per instance via closeContactConfig), and disarms follow-ups. With `keepReachable: true` the chat is neither closed nor paused: only closeOutcome and the closeUntil cooldown are written, so the contact can still reach the agent. Channels declaring canCloseContact send a native close with `text`. `text` is optional: without it the contact is classified/closed with no farewell — channels also declaring canCloseContactWithoutText still receive the native close event with empty text; other channels skip the channel send and only apply the side effects. On a channel without canCloseContact, a `lost` close (when `keepReachable` is not true) sends `text` as a plain message, because the paused agent reply is never delivered; if that send fails the close still applies and `messageId` is null. The other outcomes (and `keepReachable: true`) leave the farewell to the agent reply.
          */
         post: operations["sendCloseContact"];
         delete?: never;
@@ -2040,7 +2040,10 @@ export interface paths {
         };
         options?: never;
         head?: never;
-        /** Update a chat */
+        /**
+         * Update a chat
+         * @description `settings` is merged into the stored settings one level deep: keys in the body replace the stored ones (a nested object such as followUpConfig is replaced whole), keys left out are kept, and a key sent as null is stored as null. `settings: null` clears every setting.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -7517,6 +7520,8 @@ export interface components {
             closeFields?: {
                 [key: string]: unknown;
             };
+            /** @description Record the close without shutting the chat: `closed` and `agentPaused` are not written, so the next inbound message still reaches the agent. `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
+            keepReachable?: boolean;
         };
         Chat: {
             /**
@@ -16810,6 +16815,8 @@ export interface operations {
                     closeFields?: {
                         [key: string]: unknown;
                     };
+                    /** @description Record the close without shutting the chat: `closed` and `agentPaused` are not written, so the next inbound message still reaches the agent. `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
+                    keepReachable?: boolean;
                 };
             };
         };
@@ -16826,7 +16833,7 @@ export interface operations {
                             messageId: string | null;
                             /** @enum {string} */
                             status: "closed";
-                            /** @description Hard terminal close (chat stays closed) */
+                            /** @description Hard terminal close (chat stays closed). Always false with keepReachable */
                             terminal: boolean;
                             /**
                              * Format: date-time
