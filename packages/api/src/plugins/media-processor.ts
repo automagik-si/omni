@@ -387,6 +387,13 @@ interface PersistedRowWait {
 
 const PERSISTED_ROW_WAIT: PersistedRowWait = { maxWaitMs: 60_000, initialDelayMs: 250, maxDelayMs: 2_000 };
 
+/**
+ * Ack wait of the media consumer. One delivery can wait PERSISTED_ROW_WAIT for its
+ * row and then download, transcribe or describe the media, so the 30 s default
+ * would let NATS redeliver a message that is still being processed.
+ */
+const MEDIA_PROCESSOR_ACK_WAIT_MS = 15 * 60_000;
+
 async function waitForPersistedRow<T>(
   lookup: () => Promise<T | null | undefined>,
   deadline: number,
@@ -874,8 +881,8 @@ async function processMessageMedia(
 }
 
 /**
- * Download and store deferred media without processing it. A failure is only
- * logged: nothing awaits this media, so no failure event or error marker.
+ * Download and store deferred media without processing it. Failures propagate
+ * so the consumer retries the delivery.
  */
 async function storeDownloadOnlyMedia(
   ctx: MediaProcessorContext,
@@ -885,19 +892,18 @@ async function storeDownloadOnlyMedia(
 ): Promise<void> {
   const { content, externalId } = payload;
   const mimeType = getMimeType(content) ?? 'application/octet-stream';
-  try {
-    await resolveMediaPath(
-      ctx,
-      metadata.instanceId,
-      payload.chatId,
-      externalId,
-      content,
-      mimeType,
-      metadata.channelType,
-      envelopeTenantId(envelope),
-    );
-  } catch (error) {
-    log.error('Failed to store media', { externalId, contentType: content.type, error: String(error) });
+  const result = await resolveMediaPath(
+    ctx,
+    metadata.instanceId,
+    payload.chatId,
+    externalId,
+    content,
+    mimeType,
+    metadata.channelType,
+    envelopeTenantId(envelope),
+  );
+  if (!result || 'downloadError' in result) {
+    throw new Error('Failed to store deferred media');
   }
 }
 
@@ -1087,6 +1093,7 @@ export async function setupMediaProcessor(eventBus: EventBus, db: Database, serv
     retryDelayMs: 1000,
     startFrom: 'first',
     concurrency: 5, // #1200: per-message work, independent across deliveries
+    ackWaitMs: MEDIA_PROCESSOR_ACK_WAIT_MS,
   });
 
   // Set up circuit breaker state change logging
@@ -1136,6 +1143,7 @@ export const __test__ = {
   downloadMediaFromUrl,
   downloadMediaViaPlugin,
   waitForPersistedRow,
+  persistedRowWait: PERSISTED_ROW_WAIT,
 };
 
 export type { MediaProcessorContext };

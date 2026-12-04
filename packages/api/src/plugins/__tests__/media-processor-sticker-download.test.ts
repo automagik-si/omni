@@ -127,6 +127,25 @@ function stickerEvent(content: Record<string, unknown>, channelType = 'whatsapp-
 }
 
 describe('media-processor deferred sticker download (issue #1304)', () => {
+  it('retries a transient download failure on redelivery', async () => {
+    let attempts = 0;
+    const h = await makeHarness({
+      download: async () => {
+        if (++attempts === 1) throw new Error('temporary failure');
+        return { buffer: stickerBytes, mimeType: 'image/webp' };
+      },
+    });
+    try {
+      const event = stickerEvent({ mediaId: 'sticker-1' });
+      await expect(handleMessageReceived(h.ctx, event)).rejects.toThrow();
+      await handleMessageReceived(h.ctx, event);
+      expect(attempts).toBe(2);
+      expect(h.dbSets.some((values) => 'mediaLocalPath' in values)).toBe(true);
+    } finally {
+      await rm(h.tempBase, { recursive: true, force: true });
+    }
+  });
+
   it('downloads a Cloud API sticker via the plugin and stores it, without AI processing', async () => {
     const h = await makeHarness();
     try {
@@ -167,7 +186,9 @@ describe('media-processor deferred sticker download (issue #1304)', () => {
       },
     });
     try {
-      await handleMessageReceived(h.ctx, stickerEvent({ mimeType: 'image/webp', mediaId: 'META_STICKER_3' }));
+      await expect(
+        handleMessageReceived(h.ctx, stickerEvent({ mimeType: 'image/webp', mediaId: 'META_STICKER_3' })),
+      ).rejects.toThrow();
 
       expect(h.pluginCalls).toHaveLength(1);
       expect(h.dbSets).toEqual([]);
