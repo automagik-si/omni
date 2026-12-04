@@ -167,7 +167,7 @@ describe('PATCH /instances/:id - zenviaMediaHosts', () => {
 });
 
 describe('POST /instances/:id/connect - the persisted list reaches the plugin', () => {
-  test('hydrates zenviaMediaHosts from the row', async () => {
+  test('hydrates zenviaMediaHosts from the row without writing a stale snapshot back', async () => {
     const captured: Captured = {};
     const app = mount(captured);
 
@@ -175,6 +175,7 @@ describe('POST /instances/:id/connect - the persisted list reaches the plugin', 
 
     expect(res.status).toBe(200);
     expect(captured.connectOptions?.zenviaMediaHosts).toEqual(HOSTS);
+    expect(captured.updated).not.toHaveProperty('zenviaMediaHosts');
   });
 
   test('a body value wins over the row and is persisted', async () => {

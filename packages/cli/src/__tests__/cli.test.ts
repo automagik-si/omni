@@ -556,10 +556,20 @@ describe('CLI Integration Tests', () => {
 
       assertSuccess(result, 'instances update --zenvia-media-hosts');
       expect(JSON.parse(result.stdout).zenviaMediaHosts).toEqual(['zenvia.com', 'media.example.org']);
+
+      const fetched = await runCli(['instances', 'get', testInstanceId], { OMNI_FORMAT: 'json' });
+      assertSuccess(fetched, 'instances get after --zenvia-media-hosts');
+      expect(JSON.parse(fetched.stdout).zenviaMediaHosts).toEqual(['zenvia.com', 'media.example.org']);
     });
 
     test('instances update --zenvia-media-hosts null clears the field', async () => {
       if (!testInstanceId) return;
+
+      const seeded = await runCli(['instances', 'update', testInstanceId, '--zenvia-media-hosts', 'zenvia.com'], {
+        OMNI_FORMAT: 'json',
+      });
+      assertSuccess(seeded, 'instances update --zenvia-media-hosts seed');
+      expect(JSON.parse(seeded.stdout).zenviaMediaHosts).toEqual(['zenvia.com']);
 
       const result = await runCli(['instances', 'update', testInstanceId, '--zenvia-media-hosts', 'null'], {
         OMNI_FORMAT: 'json',
@@ -567,6 +577,10 @@ describe('CLI Integration Tests', () => {
 
       assertSuccess(result, 'instances update --zenvia-media-hosts null');
       expect(JSON.parse(result.stdout)).toHaveProperty('zenviaMediaHosts', null);
+
+      const fetched = await runCli(['instances', 'get', testInstanceId], { OMNI_FORMAT: 'json' });
+      assertSuccess(fetched, 'instances get after --zenvia-media-hosts null');
+      expect(JSON.parse(fetched.stdout)).toHaveProperty('zenviaMediaHosts', null);
     });
 
     test('instances delete removes instance', async () => {

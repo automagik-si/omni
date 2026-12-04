@@ -110,8 +110,8 @@ export class ZenviaPlugin extends BaseChannelPlugin {
   }
 
   async connect(instanceId: string, config: InstanceConfig): Promise<void> {
-    this.dropInstanceState(instanceId);
     const zenviaConfig = readZenviaConfig(config);
+    this.dropInstanceState(instanceId);
     if (zenviaConfig.connector) {
       await this.connectLiveChat(instanceId, config, zenviaConfig, zenviaConfig.connector);
       return;
@@ -204,7 +204,11 @@ export class ZenviaPlugin extends BaseChannelPlugin {
     }
 
     const state: ZenviaInstanceState = {
-      client: new ZenviaClient({ apiToken: zenviaConfig.apiToken, resolveHost: this.hostResolver }),
+      client: new ZenviaClient({
+        apiToken: zenviaConfig.apiToken,
+        resolveHost: this.hostResolver,
+        mediaHosts: zenviaConfig.mediaHosts,
+      }),
       config: zenviaConfig,
       dedupeCache: createInboundDedupeCache(),
       sentRecipients: createThreadStarterCache<string>({
@@ -1100,6 +1104,7 @@ function readZenviaConfig(config: InstanceConfig): ZenviaConfig {
       webhookVerifyToken,
       handoffGroupId,
       handoffRouting,
+      mediaHosts,
     };
   }
 

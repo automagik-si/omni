@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 
 import { ZenviaClient } from '../client';
+import { signConnectorToken } from '../connector/jwt';
 import { ZenviaPlugin } from '../plugin';
 import { ZenviaApiError } from '../utils/errors';
 import type { HostResolver } from '../utils/public-host';
@@ -201,6 +202,88 @@ describe('ZenviaPlugin zenviaMediaHosts', () => {
         options: { zenviaMediaHosts },
       }),
     ).rejects.toThrow(/zenviaMediaHosts is invalid/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps an active instance connected when a reconnect fails zenviaMediaHosts validation', async () => {
+    const plugin = await connectedWith({ zenviaMediaHosts: ['zenvia.com'] });
+    const fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('ok', { headers: { 'content-type': 'audio/ogg' } }),
+    );
+
+    await expect(
+      plugin.connect(instanceId, {
+        instanceId,
+        credentials: { zenviaApiToken: API_TOKEN, zenviaSenderId: SENDER_ID, webhookVerifyToken: VERIFY_TOKEN },
+        options: { zenviaMediaHosts: ['https://evil.example.org'] },
+      }),
+    ).rejects.toThrow(/zenviaMediaHosts is invalid/);
+
+    expect(plugin.getInstanceState(instanceId)?.config.mediaHosts).toEqual(['zenvia.com']);
+    const file = await plugin.downloadInboundMedia(instanceId, 'https://files.zenvia.com/a.ogg');
+    expect(file.buffer.toString()).toBe('ok');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces zenviaMediaHosts in live chat (connector) mode', async () => {
+    const plugin = new ZenviaPlugin();
+    await plugin.initialize(createContext(new MockEventBus()));
+    plugin.hostResolver = async () => [{ address: PUBLIC_V4, family: 4 }];
+    const connectorCredentials = { accessToken: 'connector-token', accessKey: 'connector-key' };
+
+    await plugin.connect(instanceId, {
+      instanceId,
+      credentials: {},
+      options: {
+        zenviaConnectorSlug: 'tenant-slug',
+        zenviaConnectorIntegrationId: '42',
+        zenviaConnectorAccessToken: connectorCredentials.accessToken,
+        zenviaConnectorAccessKey: connectorCredentials.accessKey,
+        zenviaMediaHosts: ['zenvia.com'],
+      },
+    });
+
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (_input: unknown, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      if (body?.action) {
+        return jsonResponse({ requestId: `altu-${String(body.action)}`, message: 'OK', fileId: 'file-1' });
+      }
+      return new Response('abc', { headers: { 'content-type': 'audio/ogg' } });
+    }) as unknown as typeof fetch);
+
+    await expect(plugin.downloadInboundMedia(instanceId, 'https://files.example.org/a.ogg')).rejects.toThrow(
+      /zenviaMediaHosts/,
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const file = await plugin.downloadInboundMedia(instanceId, 'https://files.zenvia.com/a.ogg');
+    expect(file.buffer.toString()).toBe('abc');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Outbound mediaUrl in live chat mode goes through the same ZenviaClient.downloadFile guard
+    const openReq = new Request(`http://localhost/api/v2/channels/zenvia/${instanceId}/webhook`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${signConnectorToken(connectorCredentials)}`,
+      },
+      body: JSON.stringify({
+        action: 'OPEN_CONVERSATION',
+        conversationId: '1be5e1d3-d949-44ab-86a7-6d032b0cd17e',
+        requestId: 'req-open-media-hosts',
+        parameters: { contact: { phone: '11900000001', channel: 'whatsapp' } },
+      }),
+    });
+    expect((await plugin.handleWebhook(openReq)).status).toBe(200);
+    await plugin.getInstanceState(instanceId)?.connector?.settle();
+    fetchSpy.mockClear();
+
+    const sendRes = await plugin.sendMessage(instanceId, {
+      to: '5511900000001',
+      content: { type: 'image', mediaUrl: 'https://files.example.org/out.png' },
+    });
+    expect(sendRes.success).toBe(false);
+    expect(sendRes.error).toMatch(/zenviaMediaHosts/);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
