@@ -2149,8 +2149,7 @@ function mergeZenviaConnectorFields(
 
 function zenviaConnectPersistFields(
   instance: Parameters<typeof mergeZenviaFields>[0],
-  body: Parameters<typeof mergeZenviaFields>[1] &
-    Pick<ConnectInstanceBody, 'webhookVerifyToken' | 'zenviaMediaHosts'>,
+  body: Parameters<typeof mergeZenviaFields>[1] & Pick<ConnectInstanceBody, 'webhookVerifyToken' | 'zenviaMediaHosts'>,
 ): Record<string, unknown> {
   const suppliedConnector = Object.fromEntries(
     ZENVIA_CONNECTOR_FIELDS.filter((field) => body[field] !== undefined).map((field) => [field, body[field]]),
@@ -2169,6 +2168,25 @@ function connectWebhookVerifyToken(
 ): string | null {
   if (instance.channel !== 'zenvia') return instance.webhookVerifyToken;
   return body.webhookVerifyToken ?? instance.webhookVerifyToken;
+}
+
+function mergeHermesFields(
+  instance: Pick<
+    InstanceRecord,
+    'hermesBaseUrl' | 'hermesUsername' | 'hermesPassword' | 'hermesMediaId' | 'hermesTemplateNamespace'
+  >,
+  body: Pick<
+    ConnectInstanceBody,
+    'hermesBaseUrl' | 'hermesUsername' | 'hermesPassword' | 'hermesMediaId' | 'hermesTemplateNamespace'
+  >,
+) {
+  return {
+    hermesBaseUrl: body.hermesBaseUrl ?? instance.hermesBaseUrl,
+    hermesUsername: body.hermesUsername ?? instance.hermesUsername,
+    hermesPassword: body.hermesPassword ?? instance.hermesPassword,
+    hermesMediaId: body.hermesMediaId ?? instance.hermesMediaId,
+    hermesTemplateNamespace: body.hermesTemplateNamespace ?? instance.hermesTemplateNamespace,
+  };
 }
 
 function buildConnectConnectionOptions(
@@ -2201,11 +2219,7 @@ function buildConnectConnectionOptions(
     twilioStatusCallbackUrl: body.twilioStatusCallbackUrl ?? instance.twilioStatusCallbackUrl,
     twilioWebhookUrl: body.twilioWebhookUrl ?? instance.twilioWebhookUrl,
     twilioValidateSignature: body.twilioValidateSignature ?? instance.twilioValidateSignature,
-    hermesBaseUrl: body.hermesBaseUrl ?? instance.hermesBaseUrl,
-    hermesUsername: body.hermesUsername ?? instance.hermesUsername,
-    hermesPassword: body.hermesPassword ?? instance.hermesPassword,
-    hermesMediaId: body.hermesMediaId ?? instance.hermesMediaId,
-    hermesTemplateNamespace: body.hermesTemplateNamespace ?? instance.hermesTemplateNamespace,
+    ...mergeHermesFields(instance, body),
     ascBaseUrl: body.ascBaseUrl ?? instance.ascBaseUrl,
     ascToken: body.ascToken ?? instance.ascToken,
     ascOriginador: body.ascOriginador ?? instance.ascOriginador,

@@ -207,9 +207,9 @@ describe('ZenviaPlugin zenviaMediaHosts', () => {
 
   it('keeps an active instance connected when a reconnect fails zenviaMediaHosts validation', async () => {
     const plugin = await connectedWith({ zenviaMediaHosts: ['zenvia.com'] });
-    const fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response('ok', { headers: { 'content-type': 'audio/ogg' } }),
-    );
+    const fetchSpy = spyOn(globalThis, 'fetch');
+    fetchSpy.mockClear();
+    fetchSpy.mockResolvedValueOnce(new Response('ok', { headers: { 'content-type': 'audio/ogg' } }));
 
     await expect(
       plugin.connect(instanceId, {
