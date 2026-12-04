@@ -808,17 +808,25 @@ const mutationTargetSchema = z.object({
 });
 
 /**
- * Deliveries a delete or stored edit may wait for its target. `message.sent` runs on
- * its own subscription, so the delete of an outbound message can arrive before the
- * sent row is written. Six deliveries span the backoff 1 + 2 + 4 + 8 + 16 s. After
- * that the target is taken as never stored (a message older than the instance) and
- * the event is acked, never dead-lettered. Must stay at or below the lane's
- * maxRetries + 1, or the broker stops delivering before the last attempt.
+ * Deliveries the delete or edit of an outbound message may wait for its target.
+ * `message.sent` runs on its own subscription, so that mutation can arrive before
+ * the sent row is written. Six deliveries span the backoff 1 + 2 + 4 + 8 + 16 s.
+ * After that the target is taken as never stored (a message older than the
+ * instance) and the event is acked, never dead-lettered. Must stay at or below the
+ * lane's maxRetries + 1, or the broker stops delivering before the last attempt.
+ *
+ * Only mutations marked `rawPayload.isFromMe` wait. An inbound message is published
+ * on this lane before its mutation and shares its chat key, so a missing inbound
+ * target is almost always one that was never stored. Retrying those costs six
+ * deliveries each, and a burst of them (history revoked by a contact) held the
+ * lane for minutes in a load test.
  */
 export const MUTATION_TARGET_ATTEMPTS = 6;
 
 function waitForMutationTarget(event: TypedOmniEvent<'message.received'>, missing: 'chat' | 'target'): void {
   const attempt = event.metadata.deliveryAttempt;
+  // Inbound: published before its mutation on this lane. Ack as before.
+  if (event.payload.rawPayload?.isFromMe !== true) return;
   if (attempt !== undefined && attempt < MUTATION_TARGET_ATTEMPTS) {
     throw new RetryLaterError(`mutation ${missing} not stored yet`);
   }
