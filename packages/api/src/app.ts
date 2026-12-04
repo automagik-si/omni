@@ -77,7 +77,7 @@ import { genieSignatureMiddleware } from './middleware/genie-signature';
 import { outputRedactorMiddleware } from './middleware/output-redactor';
 import { requireSignedInstanceMiddleware } from './middleware/require-signed-instance';
 import { scopeEnforcerMiddleware } from './middleware/scope-enforcer';
-import { tenancyMiddleware } from './middleware/tenancy';
+import { tenancyAuthMiddleware, tenancyScopeMiddleware } from './middleware/tenancy';
 
 import automagikPin from '../../../apps/automagik.json';
 import packageJson from '../package.json';
@@ -89,7 +89,13 @@ import { marketPageRoutes, marketRoutes } from './market/routes';
 import { createMarket, readMarketPublicUrl } from './market/service';
 import { createContextMiddleware } from './middleware/context';
 import { errorHandler } from './middleware/error';
-import { rateLimitMiddleware, webhookIngressRateLimitMiddleware } from './middleware/rate-limit';
+import {
+  budgetMiddleware,
+  instancesRateLimitMiddleware,
+  messagesRateLimitMiddleware,
+  rateLimitMiddleware,
+  webhookIngressRateLimitMiddleware,
+} from './middleware/rate-limit';
 import { defaultTimeoutMiddleware } from './middleware/timeout';
 import { versionHeadersMiddleware } from './middleware/version-headers';
 import { createWebhookAuthMiddleware } from './middleware/webhook-auth';
@@ -200,7 +206,14 @@ export function createApp(
       origin: allowedOrigins === '*' ? '*' : allowedOrigins,
       allowHeaders: ['Authorization', 'Content-Type', 'x-api-key', 'x-request-id', 'A2A-Version', 'A2A-Extensions'],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      exposeHeaders: ['x-request-id', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
+      exposeHeaders: [
+        'x-request-id',
+        'X-RateLimit-Limit',
+        'X-RateLimit-Remaining',
+        'X-RateLimit-Reset',
+        'X-Budget-Limit',
+        'X-Budget-Remaining',
+      ],
       maxAge: 86400,
     }),
   );
@@ -260,6 +273,7 @@ export function createApp(
       requireInstanceAccess((c) => c.req.param('instanceId') ?? ''),
       requireAnyScope(['a2a:invoke', 'messages:send']),
       rateLimitMiddleware,
+      budgetMiddleware,
       async (c) => {
         const instanceId = c.req.param('instanceId') ?? '';
         if (!UUID_REGEX.test(instanceId)) {
@@ -313,10 +327,10 @@ export function createApp(
     const webhookSecret = telegramPlugin.getWebhookSecret(id);
 
     let authPassed = false;
-    await createWebhookAuthMiddleware({ webhookSecret })(c, async () => {
+    const authRes = await createWebhookAuthMiddleware({ webhookSecret })(c, async () => {
       authPassed = true;
     });
-    if (!authPassed) return c.res;
+    if (!authPassed) return authRes ?? c.res;
 
     const bot = telegramPlugin.getGrammyBot(id);
     if (!bot) {
@@ -698,12 +712,15 @@ export function createApp(
 
   // Protected routes
   const protectedApp = new Hono<{ Variables: AppVariables }>();
-  // Tenancy edge (wish: omni-full-multitenancy, G4). Runs BEFORE the legacy
-  // bearer auth so a tenant-class credential is recognised, given its immutable
-  // context, and wrapped in a tenant-stamped transaction for the whole chain.
+  // Tenancy edge — Phase 1 (wish: omni-full-multitenancy, G4). Runs BEFORE the
+  // legacy bearer auth so a tenant-class credential is recognised, given its
+  // immutable context, and checked against route ownership. Does NOT open the
+  // request-scoped DB transaction yet so `budgetMiddleware` below can commit
+  // its <1ms reservation and release BOTH the pooled connection and the
+  // `tenant_key_lineage` row lock before the handler transaction starts.
   // A credential the auth plane does not know falls straight through and the
   // legacy path below behaves exactly as it did pre-G4.
-  protectedApp.use('*', tenancyMiddleware);
+  protectedApp.use('*', tenancyAuthMiddleware);
   protectedApp.use('*', authMiddleware);
   // Config-mutation audit (#1152). Right after auth so denied attempts are recorded too.
   protectedApp.use('*', configAuditMiddleware);
@@ -720,6 +737,16 @@ export function createApp(
   protectedApp.use('*', scopeEnforcerMiddleware);
   protectedApp.use('*', outputRedactorMiddleware);
   protectedApp.use('*', rateLimitMiddleware);
+  protectedApp.use('/messages/*', messagesRateLimitMiddleware);
+  protectedApp.use('/instances/*', instancesRateLimitMiddleware);
+  // Durable tenant budget reservation commits in its own short standalone
+  // transaction BEFORE `tenancyScopeMiddleware` opens the handler transaction,
+  // guaranteeing <= 1 pooled connection per request at any instant and zero
+  // row-lock hold across route handlers.
+  protectedApp.use('*', budgetMiddleware);
+  // Tenancy edge — Phase 2: opens the single request-scoped, tenant-stamped
+  // transaction for route handlers and services.
+  protectedApp.use('*', tenancyScopeMiddleware);
 
   // This Omni's version and the updates its owner confirms on WhatsApp (routes/v2/system.ts)
   protectedApp.use('*', async (c, next) => {

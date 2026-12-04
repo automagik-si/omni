@@ -1398,12 +1398,15 @@ describe('agent-dispatcher', () => {
 
       // Buffer a message (debounce set to 5000ms — the timer will NOT fire on its own)
       await eventBus.fire('message.received', createMessageEvent());
+      expect(agentRunner.getSenderName).not.toHaveBeenCalled();
 
       // Graceful shutdown drains pending buffers via flushAll() rather than
       // dropping them — the buffered message is delivered as a final turn.
       await cleanup();
 
-      expect(agentRunner.run).toHaveBeenCalled();
+      // B-1: IAgentProvider handles dispatch; getSenderName proves flushAll() dispatched the buffered turn
+      expect(agentRunner.getSenderName).toHaveBeenCalledTimes(1);
+      expect(agentRunner.run).not.toHaveBeenCalled();
     });
   });
 

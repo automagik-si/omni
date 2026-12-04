@@ -513,10 +513,15 @@ scopes and expiry; it never reaches the browser. Delete that file to
 disconnect; revoke the key in Omni to cut it off from the server side.
 
 Without an Omni, the Connect step can run one on this computer (`omni install --sandbox`). It
-installs the newest Omni release that meets the minimum, read from npm's `latest` tag (else
-`next`) as one exact version that the step shows before anything runs; offline, the plugin's
-own version. A sandboxed Omni below the minimum is offered that release, and one the Omni CLI
-runs is offered `omni update`.
+installs the newest Omni release that meets the minimum, read from Omni's signed release lane
+(`channels.json` on Omni's GitHub releases, `latest` else `next`; see `omni-lane/README.md` in
+the Omni repo) as one exact version that the step shows before anything runs; offline, the
+plugin's own version. That release's own package (`automagik-omni-<v>.tgz`) is downloaded into
+the sandbox's `releases/` folder and checked against the lane's sha256 before its CLI runs
+(`bun x --bun --package <file> omni install --sandbox --package <file>`), so `@automagik/omni`
+does not come from npm. Only when the lane cannot be read, or does not list the release, does
+it fall back to npm's dist-tags and `bun x @automagik/omni@<v>`, as before. A sandboxed Omni
+below the minimum is offered that release, and one the Omni CLI runs is offered `omni update`.
 
 A profile can still name an Omni the older way: `omni.url` (the API, without `/api/v2`) in
 this row's config, or on the team's `omni-ui` row where it lived before this plugin, and the

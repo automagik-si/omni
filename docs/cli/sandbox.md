@@ -20,6 +20,13 @@ sandbox, whether the CLI or the Automagik app installed it. Ports are picked onc
 the CLI that installed it. Running a newer CLI's `omni install --sandbox` moves
 it to that version, keeping data, ports and the API key.
 
+The runtime installs that version from its own release package
+(`automagik-omni-<version>.tgz`), downloaded from Omni's GitHub release into
+`<home>/releases/` and checked against the sha256 in the signed release lane
+(`omni-lane/README.md`), not from the npm registry. A version the lane does not
+list (a release from before it) still comes from npm, as before. `--package
+<spec>` overrides both.
+
 ## Who runs the supervisor
 
 With `--at-login`, the launchd agent or `systemd --user` unit does, at every
@@ -140,8 +147,10 @@ else as a pointer to `<home>/logs/update.log`. No text from the log itself is se
 result written after the update started (none yet, a log cut short or too large to read, or an
 update recorded by an older Omni), the message stays the plain one.
 
-The update only takes a version npm publishes on the sandbox's channel (`latest`, or `next` for a
-prerelease), and only one update runs at a time.
+The update only takes the version the sandbox's channel names now (`latest`, or `next` for a
+prerelease) on Omni's signed release lane, else on npm when the lane cannot be read or names no release yet, and only one
+update runs at a time. The new version's CLI runs from its verified release package
+(`bun x --bun --package <home>/releases/automagik-omni-<version>.tgz omni install --sandbox …`).
 
 ## External system service (Linux)
 
@@ -267,8 +276,8 @@ the API gets:
 
 - `SENTRY_DSN=""`: no crash reports or traces (without it, the API reports to Omni's own
   Sentry project);
-- `OMNI_UPDATE_CHECK=false` and no `OMNI_UPDATE_COMMAND`: the npm registry is never read and
-  updates from the app are off;
+- `OMNI_UPDATE_CHECK=false` and no `OMNI_UPDATE_COMMAND`: neither the release lane nor the npm
+  registry is read, and updates from the app are off;
 - `OMNI_PLUGIN_LANE=off`: no plugin lane is read.
 
 The app also starts the supervisor itself with `OMNI_TELEMETRY=false` and
@@ -320,9 +329,10 @@ other platforms too.
 
 - macOS or Linux (WSL included). On Linux, `--at-login` needs the systemd user manager.
 - `bun`, since the CLI itself runs on it.
-- Network on the first install: bun fetches `@automagik/omni` (and `pgserve`
-  off the autopg platforms) into `<home>/runtime`, and nats-server comes from
-  its GitHub release. Postgres comes from autopg's GitHub release (see
+- Network on the first install: the release package comes from Omni's GitHub
+  release, bun installs it (and `pgserve` off the autopg platforms) into
+  `<home>/runtime` with its third-party dependencies from the npm registry, and
+  nats-server comes from its GitHub release. Postgres comes from autopg's GitHub release (see
   Postgres), or else pgserve fetches it into `<home>/pgserve`.
 
 ## Relation to omnid

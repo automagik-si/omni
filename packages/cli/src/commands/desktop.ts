@@ -81,7 +81,7 @@ export function desktopTarget(platform: NodeJS.Platform, arch: string, procVersi
   if (platform === 'win32') {
     return {
       supported: false,
-      reason: 'Windows itself is not supported. Run `npx @automagik/omni desktop` inside WSL.',
+      reason: 'Windows itself is not supported. Inside WSL, install the Omni CLI and run `omni desktop`.',
     };
   }
   return { supported: false, reason: `There is no Automagik desktop build for ${platform}.` };

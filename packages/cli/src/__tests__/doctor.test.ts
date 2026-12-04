@@ -835,8 +835,8 @@ Module: pm2-logrotate
     expect(check?.detail).toContain('whatsapp-prod');
     expect(check?.detail).toContain('telegram-prod');
     expect(check?.detail).toContain('omni trust handshake');
-    // Operator's escape hatch is mentioned so they know they're not stuck.
-    expect(check?.detail).toContain('unlock-only PATCH');
+    // Bearer-only unlock bypass is closed; warning must not claim it still works.
+    expect(check?.detail).not.toContain('unlock-only PATCH');
   });
 
   test('cli-signing-key-for-locked-instances WARN truncates list at 3 with "+N more" suffix', async () => {

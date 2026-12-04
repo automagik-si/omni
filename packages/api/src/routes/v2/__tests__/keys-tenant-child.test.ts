@@ -290,4 +290,23 @@ describe('ceilings are enforced at the route as well as in the transaction', () 
     expect(response.status).toBe(403);
     expect(childCalls).toHaveLength(0);
   });
+
+  test('tenant caller forwards budget in delegated child key request (omni-F2)', async () => {
+    const { post, childCalls } = mount({ authContext: tenantContext() });
+    const response = await post({ name: 'budgeted', scopes: ['messages:read'], budget: 50 });
+
+    expect(response.status).toBe(201);
+    expect(childCalls).toHaveLength(1);
+    expect(onlyCall(childCalls).request.budget).toBe(50);
+  });
+
+  test('legacy caller sending budget fails closed with 400 (omni-F2)', async () => {
+    const { post, legacyCalls } = mount();
+    const response = await post({ name: 'legacy-budget', scopes: ['messages:read'], budget: 50 });
+
+    expect(response.status).toBe(400);
+    expect(legacyCalls).toHaveLength(0);
+    const body = (await response.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('VALIDATION_ERROR');
+  });
 });

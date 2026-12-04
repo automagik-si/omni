@@ -141,6 +141,7 @@ function harness(): Harness {
     sendMessage: async (instanceId: string, msg: { to: string }) => {
       sideEffectScopes.push(currentTenantScope()?.tenantId ?? null);
       sent.push({ instanceId, to: msg.to });
+      return { success: true, timestamp: Date.now() };
     },
   };
 

@@ -11,6 +11,7 @@ import {
   FixedScheduleSchema,
   FollowUpSequenceConfigSchema,
   NotFoundError,
+  ValidationError,
   createLogger,
 } from '@omni/core';
 import type { Database, GupshupHandoffOptions, ZenviaHandoffRouting } from '@omni/db';
@@ -23,6 +24,7 @@ import { runOutsideProducerScope } from '../../lib/producer-scope';
 import { readSignedHostScopeContext } from '../../lib/signed-host-scope-context';
 import { applyWhatsAppBusinessConnectionOptions } from '../../lib/whatsapp-business-connection';
 import { filterByInstanceAccess, requireInstanceAccess } from '../../middleware/auth';
+import { safeErrorMessage } from '../../middleware/error';
 import { invalidateProviderCacheForInstance } from '../../plugins/agent-dispatcher';
 import { getQrCode } from '../../plugins/qr-store';
 import {
@@ -33,6 +35,8 @@ import {
   SelfHistorySchema,
   SelfMessagesSchema,
   SelfReceiptSchema,
+  ZENVIA_CONNECTOR_ENVS,
+  ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES,
   ZENVIA_HANDOFF_SOLUTIONS,
   ZenviaHandoffRoutingSchema,
 } from '../../schemas/openapi/instances';
@@ -41,6 +45,7 @@ import { PairingRequestConsumedError, PairingRequestExpiredError } from '../../s
 import { syncLockedAgentKey } from '../../services/agent-key-bindings';
 import { AgentReplayService } from '../../services/agent-replay';
 import { ApiKeyService } from '../../services/api-keys';
+import { decodeIdentityCursor } from '../../services/persons';
 import {
   readOwnedChats,
   readOwnedHistory,
@@ -54,6 +59,7 @@ import type { AppVariables } from '../../types';
 const log = createLogger('api:instances');
 
 type ZenviaHandoffSolution = (typeof ZENVIA_HANDOFF_SOLUTIONS)[number];
+type ZenviaConnectorEnv = (typeof ZENVIA_CONNECTOR_ENVS)[number];
 
 const instancesRoutes = new Hono<{ Variables: AppVariables }>();
 
@@ -269,21 +275,62 @@ const createInstanceSchema = z.object({
     .string()
     .optional()
     .nullable()
-    .describe('Zenvia Sales API key (not the same token as zenviaApiToken)'),
+    .describe(
+      'Zenvia Sales API key (not the same token as zenviaApiToken). Without it a handoff transfers through the Conversations API',
+    ),
   zenviaHandoffGroupId: z
     .string()
     .optional()
     .nullable()
-    .describe('Sales group dedicated to the chatbot; handoffs transfer the prospect to it'),
+    .describe('Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it'),
   zenviaHandoffUserId: z
     .string()
     .optional()
     .nullable()
-    .describe('Optional agent inside the handoff group the prospect is transferred to'),
+    .describe('Optional agent inside the handoff group the conversation is transferred to'),
   zenviaHandoffRouting: ZenviaHandoffRoutingSchema.optional()
     .nullable()
     .describe(
-      'Routes a handoff to a Sales group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). Read by the plugin at connect: restart the instance after changing it. null clears it',
+      'Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). Read by the plugin at connect: restart the instance after changing it. null clears it',
+    ),
+  zenviaConnectorSlug: z
+    .string()
+    .max(128)
+    .optional()
+    .nullable()
+    .describe(
+      'Zenvia NLU Agent Connector account slug. Setting it runs the instance as a live chat behind a Zenvia NLU bot instead of the Channels API',
+    ),
+  zenviaConnectorIntegrationId: z
+    .string()
+    .max(128)
+    .optional()
+    .nullable()
+    .describe('Zenvia NLU live chat integration id (live chat mode)'),
+  zenviaConnectorAccessToken: z
+    .string()
+    .optional()
+    .nullable()
+    .describe('Zenvia NLU live chat integration access token (live chat mode)'),
+  zenviaConnectorAccessKey: z
+    .string()
+    .optional()
+    .nullable()
+    .describe('Zenvia NLU live chat integration access key, the JWT signing key (live chat mode)'),
+  zenviaConnectorEnv: z
+    .enum(ZENVIA_CONNECTOR_ENVS)
+    .optional()
+    .nullable()
+    .describe('Zenvia NLU webhook environment the live chat answers on (sent as ?env=)'),
+  zenviaConnectorReopenExpirationMinutes: z
+    .number()
+    .int()
+    .min(1)
+    .max(ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES)
+    .optional()
+    .nullable()
+    .describe(
+      'Minutes a REOPEN_CONVERSATION stays valid; setting it lets a send to a closed live chat reopen it (live chat mode)',
     ),
   ascFlowBaseUrl: z
     .string()
@@ -622,6 +669,8 @@ const SENSITIVE_INSTANCE_FIELDS = [
   'ascFlowChave',
   'zenviaApiToken',
   'zenviaSalesApiKey',
+  'zenviaConnectorAccessToken',
+  'zenviaConnectorAccessKey',
 ] as const;
 
 /**
@@ -781,6 +830,13 @@ type InstanceConnectionOptionsInput = {
   zenviaHandoffGroupId?: string | null;
   zenviaHandoffUserId?: string | null;
   zenviaHandoffRouting?: ZenviaHandoffRouting | null;
+  zenviaConnectorSlug?: string | null;
+  zenviaConnectorIntegrationId?: string | null;
+  zenviaConnectorAccessToken?: string | null;
+  zenviaConnectorAccessKey?: string | null;
+  zenviaConnectorEnv?: ZenviaConnectorEnv | null;
+  zenviaConnectorReopenExpirationMinutes?: number | null;
+  name?: string | null;
   metaAccessToken?: string | null;
   metaPhoneNumberId?: string | null;
   metaWabaId?: string | null;
@@ -872,12 +928,17 @@ function applyAscConnectionOptions(
     ascToken?: string | null;
     ascOriginador?: string | null;
     webhookVerifyToken?: string | null;
+    profileMetadata?: Record<string, unknown> | null;
   },
 ): void {
   if (input.ascBaseUrl) options.ascBaseUrl = input.ascBaseUrl;
   if (input.ascToken) options.ascToken = input.ascToken;
   if (input.ascOriginador) options.ascOriginador = input.ascOriginador;
   if (input.webhookVerifyToken) options.webhookVerifyToken = input.webhookVerifyToken;
+  // Opt-in strict webhook token (reject tokenless POSTs). Lives in
+  // profileMetadata (the Slack/harness precedent; generic jsonb, no
+  // migration). Absent = legacy mode, so existing instances keep receiving.
+  if (input.profileMetadata?.ascWebhookStrictToken === true) options.webhookStrictToken = true;
 }
 
 function applyZenviaConnectionOptions(
@@ -890,6 +951,13 @@ function applyZenviaConnectionOptions(
     zenviaHandoffGroupId?: string | null;
     zenviaHandoffUserId?: string | null;
     zenviaHandoffRouting?: ZenviaHandoffRouting | null;
+    zenviaConnectorSlug?: string | null;
+    zenviaConnectorIntegrationId?: string | null;
+    zenviaConnectorAccessToken?: string | null;
+    zenviaConnectorAccessKey?: string | null;
+    zenviaConnectorEnv?: string | null;
+    zenviaConnectorReopenExpirationMinutes?: number | null;
+    name?: string | null;
     webhookVerifyToken?: string | null;
   },
 ): void {
@@ -900,7 +968,31 @@ function applyZenviaConnectionOptions(
   if (input.zenviaHandoffGroupId) options.zenviaHandoffGroupId = input.zenviaHandoffGroupId;
   if (input.zenviaHandoffUserId) options.zenviaHandoffUserId = input.zenviaHandoffUserId;
   if (input.zenviaHandoffRouting) options.zenviaHandoffRouting = input.zenviaHandoffRouting;
+  applyZenviaConnectorOptions(options, input);
   if (input.webhookVerifyToken) options.webhookVerifyToken = input.webhookVerifyToken;
+}
+
+function applyZenviaConnectorOptions(
+  options: Record<string, unknown>,
+  input: {
+    zenviaConnectorSlug?: string | null;
+    zenviaConnectorIntegrationId?: string | null;
+    zenviaConnectorAccessToken?: string | null;
+    zenviaConnectorAccessKey?: string | null;
+    zenviaConnectorEnv?: string | null;
+    zenviaConnectorReopenExpirationMinutes?: number | null;
+    name?: string | null;
+  },
+): void {
+  if (input.zenviaConnectorSlug) options.zenviaConnectorSlug = input.zenviaConnectorSlug;
+  if (input.zenviaConnectorIntegrationId) options.zenviaConnectorIntegrationId = input.zenviaConnectorIntegrationId;
+  if (input.zenviaConnectorAccessToken) options.zenviaConnectorAccessToken = input.zenviaConnectorAccessToken;
+  if (input.zenviaConnectorAccessKey) options.zenviaConnectorAccessKey = input.zenviaConnectorAccessKey;
+  if (input.zenviaConnectorEnv) options.zenviaConnectorEnv = input.zenviaConnectorEnv;
+  if (input.zenviaConnectorReopenExpirationMinutes != null) {
+    options.zenviaConnectorReopenExpirationMinutes = input.zenviaConnectorReopenExpirationMinutes;
+  }
+  if (input.zenviaConnectorSlug && input.name) options.zenviaConnectorAgentName = input.name;
 }
 
 function applyAscFlowConnectionOptions(
@@ -1320,6 +1412,13 @@ instancesRoutes.post('/', zValidator('json', createInstanceSchema), async (c) =>
     zenviaHandoffGroupId: instance.zenviaHandoffGroupId,
     zenviaHandoffUserId: instance.zenviaHandoffUserId,
     zenviaHandoffRouting: instance.zenviaHandoffRouting,
+    zenviaConnectorSlug: instance.zenviaConnectorSlug,
+    zenviaConnectorIntegrationId: instance.zenviaConnectorIntegrationId,
+    zenviaConnectorAccessToken: instance.zenviaConnectorAccessToken,
+    zenviaConnectorAccessKey: instance.zenviaConnectorAccessKey,
+    zenviaConnectorEnv: instance.zenviaConnectorEnv,
+    zenviaConnectorReopenExpirationMinutes: instance.zenviaConnectorReopenExpirationMinutes,
+    name: instance.name,
     // No meta* threading here: createInstanceSchema carries no Meta fields, so
     // a whatsapp-business row is never credentialed at create — credentials
     // arrive via the whatsapp-cloud connect/OAuth route.
@@ -1883,18 +1982,42 @@ const connectInstanceSchema = z.object({
     .enum(ZENVIA_HANDOFF_SOLUTIONS)
     .optional()
     .describe('Zenvia solution a handoff routes the conversation to (conversation.solution)'),
-  zenviaSalesApiKey: z.string().optional().describe('Zenvia Sales API key (not the same token as zenviaApiToken)'),
+  zenviaSalesApiKey: z
+    .string()
+    .optional()
+    .describe(
+      'Zenvia Sales API key (not the same token as zenviaApiToken). Without it a handoff transfers through the Conversations API',
+    ),
   zenviaHandoffGroupId: z
     .string()
     .optional()
-    .describe('Sales group dedicated to the chatbot; handoffs transfer the prospect to it'),
+    .describe('Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it'),
   zenviaHandoffUserId: z
     .string()
     .optional()
-    .describe('Optional agent inside the handoff group the prospect is transferred to'),
+    .describe('Optional agent inside the handoff group the conversation is transferred to'),
   zenviaHandoffRouting: ZenviaHandoffRoutingSchema.optional().describe(
-    'Routes a handoff to a Sales group by the value of one handoffFields key (see POST /instances)',
+    'Routes a handoff to a Zenvia group by the value of one handoffFields key (see POST /instances)',
   ),
+  zenviaConnectorSlug: z
+    .string()
+    .max(128)
+    .optional()
+    .describe('Zenvia NLU Agent Connector account slug; selects the live chat mode (see POST /instances)'),
+  zenviaConnectorIntegrationId: z.string().max(128).optional().describe('Zenvia NLU live chat integration id'),
+  zenviaConnectorAccessToken: z.string().optional().describe('Zenvia NLU live chat integration access token'),
+  zenviaConnectorAccessKey: z.string().optional().describe('Zenvia NLU live chat integration access key'),
+  zenviaConnectorEnv: z
+    .enum(ZENVIA_CONNECTOR_ENVS)
+    .optional()
+    .describe('Zenvia NLU webhook environment the live chat answers on (sent as ?env=)'),
+  zenviaConnectorReopenExpirationMinutes: z
+    .number()
+    .int()
+    .min(1)
+    .max(ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES)
+    .optional()
+    .describe('Minutes a REOPEN_CONVERSATION stays valid; turns reopening on (see POST /instances)'),
   webhookVerifyToken: z
     .string()
     .min(1)
@@ -1960,6 +2083,7 @@ function mergeZenviaFields(
     | 'zenviaHandoffGroupId'
     | 'zenviaHandoffUserId'
     | 'zenviaHandoffRouting'
+    | ZenviaConnectorField
   >,
   body: Pick<
     ConnectInstanceBody,
@@ -1971,6 +2095,7 @@ function mergeZenviaFields(
     | 'zenviaHandoffGroupId'
     | 'zenviaHandoffUserId'
     | 'zenviaHandoffRouting'
+    | ZenviaConnectorField
   >,
 ) {
   return {
@@ -1984,12 +2109,41 @@ function mergeZenviaFields(
   };
 }
 
+const ZENVIA_CONNECTOR_FIELDS = [
+  'zenviaConnectorSlug',
+  'zenviaConnectorIntegrationId',
+  'zenviaConnectorAccessToken',
+  'zenviaConnectorAccessKey',
+  'zenviaConnectorEnv',
+  'zenviaConnectorReopenExpirationMinutes',
+] as const;
+type ZenviaConnectorField = (typeof ZENVIA_CONNECTOR_FIELDS)[number];
+
+function mergeZenviaConnectorFields(
+  instance: Pick<InstanceRecord, ZenviaConnectorField>,
+  body: Pick<ConnectInstanceBody, ZenviaConnectorField>,
+) {
+  return {
+    zenviaConnectorSlug: body.zenviaConnectorSlug ?? instance.zenviaConnectorSlug,
+    zenviaConnectorIntegrationId: body.zenviaConnectorIntegrationId ?? instance.zenviaConnectorIntegrationId,
+    zenviaConnectorAccessToken: body.zenviaConnectorAccessToken ?? instance.zenviaConnectorAccessToken,
+    zenviaConnectorAccessKey: body.zenviaConnectorAccessKey ?? instance.zenviaConnectorAccessKey,
+    zenviaConnectorEnv: body.zenviaConnectorEnv ?? instance.zenviaConnectorEnv,
+    zenviaConnectorReopenExpirationMinutes:
+      body.zenviaConnectorReopenExpirationMinutes ?? instance.zenviaConnectorReopenExpirationMinutes,
+  };
+}
+
 function zenviaConnectPersistFields(
   instance: Parameters<typeof mergeZenviaFields>[0],
   body: Parameters<typeof mergeZenviaFields>[1] & Pick<ConnectInstanceBody, 'webhookVerifyToken'>,
 ): Record<string, unknown> {
+  const suppliedConnector = Object.fromEntries(
+    ZENVIA_CONNECTOR_FIELDS.filter((field) => body[field] !== undefined).map((field) => [field, body[field]]),
+  );
   return {
     ...mergeZenviaFields(instance, body),
+    ...suppliedConnector,
     ...(body.webhookVerifyToken ? { webhookVerifyToken: body.webhookVerifyToken } : {}),
   };
 }
@@ -2041,6 +2195,8 @@ function buildConnectConnectionOptions(
     ascToken: body.ascToken ?? instance.ascToken,
     ascOriginador: body.ascOriginador ?? instance.ascOriginador,
     ...mergeZenviaFields(instance, body),
+    ...mergeZenviaConnectorFields(instance, body),
+    name: instance.name,
     metaAccessToken: instance.metaAccessToken,
     metaPhoneNumberId: instance.metaPhoneNumberId,
     metaWabaId: instance.metaWabaId,
@@ -2866,13 +3022,308 @@ async function enrichContactNames(
   }
 }
 
+/**
+ * Pagination cursors for `GET /instances/:id/contacts` and `/groups` (omni-F7).
+ *
+ * Every cursor the API emits names the source that produced it, and a
+ * continuation is served from that source only — never re-chosen from whatever
+ * the plugin answers now — so a cursor the API issued is never refused because
+ * the plugin went empty or came back between pages:
+ *   - `plugin`: offset into the plugin's full contact (or group) list;
+ *   - `discord`: provider-side paging, the last Discord user id already served
+ *     (`after`), bound to the guild it walks;
+ *   - `identities`: the `platform_identities` fallback (see `decodeIdentityCursor`;
+ *     bare ISO datetimes, the format emitted before, stay accepted).
+ * All cursors are opaque base64url JSON except the legacy ISO form.
+ */
+const pluginCursorSchema = z.object({ src: z.literal('plugin'), offset: z.number().int().nonnegative() });
+const discordCursorSchema = z.object({
+  src: z.literal('discord'),
+  guildId: z.string().min(1),
+  after: z.string().regex(/^\d{1,20}$/),
+});
+
+type ContactsCursor =
+  | { src: 'plugin'; offset: number }
+  | { src: 'discord'; guildId: string; after: string }
+  | { src: 'identities'; raw: string };
+
+const INVALID_CURSOR_BODY = { error: { code: 'INVALID_CURSOR', message: 'Invalid pagination cursor' } } as const;
+
+function normalizeCursor(cursor: string | undefined): string | undefined {
+  return cursor === '' ? undefined : cursor;
+}
+
+function encodeCursorJson(value: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(value)).toString('base64url');
+}
+
+function decodeCursorJson(raw: string): unknown {
+  try {
+    return JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+function encodePluginCursor(offset: number): string {
+  return encodeCursorJson({ src: 'plugin', offset });
+}
+
+function decodePluginCursor(raw: string): number | null {
+  const parsed = pluginCursorSchema.safeParse(decodeCursorJson(raw));
+  return parsed.success ? parsed.data.offset : null;
+}
+
+function decodeContactsCursor(raw: string): ContactsCursor | null {
+  const json = decodeCursorJson(raw);
+  const plugin = pluginCursorSchema.safeParse(json);
+  if (plugin.success) return plugin.data;
+  const discord = discordCursorSchema.safeParse(json);
+  if (discord.success) return discord.data;
+  if (decodeIdentityCursor(raw)) return { src: 'identities', raw };
+  return null;
+}
+
+type PluginContact = {
+  platformUserId: string;
+  name?: string;
+  phone?: string;
+  profilePicUrl?: string;
+  isGroup: boolean;
+  isBusiness?: boolean;
+  metadata?: Record<string, unknown>;
+};
+
+type FetchContactsFn = (
+  instanceId: string,
+  options: Record<string, unknown>,
+) => Promise<{ totalFetched: number; contacts: PluginContact[] }>;
+
+type ContactFilters = { search?: string; excludeGroups?: boolean };
+
+function contactMatches(contact: PluginContact, filters: ContactFilters): boolean {
+  if (filters.excludeGroups && contact.isGroup) return false;
+  if (filters.search) {
+    const q = filters.search.toLowerCase();
+    return (
+      !!contact.name?.toLowerCase().includes(q) ||
+      !!contact.phone?.includes(q) ||
+      contact.platformUserId.toLowerCase().includes(q)
+    );
+  }
+  return true;
+}
+
+function toContactItem(contact: PluginContact) {
+  return {
+    platformUserId: contact.platformUserId,
+    displayName: contact.name,
+    phone: contact.phone,
+    avatarUrl: contact.profilePicUrl,
+    isGroup: contact.isGroup,
+    isBusiness: contact.isBusiness,
+    platformMetadata: contact.metadata,
+  };
+}
+
+function pageContactsByOffset(contacts: PluginContact[], options: ContactFilters & { limit: number; offset: number }) {
+  const filtered = contacts.filter((contact) => contactMatches(contact, options));
+  const page = filtered.slice(options.offset, options.offset + options.limit);
+  const nextOffset = options.offset + page.length;
+  const hasMore = nextOffset < filtered.length;
+  return { page, totalMatched: filtered.length, hasMore, cursor: hasMore ? encodePluginCursor(nextOffset) : undefined };
+}
+
+/** Discord's per-request maximum for `GET /guilds/{id}/members`. */
+const DISCORD_MEMBERS_PAGE_MAX = 1000;
+/**
+ * Provider pages one request may scan while filling a filtered page (search /
+ * excludeGroups). Past this the response carries what matched so far and a
+ * cursor at the last scanned member, so a sparse search over a huge guild costs
+ * bounded work per request instead of walking the whole guild.
+ */
+const DISCORD_MAX_PAGES_PER_REQUEST = 10;
+
+/**
+ * Page a Discord guild on the provider: members in ascending user-id order,
+ * starting after `after`, until `limit` matches plus one look-ahead match (for an
+ * exact `hasMore`), the end of the guild, or the per-request scan budget.
+ */
+async function pageDiscordContacts(
+  fetchContacts: FetchContactsFn,
+  instanceId: string,
+  options: ContactFilters & { guildId: string; after: string; limit: number },
+) {
+  const filtered = !!options.search || !!options.excludeGroups;
+  const page: PluginContact[] = [];
+  let scannedAfter = options.after;
+  let totalFetched = 0;
+  let providerPages = 0;
+
+  for (;;) {
+    const want = filtered
+      ? DISCORD_MEMBERS_PAGE_MAX
+      : Math.min(DISCORD_MEMBERS_PAGE_MAX, options.limit + 1 - page.length);
+    const result = await fetchContacts(instanceId, { guildId: options.guildId, limit: want, after: scannedAfter });
+    providerPages += 1;
+    totalFetched += result.contacts.length;
+
+    for (const contact of result.contacts) {
+      if (!contactMatches(contact, options)) {
+        scannedAfter = contact.platformUserId;
+        continue;
+      }
+      if (page.length === options.limit) {
+        // Look-ahead match found: more pages exist; resume after the last served member.
+        const last = page[page.length - 1] as PluginContact;
+        return { page, totalFetched, hasMore: true, after: last.platformUserId, firstPageEmpty: false };
+      }
+      page.push(contact);
+      scannedAfter = contact.platformUserId;
+    }
+
+    const exhausted = result.contacts.length < want;
+    if (exhausted) {
+      return {
+        page,
+        totalFetched,
+        hasMore: false,
+        after: undefined,
+        firstPageEmpty: providerPages === 1 && result.contacts.length === 0,
+      };
+    }
+    if (providerPages >= DISCORD_MAX_PAGES_PER_REQUEST) {
+      // Scan budget spent: hand back what matched and resume after the last scanned member.
+      return { page, totalFetched, hasMore: true, after: scannedAfter, firstPageEmpty: false };
+    }
+  }
+}
+
+/**
+ * Decode a contacts cursor and check it belongs to this request: a continuation
+ * is bound to the source (and, for Discord, the guild) that issued it.
+ */
+function resolveContactsCursor(
+  cursor: string | undefined,
+  channel: string,
+  guildId: string | undefined,
+): { ok: true; cursor: ContactsCursor | null } | { ok: false } {
+  const normalized = normalizeCursor(cursor);
+  if (normalized === undefined) return { ok: true, cursor: null };
+  const parsed = decodeContactsCursor(normalized);
+  if (!parsed) return { ok: false };
+  if (parsed.src === 'discord' && (channel !== 'discord' || parsed.guildId !== guildId)) return { ok: false };
+  if (parsed.src === 'plugin' && channel === 'discord') return { ok: false };
+  return { ok: true, cursor: parsed };
+}
+
+type ContactsPageRequest = ContactFilters & {
+  instanceId: string;
+  channel: string;
+  fetchContacts: FetchContactsFn;
+  services: Services;
+  cursor: ContactsCursor | null;
+  guildId: string | undefined;
+  limit: number;
+};
+
+async function identitiesContactsPage(request: ContactsPageRequest, identityCursor: string | undefined) {
+  const result = await request.services.persons.listIdentitiesByInstance(request.instanceId, {
+    limit: request.limit,
+    cursor: identityCursor,
+  });
+  return {
+    items: result.items.map((identity) => ({
+      platformUserId: identity.platformUserId,
+      displayName: identity.platformUsername,
+      phone: identity.platformUserId.includes('@s.whatsapp.net') ? identity.platformUserId.split('@')[0] : undefined,
+      avatarUrl: identity.profilePicUrl,
+      isGroup: identity.platformUserId.includes('@g.us'),
+      isBusiness: undefined,
+      platformMetadata: identity.profileData as Record<string, unknown> | undefined,
+    })),
+    meta: {
+      totalFetched: result.items.length,
+      hasMore: result.hasMore,
+      cursor: result.hasMore ? result.cursor : undefined,
+    },
+  };
+}
+
+async function discordContactsPage(request: ContactsPageRequest, guildId: string) {
+  const paged = await pageDiscordContacts(request.fetchContacts, request.instanceId, {
+    guildId,
+    after: request.cursor?.src === 'discord' ? request.cursor.after : '0',
+    limit: request.limit,
+    search: request.search,
+    excludeGroups: request.excludeGroups,
+  });
+  // First page of an empty guild: fall back to stored identities, as before.
+  if (!request.cursor && paged.firstPageEmpty) {
+    return identitiesContactsPage(request, undefined);
+  }
+  await enrichContactNames(paged.page, request.services, request.instanceId);
+  return {
+    items: paged.page.map(toContactItem),
+    meta: {
+      totalFetched: paged.totalFetched,
+      hasMore: paged.hasMore,
+      cursor:
+        paged.hasMore && paged.after ? encodeCursorJson({ src: 'discord', guildId, after: paged.after }) : undefined,
+    },
+  };
+}
+
+async function pluginContactsPage(request: ContactsPageRequest) {
+  const result = await request.fetchContacts(request.instanceId, {});
+  // Only an uncursored request picks its source from the plugin's answer; a
+  // `plugin` continuation stays on the plugin even if it now returns nothing.
+  if (!request.cursor && result.contacts.length === 0) {
+    return identitiesContactsPage(request, undefined);
+  }
+
+  // Enrich contacts that have no name from platform_identities (GH #307)
+  await enrichContactNames(result.contacts, request.services, request.instanceId);
+
+  const paged = pageContactsByOffset(result.contacts, {
+    limit: request.limit,
+    offset: request.cursor?.src === 'plugin' ? request.cursor.offset : 0,
+    search: request.search,
+    excludeGroups: request.excludeGroups,
+  });
+  return {
+    items: paged.page.map(toContactItem),
+    meta: {
+      totalFetched: result.totalFetched,
+      totalMatched: paged.totalMatched,
+      hasMore: paged.hasMore,
+      cursor: paged.cursor,
+    },
+  };
+}
+
+/** Serve one contacts page from the source the cursor names (or, uncursored, the plugin first). */
+function listContactsPage(request: ContactsPageRequest) {
+  if (request.cursor?.src === 'identities') {
+    return identitiesContactsPage(request, request.cursor.raw);
+  }
+  if (request.channel === 'discord') {
+    return discordContactsPage(request, request.guildId as string);
+  }
+  return pluginContactsPage(request);
+}
+
 // List contacts query schema
 const listContactsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(1000).default(100),
   cursor: z.string().optional(),
   guildId: z.string().optional().describe('Guild ID (required for Discord)'),
   search: z.string().optional(),
-  excludeGroups: z.coerce.boolean().optional(),
+  excludeGroups: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
 });
 
 /**
@@ -2883,7 +3334,7 @@ const listContactsQuerySchema = z.object({
  */
 instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listContactsQuerySchema), async (c) => {
   const id = c.req.param('id');
-  const { limit, guildId, search, excludeGroups } = c.req.valid('query');
+  const { limit, cursor, guildId, search, excludeGroups } = c.req.valid('query');
   const services = c.get('services');
   const channelRegistry = c.get('channelRegistry');
 
@@ -2907,104 +3358,37 @@ instancesRoutes.get('/:id/contacts', instanceAccess, zValidator('query', listCon
     );
   }
 
+  if (instance.channel === 'discord' && !guildId) {
+    return c.json({ error: { code: 'VALIDATION_ERROR', message: 'guildId is required for Discord instances' } }, 400);
+  }
+
+  const resolved = resolveContactsCursor(cursor, instance.channel, guildId);
+  if (!resolved.ok) {
+    return c.json(INVALID_CURSOR_BODY, 400);
+  }
+
   try {
-    type Contact = {
-      platformUserId: string;
-      name?: string;
-      phone?: string;
-      profilePicUrl?: string;
-      isGroup: boolean;
-      isBusiness?: boolean;
-      metadata?: Record<string, unknown>;
-    };
-
-    type FetchContactsResult = {
-      totalFetched: number;
-      contacts: Contact[];
-    };
-
-    // Build options based on channel type
-    const fetchOptions: Record<string, unknown> = {};
-    if (instance.channel === 'discord') {
-      if (!guildId) {
-        return c.json(
-          { error: { code: 'VALIDATION_ERROR', message: 'guildId is required for Discord instances' } },
-          400,
-        );
-      }
-      fetchOptions.guildId = guildId;
-      fetchOptions.limit = limit;
-    }
-
-    const result = await (
-      plugin as {
-        fetchContacts: (instanceId: string, options: Record<string, unknown>) => Promise<FetchContactsResult>;
-      }
-    ).fetchContacts(id, fetchOptions);
-
-    // If plugin returns contacts, use them
-    if (result.contacts.length > 0) {
-      // Enrich contacts that have no name from platform_identities (GH #307)
-      await enrichContactNames(result.contacts, services, id);
-
-      let filtered = result.contacts;
-
-      // Server-side search filter
-      if (search) {
-        const q = search.toLowerCase();
-        filtered = filtered.filter(
-          (c) =>
-            c.name?.toLowerCase().includes(q) || c.phone?.includes(q) || c.platformUserId.toLowerCase().includes(q),
-        );
-      }
-
-      // Exclude groups if requested
-      if (excludeGroups) {
-        filtered = filtered.filter((c) => !c.isGroup);
-      }
-
-      const contacts = filtered.slice(0, limit);
-
-      return c.json({
-        items: contacts.map((contact) => ({
-          platformUserId: contact.platformUserId,
-          displayName: contact.name,
-          phone: contact.phone,
-          avatarUrl: contact.profilePicUrl,
-          isGroup: contact.isGroup,
-          isBusiness: contact.isBusiness,
-          platformMetadata: contact.metadata,
-        })),
-        meta: {
-          totalFetched: result.totalFetched,
-          totalMatched: filtered.length,
-          hasMore: contacts.length < filtered.length,
-          cursor: undefined,
-        },
-      });
-    }
-
-    // Fallback: get contacts from stored platform identities
-    const identitiesResult = await services.persons.listIdentitiesByInstance(id, { limit });
-
-    return c.json({
-      items: identitiesResult.items.map((identity) => ({
-        platformUserId: identity.platformUserId,
-        displayName: identity.platformUsername,
-        phone: identity.platformUserId.includes('@s.whatsapp.net') ? identity.platformUserId.split('@')[0] : undefined,
-        avatarUrl: identity.profilePicUrl,
-        isGroup: identity.platformUserId.includes('@g.us'),
-        isBusiness: undefined,
-        platformMetadata: identity.profileData as Record<string, unknown> | undefined,
-      })),
-      meta: {
-        totalFetched: identitiesResult.items.length,
-        hasMore: identitiesResult.hasMore,
-        cursor: identitiesResult.cursor,
-      },
-    });
+    return c.json(
+      await listContactsPage({
+        instanceId: id,
+        channel: instance.channel,
+        fetchContacts: (plugin as unknown as { fetchContacts: FetchContactsFn }).fetchContacts.bind(plugin),
+        services,
+        cursor: resolved.cursor,
+        guildId,
+        limit,
+        search,
+        excludeGroups,
+      }),
+    );
   } catch (error) {
-    const message = `Failed to fetch contacts: ${error instanceof Error ? error.message : 'Unknown error'}`;
+    // Defense in depth: a cursor the service still refuses is the caller's error, never a 500.
+    if (error instanceof ValidationError) {
+      return c.json(INVALID_CURSOR_BODY, 400);
+    }
+    // safeErrorMessage keeps SQL and driver text out of the response; the full error goes to the log.
+    log.error('Failed to fetch contacts', { instanceId: id, error: String(error) });
+    const message = `Failed to fetch contacts: ${safeErrorMessage(error)}`;
     return c.json({ error: { code: 'CONTACTS_FETCH_FAILED', message } }, 500);
   }
 });
@@ -3023,7 +3407,17 @@ const listGroupsQuerySchema = z.object({
  */
 instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroupsQuerySchema), async (c) => {
   const id = c.req.param('id');
-  const { limit, search } = c.req.valid('query');
+  const { limit, cursor, search } = c.req.valid('query');
+  const normalizedCursor = normalizeCursor(cursor);
+  let offset = 0;
+  if (normalizedCursor !== undefined) {
+    const decoded = decodePluginCursor(normalizedCursor);
+    if (decoded === null) {
+      return c.json(INVALID_CURSOR_BODY, 400);
+    }
+    offset = decoded;
+  }
+
   const services = c.get('services');
   const channelRegistry = c.get('channelRegistry');
 
@@ -3075,8 +3469,10 @@ instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroup
       filtered = filtered.filter((g) => g.name?.toLowerCase().includes(q) || g.externalId.toLowerCase().includes(q));
     }
 
-    // Apply limit
-    const groups = filtered.slice(0, limit);
+    // Apply offset and limit
+    const groups = filtered.slice(offset, offset + limit);
+    const nextOffset = offset + groups.length;
+    const hasMore = nextOffset < filtered.length;
 
     return c.json({
       items: groups.map((group) => ({
@@ -3092,8 +3488,8 @@ instancesRoutes.get('/:id/groups', instanceAccess, zValidator('query', listGroup
       meta: {
         totalFetched: result.totalFetched,
         totalMatched: filtered.length,
-        hasMore: groups.length < filtered.length,
-        cursor: undefined, // TODO: implement pagination cursor
+        hasMore,
+        cursor: hasMore ? encodePluginCursor(nextOffset) : undefined,
       },
     });
   } catch (error) {

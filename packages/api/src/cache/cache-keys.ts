@@ -95,6 +95,8 @@ export interface CachedApiKey {
   expiresAt: Date | null;
   scopes: string[];
   instanceIds: string[] | null;
+  /** Per-key rate limit in requests per minute (null = default category/general limit). */
+  rateLimit?: number | null;
   /** Missing on older entries; reload provenance before trusting their grants. */
   createdBy?: string | null;
   profile?: string | null;

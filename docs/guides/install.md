@@ -6,7 +6,7 @@
 
 | Dependency | Check | Install |
 |-----------|-------|---------|
-| Bun | `bun --version` → `1.x` | `curl -fsSL https://bun.sh/install \| bash` |
+| Bun | `bun --version` → `1.4.4` | `curl -fsSL https://bun.sh/install \| bash -s bun-v1.4.4` (the install script installs it when Bun is missing) |
 | PM2 | `pm2 --version` → `5.x+` | `bun add -g pm2` |
 | jq | `jq --version` → `1.6+` | `apt install jq` or `brew install jq` |
 
@@ -15,10 +15,22 @@ Both must be in `$PATH`. If `which bun` or `which pm2` returns nothing, install 
 ## Install
 
 ```bash
-bun add -g @automagik/omni
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 ```
 
-**Expected:** `installed @automagik/omni@2.YYMMDD.N with binaries: - omni`
+Omni installs from its GitHub releases, not from the npm registry: the script reads the signed
+release lane (`https://github.com/automagik-si/omni/releases/download/omni-lane/channels.json`,
+see `omni-lane/README.md`), downloads the channel's `automagik-omni-<version>.tgz`, checks its
+sha256 (and its cosign signature, when cosign is on PATH or can be fetched), and runs
+`bun add -g <file>`. No npm token or `.npmrc`. For dev builds put the channel on `bash`, not on
+`curl`: `curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_CHANNEL=next bash -s -- --cli`.
+A shell opened before Bun was installed needs `export PATH="$HOME/.bun/bin:$PATH"` (or a new
+terminal) to find `omni`.
+The script runs on Bun 1.4.4 and will not replace a newer Bun: with a newer one installed it stops
+with `Refusing to downgrade Bun`. Install 1.4.4 as above, or consent to the replacement with
+`curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_ALLOW_BUN_DOWNGRADE=1 bash -s -- --cli`.
+
+**Expected:** `✓  omni 2.YYMMDD.N installed (channel: latest)`
 
 **Verify:**
 ```bash
@@ -180,9 +192,13 @@ Under the hood these run `pm2 start|stop|restart` against processes named `omni-
 
 ```bash
 omni update
-# or manually:
-bun add -g @automagik/omni@latest && omni restart
+# or manually, the same verified path:
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli && omni restart
 ```
+
+`omni update` reads the channel's version from the signed release lane, downloads that release's
+package, checks its sha256 and installs it; it never moves back on the same channel. When the lane
+cannot be read, or names no release on the channel yet, it asks the npm registry, as before.
 
 ## Uninstall
 
@@ -211,12 +227,13 @@ rm -rf ~/.omni
 
 ### `omni install` says "Server bundle not found"
 
-The npm package didn't include the server bundle. Fix:
+The installed package has no server bundle (the compiled binary from a release, or a
+partial install, carries only the CLI). Reinstall the release package:
 ```bash
 bun remove -g @automagik/omni
-bun add -g @automagik/omni@latest
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 ls ~/.bun/install/global/node_modules/@automagik/omni/dist/server/index.js
-# Must exist. If not, the publish was broken.
+# Must exist. If not, the release package was broken: report it.
 ```
 
 ### Health check fails after install
@@ -300,11 +317,13 @@ A binary installed this way has no `~/.omni/nats-server.pin` marker, so the next
 ## One-Liner (Full Setup from Zero)
 
 ```bash
-curl -fsSL https://bun.sh/install | bash \
+curl -fsSL https://bun.sh/install | bash -s bun-v1.4.4 \
   && export PATH="$HOME/.bun/bin:$PATH" \
-  && bun add -g pm2 @automagik/omni \
-  && omni install --non-interactive
+  && bun add -g pm2 \
+  && curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
 ```
+
+The install script runs `omni install --non-interactive` itself.
 
 Requires: Linux or macOS, x64 or arm64, internet access.
 

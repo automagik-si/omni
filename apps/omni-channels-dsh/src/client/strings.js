@@ -300,6 +300,7 @@ export const STRINGS = {
   'Where does your Omni live?': '你的 Omni 在哪里？',
   'Looking for Omnis on this computer…': '正在查找这台电脑上的 Omni…',
   'Getting Bun (checked against its published checksum)…': '正在获取 Bun（已对照其公布的校验和检查）…',
+  'Getting Omni (checked against its signed release)…': '正在获取 Omni（已对照其签名发布检查）…',
   'Opening a terminal…': '正在打开终端…',
   'Running… This closes on its own when it finishes.': '正在运行… 完成后会自动关闭。',
   'The command is ready. Press Enter to run it, or edit it first.': '命令已就绪。按回车运行，或先编辑它。',

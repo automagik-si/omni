@@ -13,6 +13,8 @@
  *   <home>/runtime/            @automagik/omni (+ pgserve off the autopg platforms), installed with bun
  *   <home>/autopg/<version>/   autopg's pinned release, where it has a build (autopg-runtime.ts)
  *   <home>/cache/              bun's package cache for that install
+ *   <home>/releases/           Omni's own package (automagik-omni-<v>.tgz) from its GitHub release,
+ *                              checked against the signed release lane (release-assets.ts)
  *   <home>/bin/nats-server     its own NATS binary (nats-server.pin: the release it was verified as)
  *   <home>/data/{pg,nats,media,packages}
  *   <home>/pgserve/            autopg/pgserve's config dir and Postgres binaries
@@ -84,6 +86,7 @@ import {
 import { quoteSystemdArg } from './install-helpers.js';
 import { type NatsInstall, installNatsBinary } from './nats-install.js';
 import { buildNatsServerArgs } from './nats-server-args.js';
+import { ReleasePackageError, ensureReleasePackage, pruneReleasePackages } from './release-assets.js';
 import { generateApiKey } from './utils/keys.js';
 import { VERSION } from './version.js';
 
@@ -118,6 +121,8 @@ export interface SandboxLayout {
   configPath: string;
   runtimeDir: string;
   cacheDir: string;
+  /** Omni's verified release packages, one per version the runtime installs. */
+  releasesDir: string;
   natsBinary: string;
   dataDir: string;
   pgDataDir: string;
@@ -153,6 +158,7 @@ export function sandboxLayout(home: string): SandboxLayout {
     configPath: join(home, 'config', 'config.json'),
     runtimeDir: join(home, 'runtime'),
     cacheDir: join(home, 'cache'),
+    releasesDir: join(home, 'releases'),
     natsBinary: join(home, 'bin', 'nats-server'),
     dataDir,
     pgDataDir: join(dataDir, 'pg'),
@@ -648,6 +654,12 @@ export interface SandboxDeps {
   autopgPin: AutopgPin;
   /** Fetches a release asset: the autopg tarball. */
   download(url: string): Promise<Uint8Array>;
+  /**
+   * Omni's own package of `version` in `dir`, from its GitHub release and checked against the
+   * signed release lane: its path, or null when the lane does not list it (then the runtime
+   * installs `@automagik/omni@<version>` from the npm registry, as it always did). Absent: null.
+   */
+  releasePackage?(version: string, dir: string): Promise<string | null>;
   uid: number;
   /** The user's home, where launchd agents and systemd user units live. */
   userHome: string;
@@ -756,6 +768,7 @@ function defaultSandboxDeps(): SandboxDeps {
     libc: detectLibc(),
     autopgPin: AUTOPG_PIN,
     download: downloadRelease,
+    releasePackage: async (version, dir) => (await ensureReleasePackage(version, dir))?.path ?? null,
     uid,
     userHome: homedir(),
     bun: process.execPath,
@@ -866,6 +879,34 @@ async function report(layout: SandboxLayout, deps: SandboxDeps, checkHealthFor =
 // ----------------------------------------------------------------------------
 // Operations
 // ----------------------------------------------------------------------------
+
+/** Omni's package of `version` from the release lane, or null; a package that does not verify fails. */
+async function releasePackageOf(layout: SandboxLayout, version: string, deps: SandboxDeps): Promise<string | null> {
+  if (!deps.releasePackage) return null;
+  try {
+    return await deps.releasePackage(version, layout.releasesDir);
+  } catch (error) {
+    if (error instanceof ReleasePackageError) throw new SandboxError(error.message);
+    return null;
+  }
+}
+
+/**
+ * The CLI of `version` running `args`: from its verified release package when the lane lists
+ * it (`bun x --package <file> omni`), else `bun x @automagik/omni@<version>` from the registry.
+ */
+async function sandboxInstallerCommand(
+  layout: SandboxLayout,
+  bun: string,
+  version: string,
+  args: string[],
+  deps: SandboxDeps,
+): Promise<string[]> {
+  const pkg = await releasePackageOf(layout, version, deps);
+  return pkg
+    ? [bun, 'x', '--bun', '--package', pkg, 'omni', ...args]
+    : [bun, 'x', '--bun', `@automagik/omni@${version}`, ...args];
+}
 
 export interface SandboxInstallOptions {
   home: string;
@@ -1380,7 +1421,8 @@ export async function installSandbox(
   const layout = sandboxLayout(opts.home);
   assertNoSandboxUpdate(layout, deps, opts.start === false);
   const previous = readSandboxState(layout);
-  const packageSpec = opts.packageSpec?.trim() || VERSION;
+  // This CLI's own package from its release, else its version from the registry (as before).
+  const packageSpec = opts.packageSpec?.trim() || (await releasePackageOf(layout, VERSION, deps)) || VERSION;
   const atLogin = opts.atLogin ?? previous?.atLogin ?? false;
   if (atLogin) await assertAtLoginReachable(previous, deps);
   const defaultHome = unitDefaultHome(previous, opts.defaultHome);
@@ -1437,6 +1479,11 @@ export async function installSandbox(
   };
   writeSandboxState(layout, state);
   writeSandboxConfig(layout, state, readSandboxApiKey(layout) ?? generateApiKey());
+  // Keep this version's package and the one before it (an update that rolls back reinstalls it).
+  pruneReleasePackages(
+    layout.releasesDir,
+    [version, previous?.version].filter((v): v is string => Boolean(v)),
+  );
 
   if (state.atLogin) await writeAtLoginUnit(layout, state, { ...opts, defaultHome }, deps);
   else if (opts.atLogin === false) {
@@ -1465,7 +1512,14 @@ export async function uninstallSandbox(
     if (home === '/' || home === resolve(deps.userHome)) throw new SandboxError(`Refusing to delete ${home}`);
     rmSync(home, { recursive: true, force: true });
   } else {
-    for (const path of [layout.statePath, layout.runtimeDir, layout.autopgDir, layout.cacheDir, layout.runDir]) {
+    for (const path of [
+      layout.statePath,
+      layout.runtimeDir,
+      layout.autopgDir,
+      layout.cacheDir,
+      layout.releasesDir,
+      layout.runDir,
+    ]) {
       rmSync(path, { recursive: true, force: true });
     }
   }
@@ -1616,30 +1670,23 @@ export async function installSupervisedSandboxUpdate(
   let transaction: ReturnType<typeof beginSandboxUpdateTransaction> | undefined;
   let failure = SANDBOX_UPDATE_ROLLED_BACK;
   try {
-    transaction = beginSandboxUpdateTransaction(layout.home, previous.version, opts.version);
-    const result = await deps.run(
-      [
-        previous.bun,
-        'x',
-        '--bun',
-        `@automagik/omni@${opts.version}`,
-        'install',
-        '--sandbox',
-        '--home',
-        layout.home,
-        '--no-start',
-        '--json',
-      ],
-      {
-        cwd: layout.home,
-        env: {
-          ...sandboxBaseEnv(layout, deps.env),
-          OMNI_SANDBOX_UPDATE_PID: String(opts.pid),
-          OMNI_SANDBOX_UPDATE_TOKEN: owner.token,
-        },
-        timeoutMs: SUPERVISED_INSTALL_TIMEOUT_MS,
-      },
+    const installer = await sandboxInstallerCommand(
+      layout,
+      previous.bun,
+      opts.version,
+      ['install', '--sandbox', '--home', layout.home, '--no-start', '--json'],
+      deps,
     );
+    transaction = beginSandboxUpdateTransaction(layout.home, previous.version, opts.version);
+    const result = await deps.run(installer, {
+      cwd: layout.home,
+      env: {
+        ...sandboxBaseEnv(layout, deps.env),
+        OMNI_SANDBOX_UPDATE_PID: String(opts.pid),
+        OMNI_SANDBOX_UPDATE_TOKEN: owner.token,
+      },
+      timeoutMs: SUPERVISED_INSTALL_TIMEOUT_MS,
+    });
     appendFileSync(sandboxUpdateLogPath(layout), `${result.stdout}\n${result.stderr}\n`, { mode: 0o600 });
     failure = supervisedInstallFailure(result);
     if (
@@ -1696,17 +1743,13 @@ export async function handOffSandboxUpdate(
       }
     }
   }
-  const cmd = [
+  const cmd = await sandboxInstallerCommand(
+    layout,
     state.bun,
-    'x',
-    '--bun',
-    `@automagik/omni@${opts.version}`,
-    'install',
-    '--sandbox',
-    '--home',
-    layout.home,
-    '--json',
-  ];
+    opts.version,
+    ['install', '--sandbox', '--home', layout.home, '--json'],
+    deps,
+  );
   const env = sandboxBaseEnv(layout, deps.env);
   const logPath = sandboxUpdateLogPath(layout);
   if (deps.platform === 'linux') {

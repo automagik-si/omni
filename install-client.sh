@@ -13,7 +13,9 @@
 #
 # What it does:
 #   1. Ensures bun is installed
-#   2. Sparse-clones only packages/cli + packages/sdk from the repo
+#   2. Installs Omni's own GitHub release, verified (install.sh --cli), else the
+#      npm package, else:
+#   2b. Sparse-clones only packages/cli + packages/sdk from the repo
 #   3. Installs deps, builds SDK, builds CLI
 #   4. Compiles a standalone binary to ~/.omni/bin/omni
 #   5. Preserves existing ~/.omni/config.json
@@ -87,7 +89,7 @@ cat << 'EOF'
   \___/|_|  |_|_|\_|___|
 EOF
 printf "${NC}"
-printf "  ${DIM}CLI Client Installer — prefers @automagik/omni from npm, falls back to source${NC}\n\n"
+printf "  ${DIM}CLI Client Installer — prefers Omni's GitHub release, then npm, then source${NC}\n\n"
 
 # ============================================================================
 # Check existing installation
@@ -156,11 +158,33 @@ else
 fi
 
 # ============================================================================
-# NPM fast path — try @automagik/omni before sparse-clone
+# Release fast path — Omni's own GitHub release, verified (install.sh --cli:
+# signed release lane, sha256, cosign; omni-lane/README.md), then the npm
+# package as before, then the sparse-clone source build.
 # ============================================================================
 
 step "Installing @automagik/omni"
 CHANNEL="$(omni_channel)"
+# The bootstrap is the same on every branch (the channel picks the release); dev is where it lives.
+RELEASE_INSTALLER="https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh"
+if [[ "${SKIP_NPM:-}" != "1" && "${SKIP_RELEASE:-}" != "1" ]]; then
+  info "Trying Omni's GitHub release (fast path, channel: ${CHANNEL})..."
+  release_status=0
+  if release_installer="$(curl -fsSL --retry 3 --connect-timeout 10 "$RELEASE_INSTALLER" 2>/dev/null)"; then
+    OMNI_CHANNEL="$CHANNEL" bash -c "$release_installer" install.sh --cli || release_status=$?
+  else
+    release_status=5
+  fi
+  # 4 is a release that did not verify: never install it some other way.
+  [[ "$release_status" -ne 4 ]] || fail "Omni's GitHub release did not verify; nothing was installed."
+  if [[ "$release_status" -eq 0 ]] && has_cmd omni; then
+    INSTALLED_VERSION=$(omni --version 2>/dev/null || echo "unknown")
+    ok "@automagik/omni ${INSTALLED_VERSION} installed from its GitHub release (channel: ${CHANNEL})"
+    printf '\n  Run %bomni install%b to set up the server.\n\n' "$BOLD" "$NC"
+    exit 0
+  fi
+  warn "The GitHub release install did not finish — trying the npm package..."
+fi
 info "Trying npm package (fast path, channel: ${CHANNEL})..."
 if [[ "${SKIP_NPM:-}" != "1" ]] && bun add -g "@automagik/omni@${CHANNEL}" 2>/dev/null && has_cmd omni; then
   INSTALLED_VERSION=$(omni --version 2>/dev/null || echo "unknown")

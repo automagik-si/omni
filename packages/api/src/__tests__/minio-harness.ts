@@ -51,6 +51,18 @@ export interface SharedMinio {
 const ACCESS_KEY = 'minioadmin';
 const SECRET_KEY = 'minioadmin';
 const REGION = 'us-east-1';
+/** The image every container runs; the mirror below is pulled and re-tagged to this name. */
+const MINIO_IMAGE = 'minio/minio';
+/**
+ * Fallback when Docker Hub refuses `minio/minio`. Since 2026-12 the Docker Hub
+ * repository answers "object not found" (pull access denied); runners that
+ * still have it in their registry cache keep working, cold ones fail. The
+ * Quay mirror is no longer public either. Chainguard's image runs the same
+ * `minio server /data` entrypoint, so it is re-tagged and run unchanged.
+ */
+const MINIO_FALLBACK_IMAGE = 'cgr.dev/chainguard/minio:latest';
+const MINIO_PULL_ATTEMPTS = 3;
+const MINIO_PULL_BACKOFF_MS = 2_000;
 
 /**
  * MinIO host ports are drawn from 20000-32767, entirely below Linux's default
@@ -257,7 +269,7 @@ function minioRunCommand(port: number, sessionId: string): string[] {
     `MINIO_ROOT_USER=${ACCESS_KEY}`,
     '-e',
     `MINIO_ROOT_PASSWORD=${SECRET_KEY}`,
-    'minio/minio',
+    MINIO_IMAGE,
     'server',
     '/data',
   ];
@@ -671,13 +683,38 @@ export function createSharedMinioHarness(dependencies: SharedMinioHarnessDepende
   // successful pull is remembered for the whole process: the per-file
   // teardown makes later suite files restart the container, and re-checking
   // the registry on every restart would add a network round-trip apiece.
-  function ensureImagePulled(): void {
+  //
+  // Docker Hub refuses `minio/minio` with "pull access denied ... repository
+  // does not exist" on runners without a cached copy (#1855 left the merge
+  // queue on it while the same job was green on cached runners minutes before
+  // and after). So each attempt tries Docker Hub and then
+  // MINIO_FALLBACK_IMAGE (re-tagged as `minio/minio`, so `minioRunCommand`
+  // never changes), backing off between attempts. Only when every attempt on
+  // both registries fails does the launch fail, with all the registry errors.
+  async function ensureImagePulled(): Promise<void> {
     if (imagePulled) return;
-    const pull = dependencies.runSync(['docker', 'pull', 'minio/minio']);
-    if (pull.exitCode !== 0) {
-      throw new Error(`docker pull minio/minio failed: ${pull.stderr}`);
+    const failures: string[] = [];
+    for (let attempt = 1; attempt <= MINIO_PULL_ATTEMPTS; attempt++) {
+      const pull = dependencies.runSync(['docker', 'pull', MINIO_IMAGE]);
+      if (pull.exitCode === 0) {
+        imagePulled = true;
+        return;
+      }
+      failures.push(`attempt ${attempt} ${MINIO_IMAGE}: ${pull.stderr.trim()}`);
+      const mirror = dependencies.runSync(['docker', 'pull', MINIO_FALLBACK_IMAGE]);
+      if (mirror.exitCode === 0) {
+        const tag = dependencies.runSync(['docker', 'tag', MINIO_FALLBACK_IMAGE, MINIO_IMAGE]);
+        if (tag.exitCode === 0) {
+          imagePulled = true;
+          return;
+        }
+        failures.push(`attempt ${attempt} docker tag ${MINIO_FALLBACK_IMAGE} ${MINIO_IMAGE}: ${tag.stderr.trim()}`);
+      } else {
+        failures.push(`attempt ${attempt} ${MINIO_FALLBACK_IMAGE}: ${mirror.stderr.trim()}`);
+      }
+      if (attempt < MINIO_PULL_ATTEMPTS) await dependencies.sleep(MINIO_PULL_BACKOFF_MS * 2 ** (attempt - 1));
     }
-    imagePulled = true;
+    throw new Error(`docker pull minio/minio failed after ${MINIO_PULL_ATTEMPTS} attempts:\n${failures.join('\n')}`);
   }
 
   async function startSharedMinio(): Promise<SharedMinio> {
@@ -689,7 +726,7 @@ export function createSharedMinioHarness(dependencies: SharedMinioHarnessDepende
     // never allowed to fail or delay this launch.
     reapStaleContainersGuarded(dependencies);
 
-    ensureImagePulled();
+    await ensureImagePulled();
 
     const port = pickMinioHostPort(() => dependencies.random());
     lifecycle.beginLaunch();

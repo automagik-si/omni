@@ -21,6 +21,10 @@ export interface ApiKeyData {
   scopes: string[];
   instanceIds: string[] | null;
   expiresAt: Date | null;
+  /** Per-key rate limit in requests per minute (null = use route/general default). */
+  rateLimit?: number | null;
+  /** Cumulative request budget for tenant delegated keys (null = unlimited). */
+  budget?: number | null;
   /**
    * Profile template applied at key-creation time. `null` for pre-profile
    * (legacy) keys — they keep their hand-authored scopes and treat empty

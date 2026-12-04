@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { AUTOPG_PIN, type AutopgPin, autopgTarget } from '../autopg-runtime.js';
 import { createInstallCommand } from '../commands/install.js';
 import { type SandboxInstaller, createSandboxCommand } from '../commands/sandbox.js';
+import { ReleasePackageError } from '../release-assets.js';
 import { SUPERVISED_INSTALL_TIMEOUT_MS, SandboxInstallerStillRunningError } from '../sandbox-install-command.js';
 import {
   CappedLog,
@@ -76,6 +77,7 @@ import {
   beginSandboxUpdateTransaction,
   finishSandboxUpdateTransaction,
 } from '../sandbox-update-transaction.js';
+import { VERSION } from '../version.js';
 
 const BUN = '/opt/bun/bin/bun';
 /** Variables a careless sandbox would pick up from the caller's shell. */
@@ -2657,5 +2659,97 @@ describe('command wiring', () => {
   test('omni sandbox run takes --home and --embedded', () => {
     const run = createSandboxCommand().commands.find((command) => command.name() === 'run');
     expect(run?.options.map((option) => option.long)).toEqual(['--home', '--embedded']);
+  });
+});
+
+describe('Omni from its own release package, not the npm registry', () => {
+  const pkg = (version: string) => join(home, 'releases', `automagik-omni-${version}.tgz`);
+  const fromLane = (asked: Array<[string, string]>) => async (version: string, dir: string) => {
+    asked.push([version, dir]);
+    return join(dir, `automagik-omni-${version}.tgz`);
+  };
+
+  test("install --sandbox installs this CLI's own verified package when the release lane lists it", async () => {
+    const asked: Array<[string, string]> = [];
+    const { deps } = fakeDeps({ releasePackage: fromLane(asked) });
+    await installSandbox({ home, defaultHome, start: false }, deps);
+    expect(asked).toEqual([[VERSION, join(home, 'releases')]]);
+    expect(
+      JSON.parse(readFileSync(join(home, 'runtime', 'package.json'), 'utf-8')).dependencies['@automagik/omni'],
+    ).toBe(pkg(VERSION));
+    expect(readSandboxState(sandboxLayout(home))?.packageSpec).toBe(pkg(VERSION));
+  });
+
+  test('off the lane (or without it) the runtime installs the version from the registry, as before', async () => {
+    const { deps } = fakeDeps({ releasePackage: async () => null });
+    await installSandbox({ home, defaultHome, start: false }, deps);
+    expect(
+      JSON.parse(readFileSync(join(home, 'runtime', 'package.json'), 'utf-8')).dependencies['@automagik/omni'],
+    ).toBe(VERSION);
+  });
+
+  test('--package still wins and asks the lane nothing', async () => {
+    const asked: Array<[string, string]> = [];
+    const { deps } = fakeDeps({ releasePackage: fromLane(asked) });
+    await installSandbox({ home, defaultHome, start: false, packageSpec: '2.261023.8' }, deps);
+    expect(asked).toEqual([]);
+  });
+
+  test('a package that does not match the signed lane fails the install before the runtime changes', async () => {
+    const { deps } = fakeDeps({
+      releasePackage: async () => {
+        throw new ReleasePackageError('automagik-omni-x.tgz does not match the signed release lane');
+      },
+    });
+    await expect(installSandbox({ home, defaultHome, start: false }, deps)).rejects.toThrow(/does not match/);
+    expect(existsSync(join(home, 'runtime', 'package.json'))).toBe(false);
+  });
+
+  test("the hand-off runs the new version's CLI from its verified package", async () => {
+    const asked: Array<[string, string]> = [];
+    const { deps, detached } = fakeDeps({ releasePackage: fromLane(asked) });
+    await installSandbox({ home, defaultHome }, deps);
+    detached.length = 0;
+    expect((await handOffSandboxUpdate({ home, defaultHome, version: '2.261026.1' }, deps)).via).toBe('detached');
+    expect(asked.at(-1)).toEqual(['2.261026.1', join(home, 'releases')]);
+    expect(detached.at(-1)?.cmd).toEqual([
+      BUN,
+      'x',
+      '--bun',
+      '--package',
+      pkg('2.261026.1'),
+      'omni',
+      'install',
+      '--sandbox',
+      '--home',
+      home,
+      '--json',
+    ]);
+  });
+
+  test('a hand-off whose package does not verify starts nothing', async () => {
+    let refuse = false;
+    const { deps, detached } = fakeDeps({
+      releasePackage: async (version, dir) => {
+        if (refuse) throw new ReleasePackageError('does not match the signed release lane');
+        return join(dir, `automagik-omni-${version}.tgz`);
+      },
+    });
+    await installSandbox({ home, defaultHome }, deps);
+    detached.length = 0;
+    refuse = true;
+    await expect(handOffSandboxUpdate({ home, defaultHome, version: '2.261026.1' }, deps)).rejects.toThrow(
+      /does not match/,
+    );
+    expect(detached).toEqual([]);
+  });
+
+  test('uninstall removes the kept packages with the runtime', async () => {
+    const { deps } = fakeDeps({ releasePackage: async () => null });
+    await installSandbox({ home, defaultHome, start: false }, deps);
+    mkdirSync(join(home, 'releases'), { recursive: true });
+    writeFileSync(pkg(VERSION), 'pkg');
+    await uninstallSandbox({ home, defaultHome }, deps);
+    expect(existsSync(join(home, 'releases'))).toBe(false);
   });
 });

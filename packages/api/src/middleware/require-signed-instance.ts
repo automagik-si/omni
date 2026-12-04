@@ -29,38 +29,47 @@
  * handshake, etc.) bypass this check entirely.
  */
 
-import { createLogger } from '@omni/core';
+import { NotFoundError, createLogger } from '@omni/core';
+import { unwrapDbError } from '@omni/db';
 import { createMiddleware } from 'hono/factory';
 import { safeReadJsonBody } from '../lib/json-body';
 import type { AppVariables } from '../types';
 import { extractLockTargets, readHeaderTargets } from './scope-enforcer';
+import { runWithRequestTenantScope } from './tenancy';
 
 const log = createLogger('api:require-signed-instance');
 
 /**
- * Decide whether a PATCH body is an "unlock-only" request — i.e. the only
- * change is flipping `requireGenieSignature` to false. Used by the
- * kill-switch exemption: we let unlocks through even when the lockdown is
- * active, but we DON'T let bearer-only callers smuggle other field
- * changes alongside the unlock.
- *
- * Cases:
- *   { requireGenieSignature: false }                → true  (unlock)
- *   { requireGenieSignature: false, name: 'x' }    → false (mixed write)
- *   { requireGenieSignature: true }                → false (no recovery scenario)
- *   { requireGenieSignature: 'false' }             → false (wrong type)
- *   { name: 'x' }                                  → false (no unlock at all)
- *   undefined / non-object / array                 → false
- *
- * Exported so tests can lock down the matrix without HTTP.
+ * Hono decodes `c.req.param()`, but `extractLockTargets` returns the instance
+ * path segment raw. Decode it the same way so the lookup here resolves the
+ * id the route handler will act on; a malformed escape stays as-is.
  */
-export function isUnlockOnlyBody(body: unknown): boolean {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
-  const obj = body as Record<string, unknown>;
-  const keys = Object.keys(obj);
-  if (keys.length !== 1) return false;
-  if (keys[0] !== 'requireGenieSignature') return false;
-  return obj.requireGenieSignature === false;
+function decodeTarget(raw: string): string {
+  if (!raw.includes('%')) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Whether PostgreSQL's `uuid` input could accept this string. Deliberately
+ * wider than `uuid_in` (hyphens and braces are dropped wherever they appear):
+ * a false positive only means a lookup that fails closed, while a false
+ * negative would skip the gate for an id the handler can still resolve.
+ */
+export function couldBeInstanceId(value: string): boolean {
+  return /^[0-9a-f]{32}$/i.test(value.replace(/[{}-]/g, ''));
+}
+
+/**
+ * Typed absence: the lookup reported that no instance row has this id. Any
+ * other failure (database down, tenant transaction aborted, RLS context
+ * error) is operational and must not be read as "nothing to enforce".
+ */
+function isInstanceAbsent(error: unknown): boolean {
+  return error instanceof NotFoundError && error.resourceType === 'Instance';
 }
 
 export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: AppVariables }>(async (c, next) => {
@@ -82,15 +91,45 @@ export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: App
     return next();
   }
 
-  let instance: { id: string; requireGenieSignature: boolean } | null = null;
-  try {
-    const row = await services.instances.getById(targets.instance);
-    instance = { id: row.id, requireGenieSignature: row.requireGenieSignature };
-  } catch {
-    // Unknown instance → defer to the route handler (it will 404). Don't
-    // 401 on an unknown id — that would leak information about whether
-    // an instance exists.
+  const targetInstance = decodeTarget(targets.instance);
+  if (!couldBeInstanceId(targetInstance)) {
+    // Not a UUID in any form PostgreSQL accepts, so no instance row can carry
+    // it (e.g. GET /instances/supported-channels, automation templates like
+    // `{{event.instanceId}}`). Nothing to enforce; the route owns the reply.
     return next();
+  }
+
+  let instance: { id: string; requireGenieSignature: boolean };
+  try {
+    const row = await runWithRequestTenantScope(c, () => services.instances.getById(targetInstance));
+    instance = { id: row.id, requireGenieSignature: row.requireGenieSignature };
+  } catch (error) {
+    if (isInstanceAbsent(error)) {
+      // Unknown instance → defer to the route handler (it will 404). Don't
+      // 401 on an unknown id — that would leak whether an instance exists.
+      return next();
+    }
+    // Operational failure: we could not learn whether this instance requires
+    // a signature, so fail closed instead of letting the request through
+    // unverified.
+    // Log the driver error, not a drizzle wrapper (its message embeds params).
+    const cause = unwrapDbError(error);
+    log.error('instance lookup failed; rejecting request before signature check', {
+      method,
+      path,
+      apiKeyId: c.get('apiKey')?.id,
+      errorName: cause instanceof Error ? cause.name : typeof cause,
+      errorCode: (cause as { code?: unknown } | null)?.code,
+    });
+    return c.json(
+      {
+        error: {
+          code: 'SIGNATURE_CHECK_UNAVAILABLE',
+          message: 'Could not verify whether the target instance requires a signed request; try again.',
+        },
+      },
+      503,
+    );
   }
 
   if (!instance.requireGenieSignature) {
@@ -101,31 +140,6 @@ export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: App
   const signedBy = c.get('signedBy');
   if (signedBy) {
     // Already verified by genie-signature middleware → allow.
-    return next();
-  }
-
-  // KILL-SWITCH EXEMPTION (omni-host-fingerprint-trust hotfix).
-  //
-  // Without this, the lockdown is a one-way door: an operator with a
-  // bearer-only client (the `omni` CLI itself today, or any non-genie
-  // caller) flips `requireGenieSignature: true` and then can't flip it
-  // back — the unlock PATCH gets gated by the gate it just enabled. The
-  // only recovery is a direct DB write or scripting raw signed HTTP from
-  // a genie host.
-  //
-  // We exempt PATCH /instances/:id when the body's ONLY effective change
-  // is `requireGenieSignature: false`. Other fields in the same body
-  // (name, agentId, etc.) make the request ineligible for the exemption
-  // so an attacker can't smuggle changes alongside the unlock.
-  //
-  // We deliberately do NOT exempt the inverse (`requireGenieSignature:
-  // true`) — there's no recovery scenario for "I need to enable this but
-  // can't sign," and exempting it would let bearer-only callers escalate.
-  if (method === 'PATCH' && isUnlockOnlyBody(body)) {
-    log.info('allowing unlock-only PATCH on require_genie_signature instance', {
-      instanceId: instance.id,
-      apiKeyId: c.get('apiKey')?.id,
-    });
     return next();
   }
 
@@ -140,7 +154,7 @@ export const requireSignedInstanceMiddleware = createMiddleware<{ Variables: App
     {
       error: {
         code: 'GENIE_SIGNATURE_REQUIRED',
-        message: `Instance ${instance.id} requires a verified X-Genie-Signature; bearer-only requests are rejected. Sign with \`genie omni handshake\` + per-request signing, or unlock with PATCH /api/v2/instances/${instance.id} body {"requireGenieSignature": false} (always allowed via bearer to prevent operator lockout).`,
+        message: `Instance ${instance.id} requires a verified X-Genie-Signature; bearer-only requests are rejected. Sign with \`omni trust handshake\` + per-request signing, or reset \`require_genie_signature\` directly in the database if no signing host key remains.`,
         instance: instance.id,
       },
     },

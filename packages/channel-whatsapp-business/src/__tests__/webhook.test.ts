@@ -249,13 +249,16 @@ describe('handleVerifyChallenge (GET)', () => {
     });
   });
 
-  test('returns 403 when verify_token mismatches', () => {
-    const req = new Request(
-      'https://example.com/api/v2/channels/whatsapp-business/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=abc123',
-      { method: 'GET' },
-    );
-    const res = handleVerifyChallenge(req, VERIFY_TOKEN);
-    expect(res.status).toBe(403);
+  test('returns 403 when verify_token mismatches (same-length, prefix, or empty)', () => {
+    const sameLen = `${VERIFY_TOKEN.slice(0, -1)}X`;
+    for (const candidate of ['wrong', sameLen, VERIFY_TOKEN.slice(0, 6), '']) {
+      const req = new Request(
+        `https://example.com/api/v2/channels/whatsapp-business/webhook?hub.mode=subscribe&hub.verify_token=${candidate}&hub.challenge=abc123`,
+        { method: 'GET' },
+      );
+      const res = handleVerifyChallenge(req, VERIFY_TOKEN);
+      expect(res.status).toBe(403);
+    }
   });
 
   test('returns 403 when hub.mode is missing', () => {

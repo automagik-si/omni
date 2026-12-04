@@ -77,6 +77,16 @@ describe('the Bun version', () => {
     }
   });
 
+  // install.sh refuses to replace a newer Bun, so a guide step that installs the newest one
+  // (`bun.sh/install | bash` with no version) makes the next step, the install script, stop.
+  test('the install guide installs it', () => {
+    const installs = [
+      ...read('docs/guides/install.md').matchAll(/bun\.sh\/install \\?\| bash(?: -s "?bun-v([\d.]+)"?)?/g),
+    ];
+    expect(installs.length).toBeGreaterThan(0);
+    expect(installs.map(([, version]) => version)).toEqual(installs.map(() => BUN));
+  });
+
   test('sandbox and app bootstrap pins follow the same runtime', () => {
     expect(read('packages/cli/src/sandbox.ts').match(/SANDBOX_BUN_VERSION = '([^']+)'/)?.[1]).toBe(BUN);
     expect(read('apps/omni-channels-dsh/src/host/omni-local.js').match(/BUN_VERSION = '([^']+)'/)?.[1]).toBe(BUN);

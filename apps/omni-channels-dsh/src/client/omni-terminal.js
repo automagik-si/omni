@@ -36,7 +36,11 @@ function charWidth() {
 
 // What the line under the terminal says while it runs.
 export function footFor({ state, step, entered, exitCode, error }) {
-  if (state === 'preparing') return step === 'download-bun' ? t('Getting Bun (checked against its published checksum)…') : t('Opening a terminal…')
+  if (state === 'preparing') {
+    if (step === 'download-bun') return t('Getting Bun (checked against its published checksum)…')
+    if (step === 'download-omni') return t('Getting Omni (checked against its signed release)…')
+    return t('Opening a terminal…')
+  }
   if (state === 'ready') return entered ? t('Running… This closes on its own when it finishes.') : t('The command is ready. Press Enter to run it, or edit it first.')
   if (state === 'linking') return t('Finished. Connecting…')
   if (state === 'done') return t('Finished. Closing the terminal…')

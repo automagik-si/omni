@@ -318,7 +318,11 @@ postgresDescribe('Profile and Contacts Endpoints', () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as { items: unknown[] };
       expect(body.items).toHaveLength(2);
-      expect(fetchContactsMock).toHaveBeenCalledWith(discordInstance.id, { guildId: '111222333444555666', limit: 100 });
+      expect(fetchContactsMock).toHaveBeenCalledWith(discordInstance.id, {
+        guildId: '111222333444555666',
+        limit: 101,
+        after: '0',
+      });
     });
 
     test('returns error when plugin does not support contacts fetching', async () => {

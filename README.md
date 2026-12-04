@@ -60,25 +60,45 @@ Also in the box: **Harness** (`--channel harness`), an E2E agent-testing channel
 
 ## Install
 
-### Global CLI package
+### Install script (recommended)
 
 ```bash
-bun add -g @automagik/omni
-omni install              # bootstrap the local server/runtime with PM2
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
+# CLI only, without the server wizard:
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
+# dev builds (the variable goes on bash, not on curl):
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_CHANNEL=next bash
 ```
+
+Omni installs from its own GitHub releases, not from the npm registry. The script reads the
+signed release lane ([`omni-lane/README.md`](omni-lane/README.md)), downloads the release's
+package (`automagik-omni-<version>.tgz`), checks its sha256 (and its cosign signature when
+cosign is available), and installs it with `bun add -g <file>`. No npm token or `.npmrc` is
+needed. `omni update` updates the same way.
 
 > **Migrating from `@omni/cli`?** Run `bun remove -g @omni/cli` first.
 
-### Via install script
+### From a release file
+
+Every release on [GitHub Releases](https://github.com/automagik-si/omni/releases) carries
+`automagik-omni-<version>.tgz` (with `.sha256`, a cosign `.bundle` and build provenance) and
+compiled binaries per platform:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash
+bun add -g ./automagik-omni-<version>.tgz
+omni install              # bootstrap the local server/runtime with PM2
 ```
 
-### Full server from source
+The npm package `@automagik/omni` is no longer published. The installers fall back to it only
+when the release lane cannot be read, or names no release on the channel yet. The script runs on
+Bun 1.4.4: it installs it when Bun is missing, and refuses to replace a newer Bun unless you set
+`OMNI_ALLOW_BUN_DOWNGRADE=1` on `bash`. The script is served from `dev`, Omni's default branch;
+the channel, not the branch, picks the release.
+
+### Full server
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --server
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
 ```
 
 Supported script modes: **CLI only** (`--cli`) and **Full server** (`--server`).
@@ -88,10 +108,10 @@ Supported script modes: **CLI only** (`--cli`) and **Full server** (`--server`).
 
 ```bash
 # CLI only
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --cli
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 
 # Full server
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/main/install.sh | bash -s -- --server
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
 
 # Connect the CLI to a remote server after install
 omni auth login --api-url https://your-omni-server.example.com --api-key <your-api-key>
@@ -162,7 +182,7 @@ Provider schemas: `agno` · `webhook` · `ag-ui` · `claude-code` · `a2a` · `n
 | **Reply** | Reply to bot's message | Continue thread |
 | **Reaction** | Emoji on message | Approvals, priority, lightweight workflows |
 
-**Built-in:** message debouncing · per-user rate limits · access control · response gates · smart chunking · typing presence · cross-channel identity · self-chat detection
+**Built-in:** message debouncing · per-key API rate limits · access control · response gates · smart chunking · typing presence · cross-channel identity · self-chat detection
 
 <details>
 <summary>Automations & event-driven workflows</summary>
