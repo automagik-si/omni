@@ -181,11 +181,12 @@ export class TelegramStreamSender implements StreamSender {
     }
   }
 
-  async onError(delta: StreamDelta & { phase: 'error' }): Promise<void> {
+  async onError(delta: StreamDelta & { phase: 'error' }): Promise<boolean> {
     this.phase = 'done';
     this.clearPendingEdit();
     log.error('Stream error', { chatId: this.chatId, error: delta.error });
     await this.deleteIfExists();
+    return false;
   }
 
   async abort(): Promise<void> {

@@ -80,6 +80,16 @@ describe('TelegramStreamSender', () => {
     sender = new TelegramStreamSender(mockBot.bot, '12345');
   });
 
+  test('requests fallback when an error removes a partial reply', async () => {
+    await sender.onContentDelta({ phase: 'content', content: 'Partial reply' });
+    expect(mockBot.sent).toHaveLength(1);
+
+    const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+    expect(mockBot.deleted).toHaveLength(1);
+    expect(retained).toBe(false);
+  });
+
   test('onFinal sends content as plain text when no thinking', async () => {
     const delta: StreamDelta & { phase: 'final' } = {
       phase: 'final',

@@ -118,11 +118,12 @@ export class DiscordStreamSender implements StreamSender {
     }
   }
 
-  async onError(delta: StreamDelta & { phase: 'error' }): Promise<void> {
+  async onError(delta: StreamDelta & { phase: 'error' }): Promise<boolean> {
     this.phase = 'done';
     this.clearPendingEdit();
     log.error('Stream error', { channelId: this.channelId, error: delta.error });
     await this.deleteIfExists();
+    return false;
   }
 
   async abort(): Promise<void> {
