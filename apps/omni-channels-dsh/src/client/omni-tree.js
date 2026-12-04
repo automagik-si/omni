@@ -5,6 +5,8 @@ import { openConnectWizard } from './wizard.js'
 import { isOmniBot, omniActions, startLive, typeOf, unreadOf } from './omni-store.js'
 import { openPhone, requestPhone, threadName } from './omni-phone.js'
 import { call, hostText, icons, relativeShort, t } from './core.js'
+import { CODE_LISTS_CSS, CodeLists } from './code-lists.js'
+import { OUTSIDE_CHECK_CSS, OutsideCheck } from './outside-check.js'
 const { ChevronRightIcon, CloseIcon, DotsIcon, PlusIcon, SparkIcon } = icons
 
 // Under the Omni Bot's sidebar row: one collapsible item per channel of the linked Omni, each
@@ -141,6 +143,16 @@ export function pauseOf(thread, now = Date.now()) {
   }
 }
 
+/**
+ * An answer child that told the team its person needs someone (host needs-staff.js): the badge,
+ * the child's one-line reason, and the line's tooltip; null for any other thread. It stays until
+ * staff answer in that chat or dismiss it here.
+ */
+export function needsStaffOf(thread) {
+  if (thread?.answerChild !== true || typeof thread.needsStaff?.reason !== 'string') return null
+  return { label: 'Needs a person', reason: thread.needsStaff.reason, title: `Needs a person from the team: ${thread.needsStaff.reason}` }
+}
+
 // The clock a paused row counts down by: it ticks only while the row shows a countdown.
 function useNow(on) {
   const [now, setNow] = useState(() => Date.now())
@@ -213,6 +225,7 @@ export function ThreadRow({ thread, actions, rowProps = {}, shown = true }) {
   const [deleting, setDeleting] = useState(null)
   const [problem, setProblem] = useState(null)
   const [menu, setMenu] = useState(false)
+  const [whyOpen, setWhyOpen] = useState(false)
   const row = useRef(null)
   const opens = teamReady(rowProps.roster)
   // An open menu closes on a click anywhere outside its row.
@@ -236,10 +249,11 @@ export function ThreadRow({ thread, actions, rowProps = {}, shown = true }) {
   const answer = answerModeOf(thread)
   const now = useNow(thread.answerChild === true && thread.paused === true)
   const pause = pauseOf(thread, now)
+  const need = needsStaffOf(thread)
   const state = threadState(thread, { running, asking })
   const reason = thread.connected === false || !opens ? threadReason(opens ? thread : { ...thread, reasonCode: 'needs_newer_team' }) : null
   const dot = typeof rowProps.useSessionStatus === 'function' && unread && !active
-  const label = [name, state === 'waiting' ? t('Waiting for you') : state === 'working' ? t('Working') : '', reason ?? '', free ?? '', answer ? `${answer.label}: ${answer.title}` : '', pause ? `${pause.label}, ${pause.left}` : '', dot ? t('Unread activity') : ''].filter(Boolean).join(', ')
+  const label = [name, state === 'waiting' ? t('Waiting for you') : state === 'working' ? t('Working') : '', reason ?? '', free ?? '', answer ? `${answer.label}: ${answer.title}` : '', need ? `${need.label}: ${need.reason}` : '', pause ? `${pause.label}, ${pause.left}` : '', dot ? t('Unread activity') : ''].filter(Boolean).join(', ')
   const menuLabel = answer ? `Sending mode in ${name}` : t('Asking first in {name}', { name })
   const onClick = () => {
     if (opens) {
@@ -283,12 +297,20 @@ export function ThreadRow({ thread, actions, rowProps = {}, shown = true }) {
       setProblem('Could not resume this chat. Try again.')
     })
   }
+  // Staff's own dismiss (host needs-staff.js dismiss_needs_staff); the row follows on the next pull.
+  const dismiss = () => {
+    setProblem(null)
+    call('dismiss_needs_staff', { threadId: thread.id }).catch(error => {
+      console.warn('Could not dismiss:', error)
+      setProblem('Could not dismiss this. Try again.')
+    })
+  }
   const onMenuKey = (event) => {
     if (event.key !== 'Escape') return
     event.stopPropagation()
     setMenu(false)
   }
-  return h('div', { ref: row, className: 'ot-thread', 'data-idle': state === 'idle' || undefined, 'data-answer': answer ? true : undefined, 'data-paused': pause ? true : undefined },
+  return h('div', { ref: row, className: 'ot-thread', 'data-idle': state === 'idle' || undefined, 'data-answer': answer ? true : undefined, 'data-paused': pause ? true : undefined, 'data-needs': need ? true : undefined },
     h('button', {
       type: 'button', className: 'bt-thread', 'data-state': state, 'data-thread-id': thread.id, 'aria-label': label, title: reason ?? name,
       'aria-current': active ? 'page' : undefined, tabIndex: shown ? undefined : -1, onClick,
@@ -309,6 +331,18 @@ export function ThreadRow({ thread, actions, rowProps = {}, shown = true }) {
         'aria-label': confirming ? t('Remove {name} from the sidebar? Click again', { name }) : t('Remove {name}', { name }),
         title: confirming ? t('Click again to remove') : t('Remove'), tabIndex: shown ? undefined : -1, onClick: remove, onBlur: () => setConfirming(false),
       }, confirming ? t('Remove') : h(CloseIcon))),
+    // Needs a person: its own line under the name, at every width: the badge and Dismiss, then
+    // the child's reason, cut to one line until it is opened; the whole reason is the tooltip.
+    need ? h('div', { className: 'ot-needs', title: need.title },
+      h('span', { className: 'ot-mode', 'data-mode': 'needs', 'aria-hidden': true }, need.label),
+      h('button', {
+        type: 'button', className: 'ot-needs-why', 'aria-expanded': whyOpen, 'aria-label': `Why ${name} needs a person: ${need.reason}`,
+        tabIndex: shown ? undefined : -1, onClick: () => setWhyOpen(open => !open),
+      }, need.reason),
+      h('button', {
+        type: 'button', className: 'bt-soft bt-soft-sm ot-dismiss', 'aria-label': `Dismiss: ${name} needs a person`, title: 'Someone from the team has it',
+        tabIndex: shown ? undefined : -1, onClick: dismiss,
+      }, 'Dismiss')) : null,
     // Paused: its own line under the name, at every width, with the time left and Resume.
     pause ? h('div', { className: 'ot-paused', title: pause.title },
       h('span', { className: 'ot-mode', 'data-mode': 'paused', 'aria-hidden': true }, pause.label),
@@ -542,6 +576,12 @@ const RESUME_MINUTES_MAX = 24 * 60
 const minutesOf = ms => String(Number.isInteger(ms) && ms >= 60_000 ? Math.round(ms / 60_000) : RESUME_MINUTES_DEFAULT)
 // The read-only tools staff may add, in plain words. The tool's own name is the row's tooltip.
 const ANSWER_TOOLS = [['read', 'Read files'], ['read_image', 'Read images'], ['glob', 'Find files by name'], ['grep', 'Search inside files']]
+// The host's SHARED_NOTES_MAX (src/host/threads.js, which the browser cannot load); a test keeps them equal.
+const SHARED_NOTES_MAX = 32000
+// The host's STRANGER_REPLY_MAX (src/host/threads.js).
+const STRANGER_REPLY_MAX = 1000
+// The host's CODE_WELCOME_MAX (src/host/threads.js).
+const CODE_WELCOME_MAX = 1000
 
 // The Bot team's switch (bt-switch) in a row that is not a label, as the team draws its own: a
 // click on the words must not flip it twice. The switch is named by the words.
@@ -559,8 +599,51 @@ function Field({ label, note, children }) {
     note ? h('span', { className: 'bt-note' }, note) : null)
 }
 
+// The chats staff may name for "needs a person" (host needs-staff.js): the bot's channels' chats,
+// none an answer child answers (the host refuses those too), and the one named now.
+function staffChatOptions(chats, threads, chosen, several) {
+  const answered = new Set(threads.filter(thread => thread.answerChild === true).flatMap(thread => thread.chatIds ?? [thread.chatId]))
+  const options = chats.filter(chat => !answered.has(chat.id)).map(chat => ({ id: chat.id, label: several ? `${chat.name ?? chat.id} · ${chat.channel}` : chat.name ?? chat.id }))
+  return chosen && !options.some(option => option.id === chosen) ? [{ id: chosen, label: 'The chosen chat' }, ...options] : options
+}
+
+// #1713: the people who wrote and were not let in (host answer-strangers.js), newest first;
+// read-only, read when staff open them.
+function StrangerRequests({ botId, confirmedLabel }) {
+  const [shown, setShown] = useState(false)
+  const [requests, setRequests] = useState(null)
+  const [problem, setProblem] = useState(null)
+  useEffect(() => {
+    if (!shown) return undefined
+    let alive = true
+    setProblem(null)
+    call('omni-answer-requests', { botId }).then(
+      reply => { if (alive) setRequests(Array.isArray(reply?.requests) ? reply.requests : []) },
+      (error) => { if (alive) setProblem(error.message) },
+    )
+    return () => { alive = false }
+  }, [shown, botId])
+  const messages = count => `${count} ${count === 1 ? 'message' : 'messages'}`
+  return h('div', { className: 'ot-answer-requests', role: 'group', 'aria-label': 'Requests' },
+    h('div', { className: 'ot-answer-requests-head' },
+      h('span', { className: 'bt-field-label' }, shown && requests !== null ? `Requests (${requests.length})` : 'Requests'),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', 'aria-expanded': shown, onClick: () => setShown(before => !before) }, shown ? 'Hide' : 'Show')),
+    !shown ? null
+      : problem ? h('p', { className: 'ot-picker-problem', role: 'alert' }, hostText(problem))
+      : requests === null ? null
+      : requests.length === 0 ? h('span', { className: 'bt-note' }, 'Nobody yet.')
+      : h('ul', { className: 'ot-requests' }, requests.map(request => h('li', { key: request.chatUuid, className: 'ot-request' },
+        h('span', { className: 'ot-request-who', title: (request.senders ?? []).join(', ') }, (request.senders ?? []).join(' · ')),
+        h('span', { className: 'ot-request-text', title: request.text }, request.text),
+        h('span', { className: 'ot-picker-at' }, `${relativeShort(request.lastAt)} · ${messages(request.count)}`),
+        // #1732: a chat a code from a staff list let in, so staff do not let them in again by hand.
+        request.admitted ? h('span', { className: 'ot-picker-tag' }, t('Admitted by code')) : null,
+        // #1742: a chat whose code the bot's outside check confirmed, with the label staff set for it.
+        request.confirmed && confirmedLabel ? h('span', { className: 'ot-picker-tag' }, confirmedLabel) : null))))
+}
+
 // Owner-only endpoint; no model tool can enable answer mode or widen its tools.
-export function AnswerSettings({ bot, value = {} }) {
+export function AnswerSettings({ bot, value = {}, channels = [], threads = [] }) {
   const [open, setOpen] = useState(false)
   const [enabled, setEnabled] = useState(value.enabled === true)
   const [visibility, setVisibility] = useState(value.visibility ?? 'isolated')
@@ -570,14 +653,33 @@ export function AnswerSettings({ bot, value = {} }) {
   const [graduates, setGraduates] = useState(Number.isInteger(value.graduateAfter))
   const [graduateAfter, setGraduateAfter] = useState(String(value.graduateAfter ?? 5))
   const [resumeMinutes, setResumeMinutes] = useState(minutesOf(value.resumeAfterMs))
+  const [knowledgeFolder, setKnowledgeFolder] = useState(value.knowledgeFolder ?? '')
+  const [personBinding, setPersonBinding] = useState(value.personBinding === true)
+  const [staffChat, setStaffChat] = useState(value.needsStaffChatId ?? '')
+  const [staffChats, setStaffChats] = useState([])
+  const [strangerReply, setStrangerReply] = useState(value.strangerReply ?? '')
+  const [codeWelcome, setCodeWelcome] = useState(value.codeWelcome ?? '')
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState(null)
   useEffect(() => {
     setEnabled(value.enabled === true); setVisibility(value.visibility ?? 'isolated')
     setAllowedTools(value.allowedTools ?? []); setSharedNotes(value.sharedNotes ?? '')
     setNewChildMode(value.newChildMode ?? 'training'); setGraduates(Number.isInteger(value.graduateAfter)); setGraduateAfter(String(value.graduateAfter ?? 5))
-    setResumeMinutes(minutesOf(value.resumeAfterMs))
-  }, [value.enabled, value.visibility, JSON.stringify(value.allowedTools), value.sharedNotes, value.newChildMode, value.graduateAfter, value.resumeAfterMs])
+    setResumeMinutes(minutesOf(value.resumeAfterMs)); setKnowledgeFolder(value.knowledgeFolder ?? ''); setPersonBinding(value.personBinding === true)
+    setStaffChat(value.needsStaffChatId ?? ''); setStrangerReply(value.strangerReply ?? ''); setCodeWelcome(value.codeWelcome ?? '')
+  }, [value.enabled, value.visibility, JSON.stringify(value.allowedTools), value.sharedNotes, value.newChildMode, value.graduateAfter, value.resumeAfterMs, value.knowledgeFolder, value.personBinding, value.needsStaffChatId, value.strangerReply, value.codeWelcome])
+  // The staff chats to pick from, read when the settings open (the picker's own read).
+  const channelIds = channels.map(channel => channel.id).join(',')
+  useEffect(() => {
+    if (!open || channels.length === 0) return undefined
+    let alive = true
+    Promise.all(channels.map(channel => call('omni-thread-chats', { channelId: channel.id }).then(
+      reply => (Array.isArray(reply?.chats) ? reply.chats : []).map(chat => ({ id: chat.id, name: chat.name, channel: channel.name })),
+      (error) => { console.warn('Could not load chats:', error); return [] },
+    ))).then(lists => { if (alive) setStaffChats(lists.flat()) })
+    return () => { alive = false }
+  }, [open, channelIds])
+  const staffOptions = staffChatOptions(staffChats, threads, staffChat, channels.length > 1)
   // Graduation is off unless staff turn it on with a whole number of drafts (host GRADUATE_MAX).
   const count = Number(graduateAfter)
   const countOk = Number.isInteger(count) && count >= 1 && count <= 100
@@ -586,7 +688,15 @@ export function AnswerSettings({ bot, value = {} }) {
   const minutesOk = Number.isInteger(minutes) && minutes >= 1 && minutes <= RESUME_MINUTES_MAX
   const save = async () => {
     setBusy(true); setProblem(null)
-    try { await call('omni-answer-settings', { botId: bot.id, enabled, visibility, allowedTools, sharedNotes, newChildMode, graduateAfter: graduates ? count : null, resumeAfterMs: minutes * 60_000 }); setOpen(false) }
+    // #1704: sent while it is on or being switched off; a bot that never used it saves as before.
+    const person = personBinding || value.personBinding === true ? { personBinding } : {}
+    // #1707: sent while one is named or being cleared; a bot that never named one saves as before.
+    const staff = staffChat || value.needsStaffChatId ? { needsStaffChatId: staffChat || null } : {}
+    // #1713: the same: sent while set or being cleared.
+    const stranger = strangerReply.trim() || value.strangerReply ? { strangerReply: strangerReply.trim() || null } : {}
+    // #1732: the same.
+    const welcome = codeWelcome.trim() || value.codeWelcome ? { codeWelcome: codeWelcome.trim() || null } : {}
+    try { await call('omni-answer-settings', { botId: bot.id, enabled, visibility, allowedTools, sharedNotes, newChildMode, graduateAfter: graduates ? count : null, resumeAfterMs: minutes * 60_000, knowledgeFolder: knowledgeFolder.trim() || null, ...person, ...staff, ...stranger, ...welcome }); setOpen(false) }
     catch (error) { setProblem(error.message) } finally { setBusy(false) }
   }
   const tool = (name, on) => setAllowedTools(before => (on ? [...before.filter(item => item !== name), name] : before.filter(item => item !== name)))
@@ -614,14 +724,58 @@ export function AnswerSettings({ bot, value = {} }) {
             'aria-invalid': !minutesOk || undefined, onChange: event => setResumeMinutes(event.target.value),
           }),
           h('span', { 'aria-hidden': true }, 'minutes'))),
+      h(Field, { label: 'Staff chat when a person is needed', note: 'When a child says its person needs someone from the team, the bot\'s own chat and the child\'s row here show it. Pick a chat only staff are in to get a message there too.' },
+        h('select', { className: 'bt-select ot-answer-staff', value: staffChat, onChange: event => setStaffChat(event.target.value) },
+          h('option', { value: '' }, 'None'),
+          staffOptions.map(option => h('option', { key: option.id, value: option.id }, option.label)))),
+      h(Field, { label: 'Reply to people who are not let in', note: 'Sent once a day to each person no rule lets in. Empty: no reply.' },
+        h('textarea', { className: 'bt-input bt-input-area ot-answer-stranger', maxLength: STRANGER_REPLY_MAX, value: strangerReply, onChange: event => setStrangerReply(event.target.value) })),
+      h(StrangerRequests, { botId: bot.id, confirmedLabel: value.outsideCheck?.label ?? null }),
       h('div', { className: 'ot-answer-tools', role: 'group', 'aria-label': 'Children may also' },
         h('span', { className: 'bt-field-label', 'aria-hidden': true }, 'Children may also'),
         ANSWER_TOOLS.map(([name, label]) => h(SwitchRow, { key: name, label, title: name, on: allowedTools.includes(name), onChange: on => tool(name, on) }))),
+      // #1689: the host checks the folder and keeps its real path; no model tool can set it.
+      h(Field, { label: 'Knowledge folder', note: 'The business\'s own files, such as instructions and FAQ. While a folder is set, children read, find and search files there, and nowhere else. Full path; empty for none.' },
+        h('input', { className: 'bt-input ot-answer-folder', type: 'text', value: knowledgeFolder, title: knowledgeFolder || undefined, placeholder: '/path/to/folder', spellCheck: false, autoComplete: 'off', onChange: event => setKnowledgeFolder(event.target.value) })),
+      h(SwitchRow, { label: 'Bind each child to its person', on: personBinding, onChange: setPersonBinding }),
+      h('p', { className: 'bt-note' }, 'A child then takes the notes and the capability in its person\'s access rule, and answers only messages that rule lets in. Needs isolated visibility, and the file tools off or limited to a knowledge folder.'),
+      // #1732: a person whose first message carries an open code from a staff list is let in (host answer-codes.js).
+      h(Field, { label: t('Message when a code admits someone'), note: t('Sent to the person once a code from a list admits them; their child answers from their next message. Empty: no message, and the child answers the one with the code.') },
+        h('textarea', { className: 'bt-input bt-input-area ot-answer-welcome', maxLength: CODE_WELCOME_MAX, value: codeWelcome, onChange: event => setCodeWelcome(event.target.value) })),
+      h(CodeLists),
+      // #1742: a code from a person not let in is checked with this outside service (host answer-outside-check.js).
+      h(OutsideCheck, { botId: bot.id, value: value.outsideCheck }),
       h(Field, { label: 'Shared notes for collective children' },
-        h('textarea', { className: 'bt-input bt-input-area', maxLength: 8000, value: sharedNotes, onChange: event => setSharedNotes(event.target.value) })),
+        h('textarea', { className: 'bt-input bt-input-area', maxLength: SHARED_NOTES_MAX, value: sharedNotes, onChange: event => setSharedNotes(event.target.value) })),
       problem ? h('p', { className: 'ot-picker-problem', role: 'alert' }, hostText(problem)) : null,
       h('div', { className: 'bt-actions' },
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || (graduates && !countOk) || !minutesOk, onClick: save }, 'Save answer settings'))) : null)
+}
+
+// Staff only (host tool-series.js): an Omni bot whose every turn fails on its tool list takes
+// its next turn with all its tools again. Its chats, automations and settings stay. Every Omni
+// bot has it, the default one too: that can be a channel bot Omni made on its own Session,
+// which cannot start a new conversation either.
+export function RepairTools({ bot }) {
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState(null)
+  const repair = async () => {
+    setBusy(true); setResult(null)
+    try { await call('repair_tool_series', { botId: bot.id }); setResult({ ok: true, text: 'Done. Its next turn starts with all its tools: send it a message.' }) }
+    catch (error) { setResult({ ok: false, text: hostText(error.message) }) } finally { setBusy(false) }
+  }
+  return h('div', null,
+    h('button', { type: 'button', className: 'ot-channel-row', disabled: busy, title: 'For a bot whose every turn fails with a tool error', onClick: repair }, busy ? 'Repairing tools…' : 'Repair tools'),
+    result ? h('p', { className: result.ok ? 'ot-picker-note' : 'ot-picker-problem', role: result.ok ? 'status' : 'alert' }, result.text) : null)
+}
+
+// #1706: messages this bot keeps because their sender is known only by a lid Omni has no phone
+// for yet (host answer-kept.js). Staff see how many wait; the bot answers each once Omni knows
+// the phone or the person writes again, and drops it after the channel's age limit.
+function waitingOf(roster, botId) {
+  const count = roster?.omniAnswerWaiting?.[botId]
+  if (!Number.isInteger(count) || count < 1) return null
+  return { count, label: `${count === 1 ? 'message' : 'messages'} waiting: sender not matched yet`, title: 'Omni does not know this sender\'s phone yet, so their phone access rule cannot match them. The bot answers once Omni learns the phone or the person writes again; after the channel\'s age limit the message is dropped.' }
 }
 
 export function OmniTree(props) {
@@ -634,7 +788,10 @@ export function OmniTree(props) {
   useEffect(() => { startLive(call) }, [])
   if (!isOmniBot(bot)) return null
   const rowProps = rowPropsOf(props, roster?.omniRowProps)
-  const defaultBotId = roster?.omniOwnership?.defaultBotId ?? roster?.eventsBotId ?? bot.id
+  // A saved default whose Bot was removed counts as none set (host subscriptions.js eventsBotId).
+  const saved = roster?.omniOwnership?.defaultBotId
+  const removed = saved != null && roster?.byId !== undefined && roster.byId[saved] === undefined
+  const defaultBotId = (removed ? undefined : saved) ?? roster?.eventsBotId ?? bot.id
   const ownerOf = id => roster?.omniOwnership?.channels?.[id] ?? defaultBotId
   const threads = (Array.isArray(roster?.omniThreads) ? roster.omniThreads : []).filter(thread => (thread.ownerBotId ?? ownerOf(thread.channelId)) === bot.id)
   const ownedChannels = state.channels.filter(channel => ownerOf(channel.id) === bot.id)
@@ -659,8 +816,12 @@ export function OmniTree(props) {
   })
   const plus = plusOf(roster, state)
   const listed = new Set(ownedChannels.map(channel => channel.id))
+  const waiting = waitingOf(roster, bot.id)
   return h('div', { className: 'ot-tree', role: 'group', 'aria-label': t('{name}\'s channels', { name: bot.name }) },
-    bot.id !== defaultBotId ? h(AnswerSettings, { bot, value: roster?.omniAnswers?.[bot.id] }) : null,
+    waiting ? h('div', { className: 'ot-channel-row ot-waiting', role: 'status', title: waiting.title, 'aria-label': `${waiting.count} ${waiting.label}` },
+      h('span', { className: 'ot-count', 'aria-hidden': true }, String(waiting.count)), h('span', { className: 'ot-waiting-text', 'aria-hidden': true }, waiting.label)) : null,
+    h(AnswerSettings, { bot, value: roster?.omniAnswers?.[bot.id], channels: ownedChannels, threads }),
+    h(RepairTools, { bot }),
     bot.id === defaultBotId ? h('button', { type: 'button', className: 'ot-channel-row', onClick: () => setCreatingBot(value => !value) }, 'Add channel bot') : null,
     bot.id === defaultBotId && (creatingBot || roster?.omniBotProposals?.length > 0) ? h(ChannelBotForm, { channels: state.channels, roster, onClose: () => setCreatingBot(false) }) : null,
     ownedChannels.map(channel => h(ChannelItem, {
@@ -730,6 +891,10 @@ export const OMNI_TREE_CSS = `
 .ot-chevron svg{width:12px;height:12px}
 .ot-channel-row[aria-expanded=true] .ot-chevron{transform:rotate(90deg)}
 .ot-channel-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ot-waiting{box-sizing:border-box;align-items:flex-start;cursor:default;color:var(--bt-ink-2);font-size:12.5px;line-height:18px}
+.ot-waiting:hover{background:none}
+.ot-waiting .ot-count{background:color-mix(in srgb,var(--bt-star, #ff9800) 15%,transparent);color:color-mix(in srgb,var(--bt-star, #ff9800) 72%,var(--bt-ink))}
+.ot-waiting-text{flex:1;min-width:0;overflow-wrap:anywhere}
 .ot-count{flex:none;min-width:18px;padding:0 5px;border-radius:9px;background:var(--bt-accent, #22d3ee);color:#fff;font-size:11px;line-height:18px;text-align:center;font-weight:600}
 .ot-plus{display:grid;place-items:center;flex:none;width:24px;height:24px;padding:0;border:0;border-radius:7px;background:none;color:var(--bt-ink-2);cursor:pointer;opacity:.55;transition:opacity .12s}
 /* The + is always there, faint, so it can be found; it is full on a channel's hover or focus and while its picker is open. */
@@ -778,6 +943,13 @@ export const OMNI_TREE_CSS = `
 .ot-paused{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;flex-basis:100%;grid-column:1/-1;min-width:0;padding:0 4px 4px 28px}
 .ot-paused-left{flex:1 0 auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .ot-paused .ot-resume{height:24px;padding:0 10px}
+/* An answer child whose person needs someone from the team: under its name and aligned with it, at every width, the badge and staff's Dismiss on one line, the child's reason on the next, cut to one line until it is opened. */
+.ot-mode[data-mode=needs]{color:color-mix(in srgb,var(--bt-danger, #dc2626) 72%,var(--bt-ink));background:color-mix(in srgb,var(--bt-danger, #dc2626) 14%,transparent)}
+.ot-needs{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;flex-basis:100%;grid-column:1/-1;min-width:0;padding:0 4px 4px 28px}
+.ot-needs .ot-dismiss{order:1;margin-left:auto;height:24px;padding:0 10px}
+.ot-needs-why{order:2;flex:1 1 100%;min-width:0;padding:0;border:0;background:none;color:var(--bt-ink-2);font:inherit;font-size:11px;line-height:16px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.ot-needs-why[aria-expanded=true]{white-space:normal;overflow-wrap:anywhere}
+.ot-needs-why:focus-visible{outline:2px solid var(--bt-accent, #22d3ee);outline-offset:1px;border-radius:4px}
 .ot-answer-minutes{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--bt-ink-2)}
 ${stackedRow('.ot-thread[data-answer]:has(.ot-thread-reason)')}
 @container ot-tree (max-width:259px){${stackedRow('.ot-thread[data-answer]')}}
@@ -790,8 +962,17 @@ ${stackedRow('.ot-thread[data-answer]:has(.ot-thread-reason)')}
 .ot-answer .bt-note{margin:0}
 .ot-answer-tools{display:grid;gap:8px}
 .ot-answer .ot-answer-count{width:88px}
+.ot-answer .ot-answer-folder{box-sizing:border-box;width:100%;min-width:0}
+.ot-answer .ot-answer-staff{box-sizing:border-box;width:100%;min-width:0}
 .ot-answer .bt-input[aria-invalid=true]{border-color:var(--bt-danger, #dc2626)}
 .ot-answer .bt-actions{justify-content:flex-end}
+.ot-answer-requests{display:grid;gap:6px;min-width:0}
+.ot-answer-requests-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.ot-requests{display:grid;gap:6px;max-height:220px;margin:0;padding:0;overflow-y:auto;list-style:none}
+.ot-request{display:grid;gap:1px;min-width:0;padding:6px 8px;border:1px solid var(--bt-line, rgba(127,127,127,.2));border-radius:8px}
+.ot-request-who,.ot-request-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;line-height:17px}
+.ot-request-who{color:var(--bt-ink);font-variant-numeric:tabular-nums}
+.ot-request-text{color:var(--bt-ink-2)}
 .ot-thread-remove[data-confirm]{color:var(--bt-danger, #dc2626)}
 .ot-thread-problem{flex-basis:100%;padding:0 8px 3px 28px;font-size:11px;color:var(--bt-danger, #dc2626)}
 .ot-picker{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin:2px 0 4px;padding:6px;border:1px solid var(--bt-line, rgba(127,127,127,.2));border-radius:10px;background:var(--bt-surface, transparent)}
@@ -821,4 +1002,4 @@ ${stackedRow('.ot-thread[data-answer]:has(.ot-thread-reason)')}
 @keyframes ot-in{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){.ot-chats{transition:none}.ot-chats .ot-thread{animation:none}.ot-chevron{transition:none}.ot-thread-acts{transition:none}}
 body[data-omni-thread] .bt-voice,body[data-omni-thread] .bt-plus,body[data-omni-thread] .bt-composer-model,body[data-omni-thread] .bt-mw-dock,body[data-omni-thread] .bt-btw-dock{display:none!important}
-`
+${CODE_LISTS_CSS}${OUTSIDE_CHECK_CSS}`

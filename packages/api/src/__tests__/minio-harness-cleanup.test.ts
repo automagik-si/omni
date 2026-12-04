@@ -66,6 +66,7 @@ class FakeDocker {
   private readonly psRows: FakePsRow[];
   private readonly psFails: boolean;
   private readonly rmFailures: Map<string, number>;
+  private readonly pullFailures: Map<string, number>;
 
   constructor(
     containerIds: string[],
@@ -76,6 +77,7 @@ class FakeDocker {
       psRows?: FakePsRow[];
       psFails?: boolean;
       rmFailures?: Record<string, number>;
+      pullFailures?: Record<string, number>;
     } = {},
   ) {
     this.containerIds = [...containerIds];
@@ -85,13 +87,15 @@ class FakeDocker {
     this.psRows = options.psRows ?? [];
     this.psFails = options.psFails ?? false;
     this.rmFailures = new Map(Object.entries(options.rmFailures ?? {}));
+    this.pullFailures = new Map(Object.entries(options.pullFailures ?? {}));
   }
 
   runSync = (command: string[]): { exitCode: number; stdout: string; stderr: string } => {
     this.calls.push([...command]);
     this.beforeCommand?.(command);
     const operation = command[1];
-    if (operation === 'pull') return { exitCode: 0, stdout: '', stderr: '' };
+    if (operation === 'pull') return this.handlePull(command.at(-1)!);
+    if (operation === 'tag') return { exitCode: 0, stdout: '', stderr: '' };
     if (operation === 'run') return this.handleRun();
     if (operation === 'inspect') return this.handleInspect(command);
     if (operation === 'ps') return this.handlePs(command);
@@ -100,6 +104,15 @@ class FakeDocker {
     if (operation === 'stop') return this.handleStop(command.at(-1)!);
     throw new Error(`Unexpected fake Docker command: ${command.join(' ')}`);
   };
+
+  private handlePull(image: string): { exitCode: number; stdout: string; stderr: string } {
+    const failuresRemaining = this.pullFailures.get(image) ?? 0;
+    if (failuresRemaining > 0) {
+      this.pullFailures.set(image, failuresRemaining - 1);
+      return { exitCode: 1, stdout: '', stderr: `pull access denied for ${image}` };
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  }
 
   private handleRun(): { exitCode: number; stdout: string; stderr: string } {
     const containerId = this.containerIds.shift();
@@ -169,6 +182,7 @@ function setup(
     psRows?: FakePsRow[];
     psFails?: boolean;
     rmFailures?: Record<string, number>;
+    pullFailures?: Record<string, number>;
     initialClockMs?: number;
   } = {},
 ): {
@@ -191,6 +205,7 @@ function setup(
     psRows: options.psRows,
     psFails: options.psFails,
     rmFailures: options.rmFailures,
+    pullFailures: options.pullFailures,
   });
   const fakeProcess = new FakeProcessHooks(events);
   const cleanupFailures: string[] = [];
@@ -790,5 +805,60 @@ describe('pickMinioHostPort', () => {
     expect(pickMinioHostPort(() => 0)).toBe(20000);
     expect(pickMinioHostPort(() => 0.5)).toBe(26384);
     expect(pickMinioHostPort(() => 0.999999999)).toBe(32767);
+  });
+});
+
+describe('MinIO image pull', () => {
+  test('a Docker Hub refusal falls back to the Chainguard image and re-tags it as minio/minio', async () => {
+    const fake = setup(['container-mirror'], { pullFailures: { 'minio/minio': 1 } });
+
+    await expect(fake.getSharedMinio()).resolves.toMatchObject({ endpoint: 'http://127.0.0.1:26384' });
+
+    expect(fake.docker.operations('pull')).toEqual([
+      ['docker', 'pull', 'minio/minio'],
+      ['docker', 'pull', 'cgr.dev/chainguard/minio:latest'],
+    ]);
+    expect(fake.docker.operations('tag')).toEqual([
+      ['docker', 'tag', 'cgr.dev/chainguard/minio:latest', 'minio/minio'],
+    ]);
+    // The container still runs the canonical image name.
+    expect(fake.docker.operations('run')[0]).toContain('minio/minio');
+  });
+
+  test('both registries refusing once is retried after a backoff instead of failing the launch', async () => {
+    const fake = setup(['container-retry'], {
+      pullFailures: { 'minio/minio': 1, 'cgr.dev/chainguard/minio:latest': 1 },
+    });
+    const before = fake.dependencies.now();
+
+    await expect(fake.getSharedMinio()).resolves.toMatchObject({ endpoint: 'http://127.0.0.1:26384' });
+
+    expect(fake.docker.operations('pull').map((command) => command[2])).toEqual([
+      'minio/minio',
+      'cgr.dev/chainguard/minio:latest',
+      'minio/minio',
+    ]);
+    expect(fake.docker.operations('tag')).toHaveLength(0);
+    expect(fake.dependencies.now() - before).toBeGreaterThanOrEqual(2_000);
+  });
+
+  test('every attempt refused on both registries fails without running a container, and is not cached', async () => {
+    const fake = setup(['container-after-outage'], {
+      pullFailures: { 'minio/minio': 3, 'cgr.dev/chainguard/minio:latest': 3 },
+    });
+
+    const error = await fake.getSharedMinio().then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('docker pull minio/minio failed after 3 attempts');
+    expect((error as Error).message).toContain('pull access denied for cgr.dev/chainguard/minio:latest');
+    expect(fake.docker.operations('pull')).toHaveLength(6);
+    expect(fake.docker.operations('run')).toHaveLength(0);
+
+    // The registries recover: the next suite retries the pull and launches.
+    await expect(fake.getSharedMinio()).resolves.toMatchObject({ endpoint: 'http://127.0.0.1:26384' });
+    expect(fake.docker.operations('pull')).toHaveLength(7);
   });
 });

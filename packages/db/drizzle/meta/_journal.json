@@ -692,7 +692,42 @@
       "idx": 98,
       "version": "7",
       "when": 1789600000000,
-      "tag": "0098_zenvia_media_hosts",
+      "tag": "0098_clear_telegram_pictures",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1789700000000,
+      "tag": "0099_zenvia_connector",
+      "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1789800000000,
+      "tag": "0100_zenvia_connector_reopen",
+      "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1789900000000,
+      "tag": "0101_media_content_cost_usd_from_cents",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1790000000000,
+      "tag": "0102_tenant_key_budget_used",
+      "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1790100000000,
+      "tag": "0103_zenvia_media_hosts",
       "breakpoints": true
     }
   ]

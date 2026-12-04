@@ -2,11 +2,13 @@
 // starts a run for each match (subscriptions.js). Each kind of event has a durable consumer
 // on omni, named after this host; the host streams it (SSE), handles each event, then acks
 // its journal position. Delivery is at least once: a restart can replay an unacked row.
-// A consumer is streamed only while an active subscription needs its kind.
+// A consumer is streamed only while an active subscription needs its kind; the sync.* one, only
+// while a chat backfill is unfinished (backfill.js), whose rows it feeds and never the answers.
 import { hostname } from 'node:os'
 import { z } from 'zod'
 import { answerIntake } from './answer-intake.js'
 import { answerAutomationMatcher } from './answer-automations.js'
+import { answerKept } from './answer-kept.js'
 
 const BACKOFF_MS = [2_000, 5_000, 15_000, 60_000]
 const MEDIA_LOOKUP_ATTEMPTS = 3
@@ -45,6 +47,7 @@ function backoff(ms, signal) {
 export const STREAMS = [
   { suffix: 'own-reactions', eventType: 'reaction.received', kinds: ['reaction'], filters: [{ field: 'rawPayload.isFromMe', operator: 'eq', value: true }] },
   { suffix: 'messages', eventType: 'message.received', kinds: ['message', 'mention', 'keyword', 'voice', 'media'] },
+  { suffix: 'backfills', eventType: 'sync.*', kinds: [], backfills: true },
 ]
 
 // Emoji arrive with or without the variation selector (❤ vs ❤️); compare without it.
@@ -244,9 +247,37 @@ export function install(rt) {
     if (cancelled(controller)) return 'cancelled'
     await rt.waitChannelOwnership?.(row.instanceId)
     rt.syncAnswerSubscriptions?.()
-    const answerRelevant = Object.values(state.subscriptions ?? {}).some(sub => typeof sub.answerBotId === 'string' && matches(sub, row))
+    const answerSub = Object.values(state.subscriptions ?? {}).find(sub => typeof sub.answerBotId === 'string' && matches(sub, row))
+    const answerRelevant = answerSub !== undefined
       || (ownerReceipt(row.rawPayload, row.externalId) && rt.answerStaffThread?.(row) !== undefined)
-    const answerAllowed = answerRelevant ? await admitAnswer(row) : false
+    let refusal
+    const admission = answerRelevant ? await admitAnswer(row, { detail: true, refused: (why, { minutes, blocked }) => { refusal = { why, minutes, blocked } } }) : false
+    // #1732: a sender refused only by the allowlist's default, or known only by their lid, whose
+    // message carries an open code from a staff list is let in now (answer-codes.js); with the
+    // bot's welcome set, the welcome answers this message and the child gets nothing of it.
+    const coded = answerSub && ['denied', 'unmatched'].includes(refusal?.why) && refusal.blocked !== true
+      ? await rt.answerCode?.(row, answerSub.answerBotId) : undefined
+    if (coded) refusal = undefined
+    const admitted = coded?.admission ?? admission
+    // #1706: a sender known only by their lid is kept, before this row is acked, and checked
+    // again once their phone may be known; a person's admitted message first hands over the
+    // ones their chat kept.
+    if (refusal?.why === 'unmatched' && answerSub) await kept.keep(row, { botId: answerSub.answerBotId, minutes: refusal.minutes })
+    // #1713: a sender no rule lets in, and none blocks, gets the bot's reply, if it has one (answer-strangers.js).
+    // A valid code above is no refusal, so it gets none.
+    else if (refusal?.why === 'denied' && answerSub) await rt.answerStranger?.(row, answerSub.answerBotId, refusal)
+    else if (admitted !== false && 'person' in admitted && row.rawPayload?.isFromMe !== true) await kept.release(row.chatUuid, admitted)
+    // #1742: still refused so, after its note or keep, a code in it is checked with the bot's
+    // outside service, if it has one (answer-outside-check.js); the person stays not let in. Such
+    // a message got no stranger reply above.
+    if (answerSub && ['denied', 'unmatched'].includes(refusal?.why) && refusal.blocked !== true) await rt.answerOutsideCheck?.(row, answerSub.answerBotId)
+    return dispatch(row, coded?.welcomed ? false : admitted, controller)
+  }
+
+  // What follows admission, for a live row and for a kept one (`answerOnly`: only the answer
+  // subscriptions, which did not take it when it arrived).
+  async function dispatch(row, admission, controller, { answerOnly = false } = {}) {
+    const answerAllowed = admission !== false
     // Staff take-over comes before any dispatch, and its pause is saved before this row is
     // acked. The staff message itself is nobody's to answer.
     const staff = answerAllowed ? await staffOf(row) : undefined
@@ -257,8 +288,12 @@ export function install(rt) {
     }
     // A message that claims the number's own side never reaches an answer child as the person's.
     const ownSide = row.rawPayload?.isFromMe === true
-    const due = () => Object.values(state.subscriptions ?? {}).filter(sub => matches(sub, row) && !((ownSide || !answerAllowed) && typeof sub.answerBotId === 'string')
-      && (rt.automationOwned?.(sub, { instanceId: row.instanceId }) ?? true))
+    // #1704: on a bot with person binding, the person whose rule admitted it, and whether their
+    // chat's child takes it (a person-bound chat takes only its own person's).
+    const binding = answerAllowed && !ownSide ? rt.answerPerson?.(row, admission.person ?? null) : undefined
+    const held = binding?.held === true
+    const due = () => Object.values(state.subscriptions ?? {}).filter(sub => matches(sub, row) && !((ownSide || !answerAllowed || held) && typeof sub.answerBotId === 'string')
+      && (!answerOnly || typeof sub.answerBotId === 'string') && (rt.automationOwned?.(sub, { instanceId: row.instanceId }) ?? true))
     if (due().length === 0) return 'unmatched'
     // Before any child creation or wake-up. Keep ordinary subscriptions running;
     // the journaled message remains available through chat history afterwards.
@@ -276,7 +311,7 @@ export function install(rt) {
       if (skipAnswer && typeof sub.answerBotId === 'string') continue
       if (rt.automationOwned?.(sub, event) === false) continue
       try {
-        await rt.fireSubscription(sub, { ...event, ref: row.id })
+        await rt.fireSubscription(sub, { ...event, ref: row.id, ...(binding?.personRuleId !== undefined && typeof sub.answerBotId === 'string' ? { personRuleId: binding.personRuleId } : {}) })
       } catch (error) {
         rt.warn('ds-bot: subscription %s did not start: %s', sub.name, error?.message ?? error)
       }
@@ -340,6 +375,9 @@ export function install(rt) {
       try {
         await ensureConsumer(stream)
         if (cancelled(controller)) return
+        // What a job did while this stream was down: its own route says where it stands.
+        if (stream.backfills) await rt.backfillRefresh?.()
+        if (cancelled(controller)) return
         const after = cursors()[stream.suffix]
         const response = await rt.omniRequest('GET', `/events/consumers/${encodeURIComponent(consumerName(stream.suffix))}/stream`, {
           signal: controller.signal, headers: { accept: 'text/event-stream', ...(after ? { 'last-event-id': after } : {}) },
@@ -356,7 +394,7 @@ export function install(rt) {
           const row = parsed.data
           const cursor = row.journalSeq ?? Number(frame.id)
           if (!Number.isSafeInteger(cursor) || cursor < 0) continue
-          const handled = await handle(row, controller)
+          const handled = stream.backfills ? await rt.backfillEvent?.(row) ?? 'ignored' : await handle(row, controller)
           if (handled === 'cancelled' || (handled === 'unmatched' && cancelled(controller))) break
           await ack(stream, cursor)
           if (mediaLookupFailure?.id === row.id) mediaLookupFailure = undefined
@@ -384,7 +422,7 @@ export function install(rt) {
     rt.syncAnswerSubscriptions?.()
     const active = Object.values(state.subscriptions ?? {}).filter(sub => sub.on)
     for (const stream of STREAMS) {
-      const wanted = configured && active.some(sub => stream.kinds.includes(sub.trigger.kind))
+      const wanted = configured && (stream.backfills ? rt.backfillsUnfinished?.() === true : active.some(sub => stream.kinds.includes(sub.trigger.kind)))
       let current = loops.get(stream.suffix)
       if (!wanted && current) current.controller.abort()
       if (wanted && current?.controller.signal.aborted) {
@@ -403,20 +441,33 @@ export function install(rt) {
     }
   }
 
+  const kept = answerKept(rt, {
+    admit: admitAnswer,
+    dispatch: async (row, admission) => {
+      if (stopped) return 'cancelled'
+      await rt.waitChannelOwnership?.(row.instanceId)
+      rt.syncAnswerSubscriptions?.()
+      return dispatch(row, admission, new AbortController(), { answerOnly: true })
+    },
+  })
+
   rt.syncOmniEvents = () => {
     if (stopped) return syncTail
     syncTail = syncTail.then(sync).catch(error => rt.warn('ds-bot: omni events: %s', error))
     return syncTail
   }
   rt.omniEventsView = () => ({ listening: [...loops].filter(([, entry]) => !cancelled(entry.controller)).map(([suffix]) => suffix) })
-  ctx.effect(() => rt.hooks.live(() => ({ omniEvents: rt.omniEventsView() })), 'ds-bot: omni events view')
+  // #1706: per answer Bot, how many kept messages wait for staff's eyes (its sidebar marker).
+  ctx.effect(() => rt.hooks.live(() => ({ omniEvents: rt.omniEventsView(), omniAnswerWaiting: kept.waitingView() })), 'ds-bot: omni events view')
   ctx.effect(() => {
     const timer = setInterval(rt.syncOmniEvents, 30_000)
-    const startup = Promise.resolve().then(() => rt.load()).then(rt.syncOmniEvents, () => {})
+    const startup = Promise.resolve().then(() => rt.load()).then(() => { kept.arm(); return rt.syncOmniEvents() }, () => {})
     rt.quiesceOmniEvents = () => {
       if (drain) return drain
       stopped = true
       clearInterval(timer)
+      kept.stop()
+      const outside = rt.stopAnswerOutsideCheck?.()
       for (const entry of loops.values()) entry.controller.abort()
       // Stop synchronously, but retain stopped tasks until every ingress await settles.
       // No sync can start another run after stopped, so this final census is complete.
@@ -424,6 +475,8 @@ export function install(rt) {
         await startup
         await syncTail
         await Promise.all([...loops.values()].map(entry => entry.task))
+        await kept.settled()
+        await outside
       })()
       return drain
     }

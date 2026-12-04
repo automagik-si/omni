@@ -20,11 +20,21 @@ sandbox, whether the CLI or the Automagik app installed it. Ports are picked onc
 the CLI that installed it. Running a newer CLI's `omni install --sandbox` moves
 it to that version, keeping data, ports and the API key.
 
+The runtime installs that version from its own release package
+(`automagik-omni-<version>.tgz`), downloaded from Omni's GitHub release into
+`<home>/releases/` and checked against the sha256 in the signed release lane
+(`omni-lane/README.md`), not from the npm registry. A version the lane does not
+list (a release from before it) still comes from npm, as before. `--package
+<spec>` overrides both.
+
 ## Who runs the supervisor
 
 With `--at-login`, the launchd agent or `systemd --user` unit does, at every
-login. Without it, the supervisor still goes to the user's service manager, for
-this login only: a transient `systemd --user` service
+login. On Linux, `--at-login` requires a reachable systemd user manager, even with
+`--no-start`. Reinstall with `--no-at-login` on the same `--home` to remove an
+existing at-login unit and run Omni for this session only. Without at-login, the
+supervisor still goes to the user's service manager for this login only. It runs
+as a transient `systemd --user` service
 (`omni-sandbox-<hash>-session.service`, collected once it stops) or a launchd
 job in the GUI domain whose plist stays in `<home>/run`. So it belongs to
 neither the CLI nor whatever ran the CLI. An app that runs `omni install
@@ -83,7 +93,7 @@ and their local media directory.
 ## Commands
 
 ```sh
-omni install --sandbox [--home <dir>] [--at-login] [--no-start] [--package <spec>]
+omni install --sandbox [--home <dir>] [--at-login | --no-at-login] [--no-start] [--package <spec>]
                        [--pg-password-file <file>] [--autopg-tarball <file>] [--json]
 omni sandbox status    [--home <dir>] [--json]
 omni sandbox start     [--home <dir>] [--json]
@@ -101,7 +111,8 @@ With `--json`, each command prints one line:
  "ports":{"api":18882,"pg":15432,"nats":14222},"pid":4242,"logsDir":"…/logs"}
 ```
 
-On failure it prints `{"ok":false,…,"error":"…"}`. Exit codes:
+On failure it prints `{"ok":false,…,"error":"…"}`. The `installed` field is true
+when the home has readable sandbox state. Exit codes:
 
 - `0`: ok
 - `1`: failed, for example the API did not answer within 3 minutes
@@ -136,8 +147,10 @@ else as a pointer to `<home>/logs/update.log`. No text from the log itself is se
 result written after the update started (none yet, a log cut short or too large to read, or an
 update recorded by an older Omni), the message stays the plain one.
 
-The update only takes a version npm publishes on the sandbox's channel (`latest`, or `next` for a
-prerelease), and only one update runs at a time.
+The update only takes the version the sandbox's channel names now (`latest`, or `next` for a
+prerelease) on Omni's signed release lane, else on npm when the lane cannot be read or names no release yet, and only one
+update runs at a time. The new version's CLI runs from its verified release package
+(`bun x --bun --package <home>/releases/automagik-omni-<version>.tgz omni install --sandbox …`).
 
 ## External system service (Linux)
 
@@ -249,7 +262,7 @@ Do not manually stop or kill the unit during an update; forced stops, filesystem
 and interrupted installs can still require operator recovery.
 
 **One manual upgrade is required for supervisors predating this protocol**, including
-the lembr incident's `2.261104.23`. Stop the external unit, install a release containing
+an earlier incident's `2.261104.23`. Stop the external unit, install a release containing
 this fix as the service user with `--no-start`, then start the unit. The updated handoff
 refuses an older running supervisor with the fixed reason above. An entirely old runtime
 still runs its old handoff code; this change cannot retroactively add that refusal before
@@ -263,8 +276,8 @@ the API gets:
 
 - `SENTRY_DSN=""`: no crash reports or traces (without it, the API reports to Omni's own
   Sentry project);
-- `OMNI_UPDATE_CHECK=false` and no `OMNI_UPDATE_COMMAND`: the npm registry is never read and
-  updates from the app are off;
+- `OMNI_UPDATE_CHECK=false` and no `OMNI_UPDATE_COMMAND`: neither the release lane nor the npm
+  registry is read, and updates from the app are off;
 - `OMNI_PLUGIN_LANE=off`: no plugin lane is read.
 
 The app also starts the supervisor itself with `OMNI_TELEMETRY=false` and
@@ -314,11 +327,12 @@ other platforms too.
 
 ## Requirements
 
-- macOS or Linux (WSL included; `--at-login` on WSL needs systemd enabled).
+- macOS or Linux (WSL included). On Linux, `--at-login` needs the systemd user manager.
 - `bun`, since the CLI itself runs on it.
-- Network on the first install: bun fetches `@automagik/omni` (and `pgserve`
-  off the autopg platforms) into `<home>/runtime`, and nats-server comes from
-  its GitHub release. Postgres comes from autopg's GitHub release (see
+- Network on the first install: the release package comes from Omni's GitHub
+  release, bun installs it (and `pgserve` off the autopg platforms) into
+  `<home>/runtime` with its third-party dependencies from the npm registry, and
+  nats-server comes from its GitHub release. Postgres comes from autopg's GitHub release (see
   Postgres), or else pgserve fetches it into `<home>/pgserve`.
 
 ## Relation to omnid

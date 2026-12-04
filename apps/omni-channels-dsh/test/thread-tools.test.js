@@ -6,25 +6,31 @@
 // DSH's tool pipeline is played here in its order: the tools/pre-execute waterfall, the
 // approval card when it asks (DSH's answerer is the last link), the guards, then the tool.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as toolFs from '@deepseek-ai/dsh-tool-fs'
+import * as toolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 import { defineTool, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { START_TASK_REFUSAL } from '../src/host/grants.js'
 import { MEDIA_FILE_BYTES } from '../src/host/omni.js'
 import { NEEDS_NEWER_TEAM } from '../src/host/resume-hook.js'
 import { NOT_LINKED } from '../src/host/thread-keys.js'
 import { RUNS_KEPT, isAskRun } from '../src/host/subscriptions.js'
-import { AUTO_PRESET, FREE_REACTIONS_DEFAULT, isFreeReaction, NOT_A_THREAD, permissionsOf, withoutThreadTools } from '../src/host/thread-tools.js'
-import { THREAD_DEFAULTS, threadDefaultsOf, threadInstructions, THREAD_TOOLS } from '../src/host/threads.js'
-import { answerBench, ANSWER_MASTER, askedOf, boot, CHAT, ELSEWHERE, CHATS, dsh, flush, GROUP, guarded, homeFor, INSTANCE, keysOf, MESSAGE_IDS, PNG, preExecute, record, resetFetch, saved, teamState, fakeOmni, until, use } from './thread-fixture.js'
+import { AUTO_PRESET, FREE_REACTIONS_DEFAULT, isFreeReaction, knowledgeRefusalOf, NOT_A_THREAD, permissionsOf, restrictableToolNamesOf, withoutThreadTools } from '../src/host/thread-tools.js'
+import { ANSWER_CHAT_TOOLS, ANSWER_EXTRA_TOOLS, KNOWLEDGE_FOLDER_REFUSAL, THREAD_DEFAULTS, threadDefaultsOf, threadInstructions, THREAD_TOOLS } from '../src/host/threads.js'
+import { matches } from '../src/host/omni-events.js'
+import { PRESET_TOOLS } from './team.js'
+import { answerBench, ANSWER_MASTER, askedOf, boot, CHAT, defaultAnswerState, ELSEWHERE, CHATS, dsh, flush, GROUP, guarded, homeFor, INSTANCE, keysOf, MESSAGE_IDS, OTHER_INSTANCE, PNG, preExecute, record, resetFetch, saved, signal, teamState, fakeOmni, until, use, watchedOmni } from './thread-fixture.js'
 
 afterEach(resetFetch)
 
@@ -68,7 +74,7 @@ function presetsFake({ auto = true } = {}) {
 // pictures or not; `store` is DSH's attachment service, or none; `presets` DSH's permission
 // presets, or none.
 const mocked = new WeakSet()
-async function bench(t, { chat = CHAT, sees = true, store = pictureStore(), mask = false, state, presets } = {}) {
+async function bench(t, { chat = CHAT, sees = true, store = pictureStore(), mask = false, state, presets, stops } = {}) {
   // One test may make several benches; its timers are mocked once.
   if (!mocked.has(t)) t.mock.timers.enable({ apis: ['setTimeout'] })
   mocked.add(t)
@@ -76,7 +82,7 @@ async function bench(t, { chat = CHAT, sees = true, store = pictureStore(), mask
   const home = homeFor(t, omni, state)
   const llm = { resolveModelInfo: async (provider, model) => ({ id: `${provider}/${model}`, inputModalities: sees ? ['text', 'image'] : ['text'] }) }
   const services = { llm, ...(store ? { attachments: store } : {}), ...(presets ? { permissionPresets: presets } : {}) }
-  const run = await boot(t, home, { services })
+  const run = await boot(t, home, { services, stops })
   const added = await run.channels.threads.add(INSTANCE, chat)
   assert.equal(added.ok, true, added.reason)
   await flush()
@@ -496,6 +502,123 @@ async function answer(run, sessionId, words, { reason = { kind: 'completed' }, p
   await until(() => archivings(run, sessionId) > before && (!settles || askOf(run, sessionId) === undefined) && (postsTo === undefined || run.agentOf(postsTo).calls.length > posted))
 }
 const textOf = message => message.content.map(block => block.text).join('')
+
+// agent/created as DSH runs it: cordis runs prepended listeners first, the latest prepended
+// first, then the others in the order they were added (the cordis test below checks it). The
+// fake context keeps every listener in the order it was added and marks a prepended one only in
+// ctx.calls.
+async function agentCreated(run, agent) {
+  const all = run.ctx.listeners.get('agent/created') ?? []
+  const prepended = run.ctx.calls.filter(call => call === 'on agent/created' || call === 'on agent/created (prepend)').map(call => call.endsWith('(prepend)'))
+  assert.equal(prepended.length, all.length)
+  for (const listener of [...all.filter((_, at) => prepended[at]).reverse(), ...all.filter((_, at) => !prepended[at])]) await listener({ agent })
+}
+
+test("an ask run's own deny is noted once as Omni's rule; a read, another gate's deny and start_task's deny add no note of the ask's", async (t) => {
+  const { run, thread } = await bench(t, { stops: 'record' })
+  const { sessionId } = await askFrom(run, thread, 'x')
+  const notesOf = id => run.stops.notes.filter(note => note.sessionId === id)
+  const reason = "This Session answers a chat thread's question and only reads: omni_send is not allowed here. Answer with what you found, and say what you would do instead."
+  assert.deepEqual(await preExecute(run, 'omni_send', sessionId, {}, undefined, { callId: 'call-1' }), { kind: 'deny', reason })
+  assert.deepEqual(notesOf(sessionId), [{ sessionId, detail: { why: 'rule', tool: 'omni_send', callId: 'call-1', text: reason }, agent: run.agentOf(sessionId) }])
+  assert.deepEqual(await preExecute(run, 'read', sessionId), { kind: 'allow' })
+  assert.deepEqual(await preExecute(run, 'omni_call', sessionId, { method: 'GET' }), { kind: 'allow' })
+  assert.deepEqual(await preExecute(run, 'bash', sessionId, {}, { kind: 'deny', reason: 'no' }), { kind: 'deny', reason: 'no' })
+  assert.equal(notesOf(sessionId).length, 1)
+  assert.deepEqual(await preExecute(run, 'start_task', sessionId, {}, undefined, { callId: 'call-2' }), { kind: 'deny', reason: START_TASK_REFUSAL })
+  assert.equal(notesOf(sessionId).length, 2)
+  assert.deepEqual(notesOf(sessionId)[1], { sessionId, detail: { why: 'rule', tool: 'start_task', callId: 'call-2', text: START_TASK_REFUSAL }, agent: run.agentOf(sessionId) })
+  take(run, sessionId)
+  await answer(run, sessionId, 'x', { postsTo: thread.sessionId })
+  assert.deepEqual(await preExecute(run, 'bash', sessionId), { kind: 'allow' })
+  assert.equal(notesOf(sessionId).length, 2)
+})
+
+test("an ask run's Session is named as the Omni Bot's, labelled with its thread's chat, while its record is open", async (t) => {
+  const { run, thread } = await bench(t, { stops: 'record' })
+  const { sessionId } = await askFrom(run, thread, 'x')
+  assert.deepEqual(run.stops.ownerOf(sessionId), { botId: 'm1', label: thread.chatName })
+  take(run, sessionId)
+  await answer(run, sessionId, 'x', { postsTo: thread.sessionId })
+  assert.equal(run.stops.ownerOf(sessionId), undefined)
+})
+
+test("a thread kept on DSH's default permissions notes no stop, whether Auto review is off, missing or could not be set, or the thread left it: none of its steps was refused", async (t) => {
+  const presets = presetsFake({ auto: false })
+  const { run, thread } = await bench(t, { presets, stops: 'record' })
+  const restore = () => agentCreated(run, run.freshAgent(thread.sessionId))
+  // The thread's agent was set up: its tools run natively, and it stayed on DSH's default.
+  assert.ok(run.executors.some(entry => entry.sessionId === thread.sessionId))
+  assert.deepEqual(presets.sets, [])
+  await restore()
+  presets.auto = true
+  await restore()
+  assert.equal(run.channels.threads.byId(thread.id).autoReview, true)
+  // Auto review gone: the thread goes back on DSH's default, which refuses nothing.
+  presets.auto = false
+  await restore()
+  assert.equal(run.channels.threads.byId(thread.id).autoReview, undefined)
+  assert.deepEqual(presets.sets, [[thread.sessionId, AUTO_PRESET], [thread.sessionId, 'workspace-write']])
+  await restore()
+  assert.deepEqual(run.stops.notes, [])
+
+  const missing = await bench(t, { stops: 'record' })
+  const broken = presetsFake()
+  broken.set = () => { throw new Error('x') }
+  const failed = await bench(t, { presets: broken, stops: 'record' })
+  const on = await bench(t, { presets: presetsFake(), stops: 'record' })
+  for (const other of [missing, failed, on]) {
+    assert.ok(other.run.executors.some(entry => entry.sessionId === other.thread.sessionId))
+    assert.deepEqual(other.run.stops.notes, [])
+  }
+  assert.equal(failed.run.channels.threads.byId(failed.thread.id).autoReview, undefined)
+  assert.equal(on.run.channels.threads.byId(on.thread.id).autoReview, true)
+})
+
+test('a thread whose Session cannot leave Auto review once it is gone is noted once as a level stop, and again only after Auto review held on it', async (t) => {
+  const presets = presetsFake()
+  const { run, thread } = await bench(t, { presets, stops: 'record' })
+  const details = () => run.stops.notes.filter(note => note.sessionId === thread.sessionId).map(note => note.detail)
+  const restore = () => agentCreated(run, run.freshAgent(thread.sessionId))
+  const marked = () => run.channels.threads.byId(thread.id).autoReview
+  const set = presets.set
+  // Auto review gone, and the Session cannot be put back on DSH's default.
+  const stuck = () => {
+    presets.set = () => { throw new Error('x') }
+    presets.auto = false
+  }
+  const detail = { why: 'level', text: 'The thread could not leave Auto review: x' }
+  assert.deepEqual(details(), [])
+  stuck()
+  await restore()
+  assert.deepEqual(details(), [detail])
+  assert.equal(marked(), true)
+  await restore()
+  assert.deepEqual(details(), [detail])
+  // Auto review back: DSH restores the Session on it, so Auto review holds on the thread again.
+  presets.set = set
+  presets.auto = true
+  await restore()
+  assert.deepEqual(details(), [detail])
+  stuck()
+  await restore()
+  assert.deepEqual(details(), [detail, detail])
+  // The fallback works again: the thread leaves Auto review for DSH's default, which refuses nothing.
+  presets.set = set
+  await restore()
+  assert.equal(marked(), undefined)
+  assert.deepEqual(presets.sets.at(-1), [thread.sessionId, 'workspace-write'])
+  assert.deepEqual(details(), [detail, detail])
+  // Auto review back: the thread's next agent puts it on Auto review again.
+  presets.auto = true
+  await restore()
+  assert.equal(marked(), true)
+  assert.deepEqual(details(), [detail, detail])
+  stuck()
+  await restore()
+  assert.deepEqual(details(), [detail, detail, detail])
+})
+
 // What each Session was flushed for, in order.
 const flushes = (run) => {
   const flushed = []
@@ -1092,6 +1215,89 @@ test('SC4 answer children refuse forged tools, raw API and wrong-chat writes whi
   assert.match(await use(b, 'set_answer_shared_notes', id, { botId: ANSWER_MASTER, notes: 'escalate' }), /Only the owning/)
 })
 
+test('an answer child omits an extra neither its Session nor the global registry offers and warns once per bot and tool', async t => {
+  const b = await answerBench(t, { allowedTools: ['read'] })
+  b.fake.preset = PRESET_TOOLS.filter(name => name !== 'read')
+  const warned = []
+  b.channels.warn = (...args) => { warned.push(args) }
+  const child = await b.child()
+  assert.deepEqual(b.restricts.at(-1).filter.allow, ANSWER_CHAT_TOOLS)
+  assert.deepEqual(warned, [['omni-channels: answer bot %s allowed tool %s is not served; leaving it out', ANSWER_MASTER, 'read']])
+  await b.child()
+  assert.equal(warned.length, 1)
+  assert.equal((await preExecute(b, 'read', child.sessionId)).kind, 'deny')
+  assert.notEqual((await preExecute(b, 'thread_say', child.sessionId, { text: 'hello' })).kind, 'deny')
+})
+
+test('an answer child gets the allowed file tools its Session preset offers though the global registry has none of them, with no warning', async t => {
+  const b = await answerBench(t, { allowedTools: ['read', 'read_image', 'glob', 'grep'] })
+  const global = new Set(b.ctx.tools.schemas().map(schema => schema.name))
+  assert.deepEqual(PRESET_TOOLS.filter(name => global.has(name)), [])
+  const warned = []
+  b.channels.warn = (...args) => { warned.push(args) }
+  const child = await b.child()
+  assert.deepEqual(b.restricts.at(-1).filter.allow, [...ANSWER_CHAT_TOOLS, 'read', 'read_image', 'glob', 'grep'])
+  assert.deepEqual(warned, [])
+  assert.equal((await preExecute(b, 'read', child.sessionId, { file_path: '/srv/answers/faq.md' })).kind, 'allow')
+})
+
+test('an answer child fails closed when a chat tool is not globally served', async t => {
+  const b = await answerBench(t)
+  const globallyServed = b.ctx.tools.schemas()
+  b.ctx.tools.schemas = () => globallyServed.filter(schema => schema.name !== 'thread_say')
+  await assert.rejects(b.child(), /does not serve answer chat tool "thread_say"/)
+  assert.equal(b.channels.threads.list().length, 0)
+})
+
+test('answer save takes vetted file tools and a knowledge folder on a host whose global registry has none of them, and still refuses an unknown tool and a bad path', async t => {
+  const b = await answerBench(t)
+  const global = new Set(b.ctx.tools.schemas().map(schema => schema.name))
+  assert.deepEqual(PRESET_TOOLS.filter(name => global.has(name)), [])
+  const { kb } = knowledgeFiles(t)
+  assert.equal((await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'], knowledgeFolder: kb })).knowledgeFolder, kb)
+  assert.deepEqual(b.view().omniAnswers[ANSWER_MASTER].allowedTools, ['read', 'grep'])
+  for (const name of ['write', 'bash', 'unknown_tool']) await assert.rejects(b.call('omni-answer-settings', { ...b.settings, allowedTools: [name] }), undefined, name)
+  await assert.rejects(b.call('omni-answer-settings', { ...b.settings, knowledgeFolder: 'answers/kb' }), { message: KNOWLEDGE_FOLDER_REFUSAL })
+  assert.deepEqual([saved(b.home).bots[ANSWER_MASTER].answer.allowedTools, saved(b.home).bots[ANSWER_MASTER].answer.knowledgeFolder], [['read', 'grep'], kb])
+})
+
+test('an answer Session its earlier restriction narrowed gets grep once settings add it', async t => {
+  const b = await answerBench(t, { allowedTools: ['read'] })
+  const child = await b.child()
+  const agent = b.agentOf(child.sessionId)
+  assert.deepEqual(b.restricts.at(-1).filter.allow, [...ANSWER_CHAT_TOOLS, 'read'])
+  // What the Session sees now lacks grep; what it can be restricted to does not.
+  assert.equal(agent.ctx.tools.schemas().some(schema => schema.name === 'grep'), false)
+  await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
+  assert.equal((await preExecute(b, 'grep', child.sessionId, { pattern: 'returns' })).kind, 'allow')
+  assert.deepEqual(b.restricts.filter(entry => entry.agent === agent).at(-1).filter.allow, [...ANSWER_CHAT_TOOLS, 'read', 'grep'])
+})
+
+// DSH's real registry (dsh-tools, dsh-scope) as a web host composes it: the file tools are
+// registered by the Session's agent preset, a scope its Agent is parented to, never globally.
+test('on DSH\'s real tool registry an answer child is restricted to the file tools its agent preset registers, and a remount adds grep after that restriction', async t => {
+  const b = await answerBench(t, { allowedTools: ['read'] })
+  const real = await realTools('native')
+  for (const name of ANSWER_CHAT_TOOLS) real.ctx.tools.register(b.ctx.registeredTools.get(name))
+  const presetKey = {}
+  const preset = createScope(real.ctx, presetKey)
+  for (const name of PRESET_TOOLS) preset.ctx.tools.register(real.stub(name))
+  const child = await b.child()
+  const agent = { id: child.sessionId, session: { id: child.sessionId } }
+  agent.ctx = createScope(real.ctx, agent, { parent: presetKey }).ctx
+  const warned = []
+  b.channels.warn = (...args) => { warned.push(args) }
+  assert.deepEqual(PRESET_TOOLS.filter(name => real.ctx.tools.get(name) !== undefined), [])
+  assert.deepEqual([...restrictableToolNamesOf(agent)].sort(), [...ANSWER_CHAT_TOOLS, ...PRESET_TOOLS].sort())
+  const visible = () => [...real.ctx.tools.view(agent).visible.keys()].sort()
+  await Promise.all((b.ctx.listeners.get('agent/created') ?? []).map(listener => listener({ agent })))
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read'].sort())
+  await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
+  assert.equal((await preExecute({ ...b, agentOf: () => agent }, 'grep', child.sessionId, { pattern: 'returns' })).kind, 'allow')
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
+  assert.deepEqual(warned, [])
+})
+
 test('SC5 isolated and collective visibility never widen send keys and narrow live children immediately', async t => {
   const b = await answerBench(t)
   const child = await b.child()
@@ -1118,6 +1324,277 @@ test('SC5 isolated and collective visibility never widen send keys and narrow li
   assert.doesNotMatch(prompt(), /SHARED:/)
   assert.match(await use(b, 'thread_history', id, { chatId: GROUP }), /cannot read/)
   assert.match((await use(b, 'thread_picture', id, { messageId: MESSAGE_IDS.elsewhere })).text, /cannot read/)
+})
+
+// #1689: a knowledge folder (kb), a sibling whose name starts the same, a folder outside it, a
+// link inside kb to a file outside and one to the outside folder, and a Session working folder.
+function knowledgeFiles(t) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'omni-knowledge-')))
+  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }))
+  const files = { base, kb: join(base, 'kb'), sibling: join(base, 'kb-private'), outside: join(base, 'outside'), work: join(base, 'work') }
+  for (const dir of [files.kb, files.sibling, files.outside, files.work]) mkdirSync(dir)
+  writeFileSync(join(files.kb, 'faq.md'), 'INSIDE: returns within 30 days.\n')
+  writeFileSync(join(files.sibling, 'private.md'), 'SECRET sibling\n')
+  writeFileSync(join(files.outside, 'secret.txt'), 'SECRET outside\n')
+  writeFileSync(join(files.work, 'faq.md'), 'SECRET workspace\n')
+  symlinkSync(join(files.outside, 'secret.txt'), join(files.kb, 'link.txt'))
+  symlinkSync(files.outside, join(files.kb, 'dirlink'))
+  // A link that leads nowhere yet: what it names could appear outside the folder later.
+  symlinkSync(join(files.outside, 'not-yet.txt'), join(files.kb, 'dangling.txt'))
+  return files
+}
+// Of DSH's read tools, the child's Session offers only `names`, from its agent preset; the
+// global registry has none of them (team.js).
+const served = (b, names = ANSWER_EXTRA_TOOLS) => { b.fake.preset = names }
+async function knowledgeBench(t, { allowedTools = [] } = {}) {
+  const b = await answerBench(t, { allowedTools })
+  served(b)
+  const files = knowledgeFiles(t)
+  await b.call('omni-answer-settings', { ...b.settings, knowledgeFolder: files.kb })
+  const child = await b.child()
+  const id = child.sessionId
+  // A call that reaches the guards with no registry or pre-execute in front of it.
+  const forged = (name, args) => b.ctx.guards.map(guard => guard({ name, arguments: args, agent: { id } })).find(answer => answer !== undefined)
+  const allowed = () => b.restricts.filter(entry => entry.sessionId === id).at(-1)?.filter.allow
+  const prompt = () => b.ctx.sections.get('omni-thread').text({ agent: { id } })
+  return { b, files, child, id, forged, allowed, prompt }
+}
+
+// DSH's own read, glob and grep (dsh-tool-fs, dsh-tool-fs-search) on its local filesystem and
+// subprocess runtime, in its real tool registry with its native executor; the Session's working
+// folder is `work`.
+async function realReadTools(work) {
+  const root = new Context()
+  root.plugin(SystemPrompt, {})
+  root.plugin(ToolRuntime, {})
+  root.plugin(LocalFileSystem, { cwd: work })
+  root.plugin(LocalSubprocessRuntime, {})
+  class WorkingDirectory extends Service {
+    constructor(ctx) { super(ctx, 'workingDirectory') }
+    async ensure() { return work }
+  }
+  root.plugin(WorkingDirectory)
+  const ctx = await new Promise((resolve) => { root.plugin({ inject: ['tools', 'systemPrompt', 'fs', 'subprocess', 'workingDirectory'], apply: resolve }) })
+  await ctx.plugin(toolFs, {})
+  await ctx.plugin(toolFsSearch, { sampleOverCapGlobResults: false })
+  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  let calls = 0
+  const call = async (sessionId, name, args) => {
+    const agent = { id: sessionId, session: { id: sessionId } }
+    const { results } = await ctx.tools.selectExecutor(agent).execute({ calls: [{ type: 'tool-call', id: `call-${++calls}`, name, arguments: JSON.stringify(args) }], signal: new AbortController().signal, agent })
+    return { isError: results[0].result.isError === true, text: results[0].result.content.map(block => block.text ?? '').join('') }
+  }
+  return { ctx, call }
+}
+
+test('#1689 through DSH\'s real tool executor an answer child reads inside its knowledge folder and is refused everywhere else', async t => {
+  const { b, files: { base, kb, sibling, outside, work }, id } = await knowledgeBench(t)
+  const real = await realReadTools(work)
+  assert.deepEqual(['glob', 'grep', 'read'].map(name => real.ctx.tools.get(name)?.name), ['glob', 'grep', 'read'])
+  // The plugin's own guards, as DSH runs them after every pre-execute listener.
+  for (const guard of b.ctx.guards) real.ctx.tools.guard(guard)
+  const call = (name, args) => real.call(id, name, args)
+  const inside = await call('read', { file_path: join(kb, 'faq.md') })
+  assert.deepEqual([inside.isError, /INSIDE: returns within 30 days/.test(inside.text)], [false, true])
+  // ripgrep walks the folder without following its links out (link.txt, dirlink).
+  const grep = await call('grep', { pattern: 'INSIDE|SECRET', path: kb })
+  assert.deepEqual([grep.isError, /faq\.md/.test(grep.text), /SECRET/.test(grep.text)], [false, true, false])
+  const glob = await call('glob', { pattern: '**/*', path: kb })
+  assert.deepEqual([glob.isError, /faq\.md/.test(glob.text), /secret/.test(glob.text)], [false, true, false])
+  // A file not there yet is judged by its nearest existing folder: the tool itself answers.
+  const later = await call('read', { file_path: join(kb, 'later', 'notes.md') })
+  assert.deepEqual([later.isError, later.text.includes('knowledge folder'), /not found/.test(later.text)], [true, false, true])
+  const refusal = `Error: ${knowledgeRefusalOf(kb)}`
+  assert.ok(refusal.includes(JSON.stringify(kb)))
+  for (const [name, args] of [
+    ['read', { file_path: join(outside, 'secret.txt') }],
+    ['read', { file_path: `${kb}/../outside/secret.txt` }],
+    ['read', { file_path: `${kb}/dirlink/../outside/secret.txt` }],
+    // Not there, so its nearest existing parent is kb; the tool would still read the file outside.
+    ['read', { file_path: `${kb}/missing/../../outside/secret.txt` }],
+    ['read', { file_path: join(kb, 'link.txt') }],
+    ['read', { file_path: join(kb, 'dirlink', 'secret.txt') }],
+    ['read', { file_path: join(kb, 'dangling.txt') }],
+    ['read', { file_path: join(sibling, 'private.md') }],
+    ['read', { file_path: 'faq.md' }],
+    ['read', { file_path: '~/faq.md' }],
+    ['glob', { pattern: '*' }],
+    ['glob', { pattern: join(outside, '*'), path: kb }],
+    ['glob', { pattern: '../outside/*', path: kb }],
+    ['glob', { pattern: '*', path: sibling }],
+    ['grep', { pattern: 'SECRET' }],
+    ['grep', { pattern: 'SECRET', path: base }],
+    ['grep', { pattern: 'SECRET', path: `${kb}/dirlink/../outside` }],
+    ['grep', { pattern: 'SECRET', path: kb, include: '../outside/*' }],
+    ['grep', { pattern: 'SECRET', path: join(kb, 'link.txt') }],
+    ['grep', { pattern: 'SECRET', path: join(kb, 'dangling.txt') }],
+  ]) assert.deepEqual(await call(name, args), { isError: true, text: refusal }, `${name} ${JSON.stringify(args)}`)
+})
+
+test('#1689 a knowledge folder adds the read tools the host serves, scopes every call even a forged one, tells the child, and clearing it takes them away', async t => {
+  const { b, files: { kb, outside }, id, forged, allowed, prompt } = await knowledgeBench(t)
+  assert.equal((await preExecute(b, 'read', id, { file_path: join(kb, 'faq.md') })).kind, 'allow')
+  assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS, 'read', 'glob', 'grep'])
+  // Staff's own tool choice is kept as it was.
+  assert.deepEqual(saved(b.home).bots[ANSWER_MASTER].answer.allowedTools, [])
+  assert.ok(prompt().includes(`## Knowledge folder\nThe files in ${JSON.stringify(kb)} are the business's reference`))
+  assert.deepEqual((await preExecute(b, 'grep', id, { pattern: 'x' })), { kind: 'deny', reason: knowledgeRefusalOf(kb) })
+  assert.equal(forged('read', { file_path: join(kb, 'faq.md') }), undefined)
+  for (const [name, args] of [['read', { file_path: join(outside, 'secret.txt') }], ['read', undefined], ['read', 'faq.md'], ['glob', { pattern: '**/*', path: [kb] }], ['grep', { pattern: 'x', path: kb, include: 7 }]]) {
+    assert.equal(forged(name, args), knowledgeRefusalOf(kb), `${name} ${JSON.stringify(args)}`)
+  }
+  // read_image was not switched on by staff, and the folder does not add it.
+  assert.match(forged('read_image', { file_path: join(kb, 'faq.md') }), /Answer children/)
+  // A host that does not serve glob: the child is contained with what it serves.
+  served(b, ['read', 'grep'])
+  await preExecute(b, 'read', id, { file_path: join(kb, 'faq.md') })
+  assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'])
+  served(b)
+  await b.call('omni-answer-settings', { ...b.settings, knowledgeFolder: null })
+  assert.deepEqual((await preExecute(b, 'read', id, { file_path: join(kb, 'faq.md') })).kind, 'deny')
+  assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS])
+  for (const name of ['read', 'glob', 'grep']) assert.match(forged(name, { file_path: join(kb, 'faq.md'), pattern: '*', path: kb }), /Answer children/, name)
+  assert.doesNotMatch(prompt(), /Knowledge folder/)
+})
+
+test('#1689 with read and read_image switched on by staff, a folder scopes them too; cleared, they stay on and unscoped as before, and a bot with no folder is unchanged', async t => {
+  const { b, files: { kb, outside }, id, forged, allowed } = await knowledgeBench(t, { allowedTools: ['read_image', 'read'] })
+  await preExecute(b, 'read', id, { file_path: join(kb, 'faq.md') })
+  assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS, 'read_image', 'read', 'glob', 'grep'])
+  for (const name of ['read', 'read_image']) assert.equal(forged(name, { file_path: join(outside, 'secret.txt') }), knowledgeRefusalOf(kb), name)
+  await b.call('omni-answer-settings', { ...b.settings, knowledgeFolder: '' })
+  await preExecute(b, 'read', id, { file_path: join(outside, 'secret.txt') })
+  assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS, 'read_image', 'read'])
+  for (const name of ['read', 'read_image']) assert.equal(forged(name, { file_path: join(outside, 'secret.txt') }), undefined, name)
+  assert.equal(forged('read'), undefined)
+  assert.match(forged('glob', { pattern: '*', path: kb }), /Answer children/)
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].knowledgeFolder, null)
+  assert.equal('knowledgeFolder' in saved(b.home).bots[ANSWER_MASTER].answer, false)
+})
+
+test('#1689 the knowledge folder is set only by staff settings, as the real path of an existing folder, and persists', async t => {
+  const b = await answerBench(t)
+  served(b)
+  const { base, kb } = knowledgeFiles(t)
+  symlinkSync(kb, join(base, 'kb-link'))
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].knowledgeFolder, null)
+  for (const knowledgeFolder of ['kb', './kb', join(base, 'missing'), join(kb, 'faq.md')]) {
+    await assert.rejects(b.call('omni-answer-settings', { ...b.settings, knowledgeFolder }), { message: KNOWLEDGE_FOLDER_REFUSAL }, knowledgeFolder)
+  }
+  for (const knowledgeFolder of [42, ['/'], 'x'.repeat(4097)]) await assert.rejects(b.call('omni-answer-settings', { ...b.settings, knowledgeFolder }), undefined, String(knowledgeFolder).slice(0, 9))
+  assert.equal('knowledgeFolder' in saved(b.home).bots[ANSWER_MASTER].answer, false)
+  assert.equal((await b.call('omni-answer-settings', { ...b.settings, knowledgeFolder: join(base, 'kb-link') })).knowledgeFolder, kb)
+  assert.equal(saved(b.home).bots[ANSWER_MASTER].answer.knowledgeFolder, kb)
+  // An earlier client's save, which has no knowledgeFolder, keeps it.
+  await b.call('omni-answer-settings', b.settings)
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].knowledgeFolder, kb)
+  // The model-callable shared-notes tool takes no folder.
+  assert.match(await use(b, 'set_answer_shared_notes', ANSWER_MASTER, { botId: ANSWER_MASTER, notes: 'SHARED', knowledgeFolder: '/' }), /Give valid ids/)
+  assert.equal(saved(b.home).bots[ANSWER_MASTER].answer.knowledgeFolder, kb)
+  // The save judges no Session's tools: one whose Sessions lack read still takes the folder
+  // (each child gets what its own Session offers), and still lets staff clear it.
+  served(b, ['glob', 'grep'])
+  assert.equal((await b.call('omni-answer-settings', { ...b.settings, knowledgeFolder: kb })).knowledgeFolder, kb)
+  assert.equal(saved(b.home).bots[ANSWER_MASTER].answer.knowledgeFolder, kb)
+  served(b)
+  await b.channels.save()
+  await b.stop()
+  const next = await boot(t, b.home, { services: { permissionPresets: b.presets } })
+  assert.equal(next.view().omniAnswers[ANSWER_MASTER].knowledgeFolder, kb)
+  served(next, ['glob'])
+  await next.call('omni-answer-settings', { ...b.settings, knowledgeFolder: null })
+  assert.equal(next.view().omniAnswers[ANSWER_MASTER].knowledgeFolder, null)
+})
+
+// #1694: answer mode on the default bot. ANSWER_MASTER is the team's one Omni Bot and its default
+// bot: it owns INSTANCE explicitly and holds OTHER_INSTANCE (ELSEWHERE's channel) only as the catch-all.
+const inbound = (instanceId, chatUuid) => ({ eventType: 'message.received', direction: 'inbound', instanceId, chatUuid, textContent: 'Where is my order?' })
+
+test('#1694 the default bot answers on the channel it owns explicitly, never on one it holds only as the default', async t => {
+  const b = await answerBench(t, { state: defaultAnswerState() })
+  assert.equal(b.channels.eventsBotId(), ANSWER_MASTER)
+  assert.equal(b.channels.channelOwner(OTHER_INSTANCE), ANSWER_MASTER, 'it still holds the catch-all')
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].enabled, true)
+  const sub = b.team.state.subscriptions[`answer:${ANSWER_MASTER}`]
+  assert.equal(sub.on, true)
+  assert.deepEqual(sub.sources.map(source => source.id), [INSTANCE])
+  assert.equal(matches(sub, inbound(INSTANCE, CHAT)), true)
+  assert.equal(matches(sub, inbound(OTHER_INSTANCE, ELSEWHERE)), false)
+  await b.channels.fireSubscription(sub, b.incoming())
+  await signal(t, b)
+  const child = b.channels.threads.byChat(CHAT)
+  assert.equal(child.answerChild, true)
+  await until(() => b.agentOf(child.sessionId).calls.length === 1)
+  assert.match(JSON.stringify(b.agentOf(child.sessionId).calls[0]), /Answer the person in your own chat/)
+  assert.equal(b.channels.answerCanSend(child.id, CHAT), true)
+  await assert.rejects(b.channels.threads.answerFor({ ownerBotId: ANSWER_MASTER, channelId: OTHER_INSTANCE, chatId: ELSEWHERE }), /not enabled on this owning bot/)
+  // The owner's + on a catch-all channel makes an ordinary thread, not a contained child.
+  const plain = await b.channels.threads.add(OTHER_INSTANCE, ELSEWHERE)
+  assert.equal(plain.ok, true)
+  assert.equal(plain.thread.ownerBotId, ANSWER_MASTER)
+  assert.equal(plain.thread.answerChild, undefined)
+  assert.equal(b.channels.answerCanSend(plain.thread.id, ELSEWHERE), false)
+})
+
+test('#1694 enabling answer mode on the default bot converts only its threads on channels it owns explicitly', async t => {
+  const b = await answerBench(t, { state: defaultAnswerState(), enabled: false })
+  const own = (await b.channels.threads.add(INSTANCE, CHAT)).thread
+  const plain = (await b.channels.threads.add(OTHER_INSTANCE, ELSEWHERE)).thread
+  await b.call('omni-answer-settings', { ...b.settings, enabled: true })
+  assert.equal(b.channels.threads.byId(own.id).answerChild, true)
+  assert.equal(b.channels.threads.byId(plain.id).answerChild, undefined)
+})
+
+for (const order of ['catch-all chat first', 'explicit chat first']) test(`#1694 a default-bot thread spanning a catch-all and an explicit channel refuses enabling until it is split (${order})`, async t => {
+  const b = await answerBench(t, { state: defaultAnswerState(), enabled: false })
+  const members = [{ chatId: ELSEWHERE, channelId: OTHER_INSTANCE }, { chatId: GROUP, channelId: INSTANCE }]
+  const mixed = await b.channels.threads.create(order === 'catch-all chat first' ? members : [...members].reverse(), 'Mixed', '')
+  assert.equal(mixed.ok, true)
+  await assert.rejects(b.call('omni-answer-settings', { ...b.settings, enabled: true }), /Split existing multi-chat threads/)
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].enabled, false)
+  assert.equal(b.channels.threads.byId(mixed.thread.id).answerChild, undefined)
+  await b.channels.threads.remove(mixed.thread.id)
+  await b.call('omni-answer-settings', { ...b.settings, enabled: true })
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].enabled, true)
+})
+
+test('#1694 a default-bot answer child never reads a chat on a channel its bot holds only as the default, isolated or collective', async t => {
+  const b = await answerBench(t, { state: defaultAnswerState() })
+  const child = await b.child()
+  const id = child.sessionId
+  // The bot itself reads every channel; its child does not inherit that.
+  assert.equal(b.channels.canChannel(ANSWER_MASTER, OTHER_INSTANCE, 'read'), true)
+  for (const visibility of ['isolated', 'collective']) {
+    await b.call('omni-answer-settings', { ...b.settings, visibility })
+    assert.equal(b.channels.answerCanRead(child.id, ELSEWHERE), false, visibility)
+    assert.match(await use(b, 'thread_history', id, { chatId: ELSEWHERE }), /cannot read/, visibility)
+    assert.match((await use(b, 'thread_picture', id, { messageId: MESSAGE_IDS.elsewhere })).text, /cannot read/, visibility)
+    for (const name of ['omni_call', 'omni_chats', 'thread_ask_omni']) assert.match(guarded(b.ctx, id, name) ?? '', /only their permitted/, `${visibility} ${name}`)
+  }
+  // Collective still lists and reads the chats on the channel its bot owns explicitly, only those.
+  assert.deepEqual(JSON.parse(await use(b, 'answer_chats', id)).chats.map(row => row.chatId).sort(), [CHAT, GROUP].sort())
+  assert.equal(b.channels.answerCanRead(child.id, GROUP), true)
+  assert.match(await use(b, 'thread_history', id, { chatId: GROUP }), /messages/)
+  assert.equal(b.channels.answerCanRead(child.id, ELSEWHERE), false)
+})
+
+test('#1694 a saved default bot that was removed is ignored: a lone Omni Bot takes the catch-all and keeps answering', async t => {
+  const b = await answerBench(t, { state: defaultAnswerState('removed-bot') })
+  assert.equal(b.channels.eventsBotId(), ANSWER_MASTER)
+  assert.equal(b.view().eventsBotId, ANSWER_MASTER)
+  assert.equal(b.channels.channelOwner(OTHER_INSTANCE), ANSWER_MASTER)
+  const child = await b.child()
+  assert.equal(child.answerChild, true)
+  assert.equal(b.team.state.subscriptions[`answer:${ANSWER_MASTER}`].on, true)
+  assert.equal(b.channels.answerCanRead(child.id, ELSEWHERE), false)
+})
+
+test('#1694 a saved default bot that was removed falls back to the Main Bot when no Omni Bot is left, as when unset', async t => {
+  const run = await boot(t, homeFor(t, watchedOmni(t), teamState({ omniOwnership: { defaultBotId: 'removed-bot', channels: {} } })))
+  assert.equal(run.channels.eventsBotId(), 'm1')
+  assert.equal(run.channels.channelOwner(INSTANCE), 'm1')
+  assert.equal(run.channels.canChannel('m1', INSTANCE, 'write'), true)
+  assert.equal(run.view().eventsBotId, 'm1')
 })
 
 test('a thread Session\'s agent/created listener warns and sets nothing up when the state cannot load', async (t) => {

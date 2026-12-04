@@ -266,6 +266,21 @@ export const httpRequestDuration = new Histogram({
   registers: [registry],
 });
 
+/**
+ * Counter for webhook deliveries accepted WITHOUT a token on an instance that
+ * has a verify token configured but still runs in the legacy (non-strict)
+ * mode. A non-zero rate means the provider-side registration predates the
+ * `?token=` URL and must be re-registered before the instance opts into
+ * strict mode. Labelled by channel only (bounded); the instance id goes to
+ * the warning log.
+ */
+export const webhookLegacyUnauthenticated = new Counter({
+  name: 'omni_webhook_legacy_unauthenticated_total',
+  help: 'Webhook deliveries accepted without a token in legacy mode (re-register the URL with ?token=)',
+  labelNames: ['channel'] as const,
+  registers: [registry],
+});
+
 // ============================================================================
 // SCHEDULER METRICS
 // ============================================================================
@@ -369,6 +384,11 @@ export function recordHttpRequest(method: string, route: string, status: number,
 export function recordScheduledJob(job: string, result: 'success' | 'failure', durationSeconds: number): void {
   scheduledJobRuns.inc({ job, result });
   scheduledJobDuration.observe({ job }, durationSeconds);
+}
+
+/** Count one tokenless webhook delivery accepted in legacy mode. */
+export function recordWebhookLegacyUnauthenticated(channel: string): void {
+  webhookLegacyUnauthenticated.inc({ channel });
 }
 
 /**

@@ -23,7 +23,7 @@
  */
 
 import type { Channel, WhatsAppPasskeyCredential } from '@omni/sdk';
-import { Command, Option } from 'commander';
+import { Command, InvalidArgumentError, Option } from 'commander';
 import qrcode from 'qrcode-terminal';
 import { getClient } from '../client.js';
 import * as output from '../output.js';
@@ -172,6 +172,21 @@ function parseZenviaMediaHosts(value: string): string[] | null {
     .filter((host) => host.length > 0);
 }
 
+const ZENVIA_REOPEN_MAX_MINUTES = 10_080;
+
+function parseReopenMinutes(value: string): number {
+  const trimmed = value.trim();
+  const minutes = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > ZENVIA_REOPEN_MAX_MINUTES) {
+    throw new InvalidArgumentError(`must be a whole number of minutes from 1 to ${ZENVIA_REOPEN_MAX_MINUTES}`);
+  }
+  return minutes;
+}
+
+function parseNullableReopenMinutes(value: string): number | 'null' {
+  return value === 'null' ? value : parseReopenMinutes(value);
+}
+
 function applyZenviaFields(body: Record<string, unknown>, opts: Record<string, unknown>): void {
   setVal(body, 'zenviaApiToken', opts.zenviaApiToken);
   setVal(body, 'zenviaSenderId', opts.zenviaSenderId);
@@ -185,6 +200,12 @@ function applyZenviaFields(body: Record<string, unknown>, opts: Record<string, u
   if (typeof opts.zenviaMediaHosts === 'string') {
     body.zenviaMediaHosts = parseZenviaMediaHosts(opts.zenviaMediaHosts);
   }
+  setVal(body, 'zenviaConnectorSlug', opts.zenviaConnectorSlug);
+  setVal(body, 'zenviaConnectorIntegrationId', opts.zenviaConnectorIntegrationId);
+  setVal(body, 'zenviaConnectorAccessToken', opts.zenviaConnectorAccessToken);
+  setVal(body, 'zenviaConnectorAccessKey', opts.zenviaConnectorAccessKey);
+  setVal(body, 'zenviaConnectorEnv', opts.zenviaConnectorEnv);
+  setVal(body, 'zenviaConnectorReopenExpirationMinutes', opts.zenviaConnectorReopenExpirationMinutes);
 }
 
 /** Extract TTS, access, token, trigger fields from CLI options into body */
@@ -272,6 +293,8 @@ const SECRET_BODY_FIELDS = [
   'hermesPassword',
   'zenviaApiToken',
   'zenviaSalesApiKey',
+  'zenviaConnectorAccessToken',
+  'zenviaConnectorAccessKey',
 ] as const;
 
 /** Mask a secret for display, matching the API's `get` shape (`xoxp-****9bdc`) */
@@ -560,10 +583,13 @@ export function createInstancesCommand(): Command {
     .option('--zenvia-sender-id <number>', 'Sender registered at Zenvia (the WhatsApp number)')
     .option(
       '--zenvia-webhook-verify-token <token>',
-      'Secret the Zenvia subscription sends as x-webhook-token (required for zenvia)',
+      'Secret the Zenvia subscription sends as the x-webhook-token header or the ?token= query parameter (required for zenvia)',
     )
-    .option('--zenvia-sales-api-key <key>', 'Zenvia Sales API key (not the same token as the API token)')
-    .option('--zenvia-handoff-group-id <id>', 'Zenvia Sales group dedicated to the chatbot; handoffs transfer to it')
+    .option(
+      '--zenvia-sales-api-key <key>',
+      'Zenvia Sales API key (not the same token as the API token); without it handoffs transfer through the Conversations API',
+    )
+    .option('--zenvia-handoff-group-id <id>', 'Zenvia group dedicated to the chatbot; handoffs transfer to it')
     .option('--zenvia-handoff-user-id <id>', 'Optional agent inside the Zenvia handoff group')
     .option('--zenvia-handoff-solution <solution>', 'Zenvia fallback routing: conversion, zenvia_chat or nlu')
     .option(
@@ -573,6 +599,19 @@ export function createInstancesCommand(): Command {
     .option(
       '--zenvia-media-hosts <hosts>',
       'Hosts Zenvia inbound media may be downloaded from (comma-separated, each covers its subdomains); empty accepts any public host',
+    )
+    .option(
+      '--zenvia-connector-slug <slug>',
+      'Zenvia NLU Agent Connector account slug; runs the instance as a live chat behind a Zenvia NLU bot (no API token or sender needed)',
+    )
+    .option('--zenvia-connector-integration-id <id>', 'Zenvia NLU live chat integration id (live chat mode)')
+    .option('--zenvia-connector-access-token <token>', 'Zenvia NLU live chat integration access token (live chat mode)')
+    .option('--zenvia-connector-access-key <key>', 'Zenvia NLU live chat integration access key (live chat mode)')
+    .option('--zenvia-connector-env <env>', 'Zenvia NLU webhook environment: homol or prod (live chat mode)')
+    .option(
+      '--zenvia-connector-reopen-expiration-minutes <minutes>',
+      'Minutes a live chat reopen stays valid; lets a send to a closed live chat reopen it (live chat mode)',
+      parseReopenMinutes,
     )
     // Twilio WhatsApp
     .option('--twilio-account-sid <sid>', 'Twilio Account SID')
@@ -1311,7 +1350,7 @@ export function createInstancesCommand(): Command {
     )
     .option(
       '--zenvia-webhook-verify-token <token>',
-      'Secret the Zenvia subscription sends as x-webhook-token; required to connect (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+      'Secret the Zenvia subscription sends as the x-webhook-token header or the ?token= query parameter; required to connect (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
     )
     .option(
       '--zenvia-sales-api-key <key>',
@@ -1319,7 +1358,7 @@ export function createInstancesCommand(): Command {
     )
     .option(
       '--zenvia-handoff-group-id <id>',
-      'Zenvia Sales handoff group (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+      'Zenvia handoff group (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
     )
     .option(
       '--zenvia-handoff-user-id <id>',
@@ -1336,6 +1375,31 @@ export function createInstancesCommand(): Command {
     .option(
       '--zenvia-media-hosts <hosts>',
       'Hosts Zenvia inbound media may be downloaded from (comma-separated, use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-connector-slug <slug>',
+      'Zenvia NLU Agent Connector account slug, selects the live chat mode (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-connector-integration-id <id>',
+      'Zenvia NLU live chat integration id (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-connector-access-token <token>',
+      'Zenvia NLU live chat integration access token (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-connector-access-key <key>',
+      'Zenvia NLU live chat integration access key (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-connector-env <env>',
+      'Zenvia NLU webhook environment, homol or prod (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-connector-reopen-expiration-minutes <minutes>',
+      'Minutes a live chat reopen stays valid; turns reopening on (use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+      parseNullableReopenMinutes,
     )
     // Trigger events
     .option('--trigger-events <events>', 'Trigger events (comma-separated, use "null" to clear)')

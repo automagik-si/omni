@@ -10,7 +10,7 @@ import { createRuntime as createTeam } from '@automagik/bots-dsh'
 import { createRuntime } from '../index.js'
 import { LINK_FILE } from '../src/host/omni-link.js'
 import { KEYS_FILE } from '../src/host/thread-keys.js'
-import { fakeContext } from './team.js'
+import { fakeContext, PRESET_TOOLS } from './team.js'
 import { until } from './until.js'
 
 export { until } from './until.js'
@@ -192,8 +192,14 @@ export const record = (id, sessionId, extra = {}) => ({
 // the pass's (one a pass cannot be made to give on demand: `{ failed }`, `{ readOnly }`, a
 // `resent` Session). `archiveError`: every archive throws it from the start, before the
 // plugin's own start pass runs (`fake.archiveError` sets it later).
-export async function boot(t, home, { mask = false, services = {}, resumesDone, archiveError = null, renameError = null } = {}) {
+export async function boot(t, home, { mask = false, services = {}, resumesDone, archiveError = null, renameError = null, stops } = {}) {
   const ctx = fakeContext({ services })
+  let route
+  const registerFetch = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (options) => {
+    if (options.path === '/api/omni-ui') route = options
+    return registerFetch(options)
+  }
   const agents = new Map()
   const made = []
   const resolved = []
@@ -205,7 +211,8 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
   // Each DSH Session title set, [sessionId, title]: the team's when it makes a Session, and
   // this plugin's when it names a thread again.
   const titled = []
-  const fake = { archiveError, renameError, createError: null, restrictError: null }
+  // `preset`: the tools each Session's agent preset adds to what it can be restricted to.
+  const fake = { archiveError, renameError, createError: null, restrictError: null, preset: PRESET_TOOLS }
   const emit = (id, type, data, time) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) if (listener.length >= 2) listener({ id }, { type, data, ...(time === undefined ? {} : { time }) })
   }
@@ -219,13 +226,23 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
       options: { provider: 'deepseek', model: 'flash' },
       status: 'idle', calls, inbox: { nextStep: [], nextTurn: [], remove: () => false }, followup: keep, steer: keep, cancel() {},
     }
-    // Its own scope: effects it owns, its tool restrictions and its tool executor.
+    // Its own scope: effects it owns, its tool restrictions and its tool executor. As DSH's
+    // view(agent): what it can be restricted to is the global registry plus its preset,
+    // whatever restrictions say (another scope key sees the global registry only); what it
+    // sees (schemas) is that, narrowed by its last restriction. restrict() refuses any other name.
+    const restrictable = scope => new Set([...ctx.tools.schemas().map(schema => schema.name), ...(scope === agent ? fake.preset : [])])
+    let visible
     agent.ctx = {
       effect: () => {},
       tools: {
+        view: scope => ({ restrictableNames: restrictable(scope) }),
+        schemas: () => [...restrictable(agent)].filter(name => visible?.has(name) ?? true).map(name => ({ name })),
         restrict: (filter) => {
           if (fake.restrictError) throw fake.restrictError
+          const unknown = [...filter.allow ?? [], ...filter.deny ?? []].filter(name => !restrictable(agent).has(name))
+          if (unknown.length > 0) throw new Error(`tools.restrict() names unknown global tool ${unknown.map(name => `"${name}"`).join(', ')}`)
           restricts.push({ agent, sessionId, filter })
+          if (filter.allow) visible = new Set(filter.allow)
           return () => {}
         },
         setExecutor: (executor) => {
@@ -294,9 +311,21 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
   }
   const hidden = mask ? { resumable: { value: undefined }, resumesDone: { value: undefined } } : resumesDone === undefined ? {} : { resumesDone: { value: team.resumesDone.then(() => resumesDone) } }
   const base = Object.keys(hidden).length === 0 ? team : Object.create(team, hidden)
+  const owners = []
+  const notes = []
+  if (stops === 'record') {
+    team.hooks.sessionOwner = fn => { owners.push(fn); return () => { const at = owners.indexOf(fn); if (at !== -1) owners.splice(at, 1) } }
+    team.noteStop = (sessionId, detail, agent) => notes.push({ sessionId, detail, agent })
+  } else if (stops === 'none') {
+    delete team.noteStop
+    delete team.hooks.sessionOwner
+  }
   const channels = createRuntime(ctx, base)
   await channels.load()
   const call = (endpoint, body) => team.extended.endpointOf(endpoint).fn(body)
+  const http = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/omni-ui', {
+    method: 'POST', body: JSON.stringify({ endpoint, payload }),
+  }))).json()
   // What the team's state endpoint sends: its view fields, then the live ones.
   const view = () => ({ ...team.extended.view(), ...team.extended.live() })
   let stopped = false
@@ -308,7 +337,7 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
   // Stopped before its home goes (homeFor).
   if (stopsOf.has(home)) stopsOf.get(home).push(stop)
   else t.after(stop)
-  return { ctx, team, channels, call, view, emit, cut, agentOf, freshAgent, made, resolved, selected, archived, archiving, restricts, executors, registered, titled, fake, stop }
+  return { ctx, team, channels, call, http, view, emit, cut, agentOf, freshAgent, made, resolved, selected, archived, archiving, restricts, executors, registered, titled, fake, stop, stops: { owners, notes, ownerOf: id => owners.map(fn => fn(id)).find(Boolean) } }
 }
 
 // A fresh home linked to `omni`, with the team in it; removed once every start on it stopped.
@@ -396,9 +425,9 @@ export const guarded = (ctx, sessionId, name) => ctx.guards.map(guard => guard({
 // One tool's body in a Session, as DSH calls it once every gate let it through.
 export const use = (run, name, sessionId, args = {}) => run.ctx.registeredTools.get(name).execute(args, { agent: run.agentOf(sessionId) })
 // The tools/pre-execute waterfall for one call: every listener in order, then `last`.
-export const preExecute = (run, name, sessionId, args = {}, last = { kind: 'allow' }) => {
+export const preExecute = (run, name, sessionId, args = {}, last = { kind: 'allow' }, extra = {}) => {
   const chain = [...(run.ctx.listeners.get('tools/pre-execute') ?? [])]
-  const exec = { name, arguments: args, agent: run.agentOf(sessionId) }
+  const exec = { name, arguments: args, agent: run.agentOf(sessionId), ...extra }
   const step = index => (index < chain.length ? chain[index](exec, () => step(index + 1)) : Promise.resolve(last))
   return step(0)
 }
@@ -446,19 +475,28 @@ export const answerState = () => teamState({
   bots: { ...teamState().bots, [ANSWER_MASTER]: { id: ANSWER_MASTER, kind: 'omni', name: 'Service', instructions: 'MASTER: help customers with orders.', model: 'deepseek/pro', createdAt: 2 } },
   omniOwnership: { defaultBotId: 'm1', channels: { [INSTANCE]: ANSWER_MASTER } },
 })
+// The answer bot is the team's one Omni Bot and its default bot: it owns INSTANCE explicitly and
+// holds OTHER_INSTANCE only as the catch-all. `defaultBotId` may name a removed Bot.
+export const defaultAnswerState = (defaultBotId = ANSWER_MASTER) => teamState({
+  bots: { ...teamState().bots, [ANSWER_MASTER]: answerState().bots[ANSWER_MASTER] },
+  omniOwnership: { defaultBotId, channels: { [INSTANCE]: ANSWER_MASTER } },
+})
 // `clock`: a start time for a fake clock that also moves Date (staff take-over deadlines).
 export const ANSWER_CLOCK = Date.parse('2026-11-12T12:00:00.000Z')
-export async function answerBench(t, { visibility = 'isolated', allowedTools = [], presets: supplied, enabled = true, clock } = {}) {
-  t.mock.timers.enable(clock === undefined ? { apis: ['setTimeout'] } : { apis: ['setTimeout', 'Date'], now: clock })
-  const omni = watchedOmni(t, { instanceIds: [INSTANCE, OTHER_INSTANCE] })
-  const home = homeFor(t, omni, answerState())
+export function readOnlyPresets() {
   const selected = new Map()
-  const presets = supplied ?? {
+  return {
     available: true,
     catalog() { return { options: this.available ? [{ value: 'read-only' }] : [], defaultPreset: 'workspace-write' } },
     current: session => selected.get(session.id) ?? 'workspace-write',
     set(session, preset) { if (!this.available) throw new Error('preset unavailable'); selected.set(session.id, preset) },
   }
+}
+export async function answerBench(t, { visibility = 'isolated', allowedTools = [], presets: supplied, enabled = true, clock, state = answerState() } = {}) {
+  t.mock.timers.enable(clock === undefined ? { apis: ['setTimeout'] } : { apis: ['setTimeout', 'Date'], now: clock })
+  const omni = watchedOmni(t, { instanceIds: [INSTANCE, OTHER_INSTANCE] })
+  const home = homeFor(t, omni, state)
+  const presets = supplied ?? readOnlyPresets()
   const run = await boot(t, home, { services: { permissionPresets: presets } })
   const settings = { botId: ANSWER_MASTER, enabled, visibility, allowedTools, sharedNotes: 'SHARED: returns within 30 days.' }
   await run.call('omni-answer-settings', settings)

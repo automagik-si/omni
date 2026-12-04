@@ -12,8 +12,9 @@ name: Release Publish
 #
 # workflow_dispatch is the manual override for re-publishing or promoting
 # a draft release; it requires the upstream sign-attest run-id so the
-# 12 signed assets (4 platforms × {tarball, bundle, provenance.json}) can
-# be downloaded from that run.
+# 16 signed assets (4 platforms × {tarball, bundle, provenance.json}, plus the
+# npm-pack package automagik-omni-<v>.tgz × {tgz, bundle, provenance.json,
+# sha256}) can be downloaded from that run.
 #
 # Verification by consumers:
 #   gh release download v<version> --repo automagik-dev/omni --pattern '*.tar.gz'
@@ -29,6 +30,11 @@ name: Release Publish
 #     --certificate-identity "https://github.com/automagik-dev/omni/.github/workflows/sign-attest.yml@refs/tags/v<version>" \
 #     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
 #     omni-<version>-<platform>.tar.gz
+#
+# The npm-pack package automagik-omni-<version>.tgz is verified the same way
+# (cosign bundle + provenance), and its .sha256 is one `sha256sum` line. The
+# signed release lane (release.yml omni-lane, omni-lane/README.md) lists the
+# sha256 and URL of every asset per channel.
 
 on:
   workflow_call:
@@ -51,12 +57,8 @@ on:
         description: 'Exact verified release source SHA'
         required: true
         type: string
-      expected_digest:
-        description: 'Stable only: exact verified omni-api OCI digest'
-        required: false
-        type: string
       orchestrator_run_id:
-        description: 'Stable only: exact in-progress image-build workflow run'
+        description: 'Stable only: exact in-progress release-stable workflow run'
         required: false
         type: string
       orchestrated:
@@ -114,7 +116,6 @@ jobs:
     permissions:
       contents: write              # gh release create/upload/edit only
       actions: read                 # cross-run signed artifact download
-      packages: read                # OCI verification
       attestations: read            # GitHub attestation verification
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -128,13 +129,11 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'stable' }}
           DRAFT: ${{ inputs.draft }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
           ORCHESTRATOR_RUN_ID: ${{ inputs.orchestrator_run_id }}
           RECOVERY_RUN_ID: ${{ inputs.run_id }}
           VERSION: ${{ inputs.version }}
           ORCHESTRATED: ${{ inputs.orchestrated || false }}
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/omni-api
         run: |
           set -euo pipefail
           entry_args=(
@@ -154,19 +153,14 @@ jobs:
             [[ "${entry_mode}" == "orchestrated" ]]
             [[ "${ACTOR}" == "github-actions[bot]" ]]
             [[ "${EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ ]]
-            [[ "${EXPECTED_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "${ORCHESTRATOR_RUN_ID}" =~ ^[0-9]+$ ]]
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ORCHESTRATOR_RUN_ID}" > "${RUNNER_TEMP}/orchestrator.json"
             scripts/release/verify-orchestrator-run.py \
               --run-json "${RUNNER_TEMP}/orchestrator.json" \
               --repository "${GITHUB_REPOSITORY}" \
               --source-sha "${EXPECTED_SHA}" \
-              --expected-workflow .github/workflows/image-build.yml \
+              --expected-workflow .github/workflows/release-stable.yml \
               --allowed-event workflow_dispatch
-            gh attestation verify "oci://${IMAGE}@${EXPECTED_DIGEST}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --source-digest "${EXPECTED_SHA}" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/image-build.yml"
           elif [[ "${entry_mode}" == "recovery" ]]; then
             [[ "${RECOVERY_RUN_ID}" =~ ^[0-9]+$ ]]
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RECOVERY_RUN_ID}" > "${RUNNER_TEMP}/upstream-run.json"
@@ -258,6 +252,12 @@ jobs:
               [[ -f "${asset}" ]] || missing+=("${asset}")
             done
           done
+          # The npm-pack package (sign-attest.yml sign-pack): what installs without npm.
+          for suffix in "" .bundle .provenance.json .sha256; do
+            asset="automagik-omni-${VERSION}.tgz${suffix}"
+            EXPECTED_ASSETS+=("${asset}")
+            [[ -f "${asset}" ]] || missing+=("${asset}")
+          done
           ASSETS=( * )
           unexpected=()
           for asset in "${ASSETS[@]}"; do
@@ -283,7 +283,7 @@ jobs:
           echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
           echo "Resolved: VERSION=${VERSION} CHANNEL=${CHANNEL}"
           echo "Tarballs: ${#TARBALLS[@]}"
-          echo "=== dist/ inventory (expect 12 files: 4× tarball + 4× bundle + 4× provenance.json) ==="
+          echo "=== dist/ inventory (expect 16 files: 4× tarball + 4× bundle + 4× provenance.json + the package's tgz, bundle, provenance.json, sha256) ==="
           ls -la
 
       - name: Verify release-tag cosign bundles
@@ -322,8 +322,24 @@ jobs:
             echo "::error::expected to verify exactly 4 signed release tarballs, verified ${verified}"
             exit 1
           }
+          pack="dist/automagik-omni-${VERSION}.tgz"
+          [[ -s "${pack}" && -s "${pack}.bundle" && -s "${pack}.provenance.json" && -s "${pack}.sha256" ]] || {
+            echo "::error::missing or empty package tgz/bundle/provenance/sha256"
+            exit 1
+          }
+          (cd dist && sha256sum --check "automagik-omni-${VERSION}.tgz.sha256")
+          cosign verify-blob \
+            --bundle "${pack}.bundle" \
+            --certificate-identity "https://github.com/${REPOSITORY}/.github/workflows/sign-attest.yml@refs/tags/v${VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${pack}"
+          gh attestation verify "${pack}" \
+            --bundle "${pack}.provenance.json" \
+            --repo "${REPOSITORY}" \
+            --source-digest "${GITHUB_SHA}" \
+            --signer-workflow "${REPOSITORY}/.github/workflows/sign-attest.yml"
 
-      - name: Create or update GitHub Release with all 12 signed assets
+      - name: Create or update GitHub Release with all 16 signed assets
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -396,7 +412,7 @@ jobs:
 
           # Read back GitHub's authoritative names and SHA-256 digests before
           # any draft can become public. This also closes an upload/race gap:
-          # a count of 12 alone does not prove that the intended bytes landed.
+          # a count of 16 alone does not prove that the intended bytes landed.
           # A draft release is not addressable by tag (GET /releases/tags/{tag}
           # returns 404 until it is published), so resolve the release id first.
           release_id=$(gh release view "v${VERSION}" --repo "${GITHUB_REPOSITORY}" \
@@ -414,8 +430,8 @@ jobs:
 
           ASSET_COUNT=$(gh release view "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets | length')
           echo "v${VERSION} now lists ${ASSET_COUNT} assets"
-          if [[ "${ASSET_COUNT}" -ne 12 ]]; then
-            echo "::error::expected exactly 12 signed assets, found ${ASSET_COUNT}"
+          if [[ "${ASSET_COUNT}" -ne 16 ]]; then
+            echo "::error::expected exactly 16 signed assets, found ${ASSET_COUNT}"
             exit 1
           fi
 
@@ -455,9 +471,9 @@ jobs:
       # not GITHUB_TOKEN; the job's permissions above stay as they are. The
       # commit sha is read from the tag fetched and checked against
       # inputs.expected_sha just above. A draft is not a published release.
-      - name: Dispatch omni-release to automagik-dev/automagik
+      - name: Dispatch omni-release to automagik-si/automagik
         if: >-
-          github.repository == 'automagik-dev/omni' &&
+          github.repository == 'automagik-si/omni' &&
           github.event_name != 'pull_request' &&
           github.event_name != 'pull_request_target'
         continue-on-error: true
@@ -490,7 +506,7 @@ jobs:
           payload=$(jq -n --arg version "${VERSION}" --arg tag "${TAG}" --arg sha "${SHA}" \
             '{event_type: "omni-release", client_payload: {version: $version, tag: $tag, sha: $sha}}')
           rc=0
-          response=$(timeout 60 gh api --include --method POST repos/automagik-dev/automagik/dispatches \
+          response=$(timeout 60 gh api --include --method POST repos/automagik-si/automagik/dispatches \
             --input - <<<"${payload}" 2>&1) || rc=$?
           if [[ "${rc}" -eq 0 ]]; then
             echo "Dispatched omni-release for ${TAG} (${SHA})"

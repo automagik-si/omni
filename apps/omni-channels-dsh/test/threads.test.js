@@ -15,6 +15,41 @@ import { answerBench, ANSWER_MASTER, use, OMNI, INSTANCE, CHAT, GROUP, ELSEWHERE
 
 afterEach(resetFetch)
 
+test("with a Bot team that names Session owners, a thread's Session is named as the Bot it acts as, labelled with its chat on one line; no other Session is Omni's to name, and stopping takes it away", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const run = await boot(t, homeFor(t, fakeOmni(), teamState({ omniThreads: {
+    th1: record('th1', 'th1-session', { chatName: '  ada\n  x ', title: 'ada', ownerBotId: 'someone' }),
+    th2: record('th2', 'th2-session', { chatId: GROUP, chatName: 'x'.repeat(100) }),
+  } })), { stops: 'record' })
+  assert.deepEqual(run.stops.ownerOf('th1-session'), { botId: 'someone', label: 'ada x' })
+  assert.deepEqual(run.stops.ownerOf('th2-session'), { botId: 'm1', label: 'x'.repeat(80) })
+  assert.equal(run.stops.ownerOf('m1'), undefined)
+  assert.equal(run.stops.ownerOf('x'), undefined)
+  assert.equal(run.ctx.calls.filter(call => call === 'effect omni-channels: thread Session owners').length, 1)
+  const gate = run.ctx.listeners.get('approval/request').at(-1)
+  let answer
+  const pending = gate({ agent: { id: 'th1-session' }, toolName: 'thread_say' }, () => new Promise((resolve) => { answer = resolve }))
+  assert.equal(run.channels.threads.bySession('th1-session').status, 'waiting')
+  answer('rejected')
+  assert.equal(await pending, 'rejected')
+  await run.stop()
+  assert.deepEqual(run.stops.owners, [])
+})
+
+test('on a Bot team without sessionOwner or noteStop nothing new is registered and a thread works as before', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const run = await boot(t, homeFor(t, fakeOmni()), { stops: 'none' })
+  assert.equal(run.ctx.calls.some(call => /effect omni-channels: (thread|ask) Session owners/.test(call)), false)
+  const { thread } = await run.channels.threads.add(INSTANCE, CHAT)
+  assert.ok(thread)
+  const gate = run.ctx.listeners.get('approval/request').at(-1)
+  let answer
+  const pending = gate({ agent: { id: thread.sessionId }, toolName: 'thread_say' }, () => new Promise((resolve) => { answer = resolve }))
+  assert.equal(run.channels.threads.byId(thread.id).status, 'waiting')
+  answer('rejected')
+  assert.equal(await pending, 'rejected')
+})
+
 test('an added chat is a plain Session of the plugin\'s: outside the team\'s agents and Tasks, on the Omni Bot\'s model, and it stays after its reply and a restart (:185)', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const omni = fakeOmni()
@@ -52,7 +87,7 @@ test('an added chat is a plain Session of the plugin\'s: outside the team\'s age
   run.emit(thread.sessionId, 'turn/end', { reason: { kind: 'completed' } })
   await run.channels.save()
   assert.deepEqual(saved(home).omniThreads[answer.threadId].status, 'idle')
-  assert.deepEqual(run.view().omniThreads, [{ id: answer.threadId, sessionId: thread.sessionId, ownerBotId: 'm1', chatId: CHAT, chatIds: [CHAT], automations: [], channelId: INSTANCE, title: 'Marina', kind: 'direct', status: 'idle', connected: true, reason: null, permissions: { sends: 'ask', reactions: 'list' }, ownPermissions: {}, defaultPermissions: { sends: 'ask', reactions: 'list' } }])
+  assert.deepEqual(run.view().omniThreads, [{ id: answer.threadId, sessionId: thread.sessionId, ownerBotId: 'm1', chatId: CHAT, chatIds: [CHAT], automations: [], channelId: INSTANCE, title: 'Marina', kind: 'direct', status: 'idle', connected: true, reason: null, trainingSelected: false, permissions: { sends: 'ask', reactions: 'list' }, ownPermissions: {}, defaultPermissions: { sends: 'ask', reactions: 'list' } }])
   assert.deepEqual([run.view().omniThreadsOffered, run.view().omniThreadsReason, run.view().omniRowProps], [true, null, [...TEAM_CONTRACT.rowProps]])
   // A DSH restart: the next start has it, connected, and makes no Session for it.
   await run.stop()
@@ -976,7 +1011,7 @@ test('SC4 recreated child verifies read-only again and never falls back to Auto 
   for (const listener of b.ctx.listeners.get('agent/created') ?? []) await listener({ agent: fresh })
   assert.equal(b.presets.current(fresh.session), 'read-only')
   assert.equal(b.restricts.filter(entry => entry.agent === fresh).length, 1)
-  assert.deepEqual(b.restricts.filter(entry => entry.agent === fresh)[0].filter.allow, ['thread_say', 'thread_react', 'thread_history', 'thread_picture', 'answer_chats'])
+  assert.deepEqual(b.restricts.filter(entry => entry.agent === fresh)[0].filter.allow, ['thread_say', 'thread_react', 'thread_history', 'thread_picture', 'answer_chats', 'thread_needs_staff'])
   b.presets.available = false
   await assert.rejects(Promise.all((b.ctx.listeners.get('agent/created') ?? []).map(listener => listener({ agent: b.freshAgent(child.sessionId) }))), /read-only|preset/)
   assert.equal(b.channels.answerPresetReady(child), false)
@@ -996,6 +1031,37 @@ test('SC3 answer child identity, notes, visibility and locked key survive restar
   assert.equal(next.view().omniAnswers[ANSWER_MASTER].visibility, 'collective')
   assert.equal(next.channels.answerPresetReady(found), true)
   assert.match(next.ctx.sections.get('omni-thread').text({ agent: { id: found.sessionId } }), /SHARED:|Persist these notes/)
+})
+
+// Issue #1690: shared notes hold up to 32000 characters, saved from the settings page or by the
+// master's tool, and a collective child reads them whole; a child's own notes stay at 8000.
+test('12000 characters of shared notes save through the settings and the tool and reach a collective child whole; 32001 are refused, and child notes stay at 8000', async t => {
+  const b = await answerBench(t, { visibility: 'collective' })
+  const child = await b.child()
+  const prompt = () => b.ctx.sections.get('omni-thread').text({ agent: { id: child.sessionId } })
+  const sized = (mark, size) => `${mark} ${'n'.repeat(size - mark.length * 2 - 2)} ${mark}`
+  const page = sized('PAGE-NOTES', 12000)
+  assert.equal(page.length, 12000)
+  assert.equal((await b.call('omni-answer-settings', { ...b.settings, sharedNotes: page })).sharedNotes, page)
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].sharedNotes, page)
+  assert.ok(prompt().includes(`## Shared notes (read only)\n${page}`))
+  const tool = sized('TOOL-NOTES', 12000)
+  assert.equal(await use(b, 'set_answer_shared_notes', ANSWER_MASTER, { botId: ANSWER_MASTER, notes: tool }), 'Notes saved.')
+  assert.ok(prompt().includes(`## Shared notes (read only)\n${tool}`))
+  assert.doesNotMatch(prompt(), /PAGE-NOTES/)
+  // The limit itself saves; one character more is refused both ways and changes nothing.
+  const full = sized('FULL-NOTES', 32000)
+  assert.equal(await use(b, 'set_answer_shared_notes', ANSWER_MASTER, { botId: ANSWER_MASTER, notes: full }), 'Notes saved.')
+  const over = sized('OVER-NOTES', 32001)
+  assert.equal(await use(b, 'set_answer_shared_notes', ANSWER_MASTER, { botId: ANSWER_MASTER, notes: over }), 'Give valid ids and notes of at most 32000 characters.')
+  await assert.rejects(b.call('omni-answer-settings', { ...b.settings, sharedNotes: over }), /32000/)
+  assert.equal(b.view().omniAnswers[ANSWER_MASTER].sharedNotes, full)
+  assert.ok(prompt().includes(`## Shared notes (read only)\n${full}`))
+  assert.doesNotMatch(prompt(), /OVER-NOTES/)
+  // A child's own notes keep their 8000, and the refusal names that limit.
+  assert.equal(await use(b, 'set_child_notes', ANSWER_MASTER, { threadId: child.id, notes: 'c'.repeat(8000) }), 'Notes saved.')
+  assert.equal(await use(b, 'set_child_notes', ANSWER_MASTER, { threadId: child.id, notes: 'c'.repeat(8001) }), 'Give valid ids and notes of at most 8000 characters.')
+  assert.equal(b.channels.threads.byId(child.id).notes, 'c'.repeat(8000))
 })
 
 test('SC4 a host that silently refuses read-only never admits a child', async t => {

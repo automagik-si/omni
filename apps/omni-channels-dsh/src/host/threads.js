@@ -13,20 +13,34 @@
 // Removing a thread archives its Session (its work stops too) and cuts its key; adding the
 // chat again makes a new thread with a new key.
 import { randomUUID } from 'node:crypto'
+import { realpath, stat } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
 import { z } from 'zod'
+import { isCanonicalDirectChat } from './answer-intake.js'
 import { chatOf } from './omni.js'
 import { OPERATOR_RULES } from './omni-rules.js'
 import { NEEDS_NEWER_TEAM, TEAM_CONTRACT } from './resume-hook.js'
 import { NOT_LINKED, OTHER_OMNI } from './thread-keys.js'
+import { PERSON_HELD, personBindingRefusal, toolPrefixOf } from './person-binding.js'
 
 // A thread's own chat tools, on top of DSH's and Omni's; no other Session lists them.
-export const ANSWER_CHAT_TOOLS = Object.freeze(['thread_say', 'thread_react', 'thread_history', 'thread_picture', 'answer_chats'])
+// thread_needs_staff (#1707, needs-staff.js) tells the team, never the person.
+export const ANSWER_CHAT_TOOLS = Object.freeze(['thread_say', 'thread_react', 'thread_history', 'thread_picture', 'answer_chats', 'thread_needs_staff'])
 // Explicitly vetted, read-only local tools. Unknown tools never acquire authority by name.
 export const ANSWER_EXTRA_TOOLS = Object.freeze(['read', 'read_image', 'glob', 'grep'])
+// #1689: a bot's knowledge folder gives its children those of these their Session offers
+// (thread-tools.js containAnswer), every call scoped to the folder (knowledgeRefusal there);
+// staff set it only through omni-answer-settings.
+export const KNOWLEDGE_TOOLS = Object.freeze(['read', 'glob', 'grep'])
+export const KNOWLEDGE_FOLDER_REFUSAL = 'The knowledge folder must be the absolute path of an existing folder.'
+const knowledgeFolderOf = value => (typeof value === 'string' && isAbsolute(value) ? value : null)
 // RFC-0001 answer children train first: each send asks staff until staff, or an optional
 // graduation after N approved unchanged drafts in a row, switch the child to sending.
 export const SENDING_MODES = Object.freeze(['training', 'sending'])
 export const GRADUATE_MAX = 100
+// How many characters an answer bot's shared notes may hold; a child's own notes keep 8000. The
+// settings page's textarea holds the same number (src/client/omni-tree.js; a test keeps them equal).
+export const SHARED_NOTES_MAX = 32000
 const graduateOf = value => (Number.isInteger(value) && value >= 1 && value <= GRADUATE_MAX ? value : null)
 // RFC-0001 staff take-over: a proven staff message pauses its chat's child until staff resume it
 // or this long passes with no newer staff message there; each answer bot sets its own.
@@ -34,11 +48,23 @@ export const RESUME_AFTER_DEFAULT_MS = 30 * 60_000
 export const RESUME_AFTER_MIN_MS = 60_000
 export const RESUME_AFTER_MAX_MS = 24 * 60 * 60_000
 const resumeAfterOf = value => (Number.isInteger(value) && value >= RESUME_AFTER_MIN_MS && value <= RESUME_AFTER_MAX_MS ? value : RESUME_AFTER_DEFAULT_MS)
+// #1707: the staff chat that also hears when a child needs a person; never a person's own chat.
+export const NEEDS_STAFF_CHAT_REFUSAL = 'The staff chat cannot be a chat an answer child answers. Choose a chat only staff are in.'
+const needsStaffChatOf = value => (typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : null)
+// #1713: the one reply a person no allow rule lets in gets (answer-strangers.js); null is none.
+export const STRANGER_REPLY_MAX = 1000
+const strangerReplyOf = value => (typeof value === 'string' && value.trim() !== '' ? value.trim().slice(0, STRANGER_REPLY_MAX) : null)
+// #1732: the welcome a person gets once a code from a staff list lets them in (answer-codes.js); null is none.
+export const CODE_WELCOME_MAX = 1000
+const codeWelcomeOf = value => (typeof value === 'string' && value.trim() !== '' ? value.trim().slice(0, CODE_WELCOME_MAX) : null)
 export const answerSettingsOf = bot => ({
   enabled: bot?.answer?.enabled === true, visibility: bot?.answer?.visibility === 'collective' ? 'collective' : 'isolated',
   allowedTools: (Array.isArray(bot?.answer?.allowedTools) ? bot.answer.allowedTools : []).filter(name => ANSWER_EXTRA_TOOLS.includes(name)), sharedNotes: String(bot?.answer?.sharedNotes ?? ''),
   newChildMode: bot?.answer?.newChildMode === 'sending' ? 'sending' : 'training', graduateAfter: graduateOf(bot?.answer?.graduateAfter),
-  resumeAfterMs: resumeAfterOf(bot?.answer?.resumeAfterMs),
+  resumeAfterMs: resumeAfterOf(bot?.answer?.resumeAfterMs), knowledgeFolder: knowledgeFolderOf(bot?.answer?.knowledgeFolder),
+  personBinding: bot?.answer?.personBinding === true, needsStaffChatId: needsStaffChatOf(bot?.answer?.needsStaffChatId),
+  strangerReply: strangerReplyOf(bot?.answer?.strangerReply),
+  codeWelcome: codeWelcomeOf(bot?.answer?.codeWelcome),
 })
 export const isAnswerChild = thread => thread?.answerChild === true
 /** When a paused child answers again by itself: its last staff message plus its bot's interval; null when not paused. */
@@ -77,6 +103,7 @@ const CreatePayload = z.object({
 })
 const AddPayload = z.union([CreatePayload, Member])
 const RemovePayload = z.object({ threadId: id, automations: z.enum(['keep', 'pause', 'delete']).optional() })
+const TrainingPayload = z.object({ chats: z.array(id).min(1).max(50), selected: z.boolean(), link: z.url().optional() }).strict()
 // A thread's own choice for each, or null to follow the global default again; a field left
 // out stays as it is.
 const PermissionsPayload = z.object({
@@ -157,6 +184,8 @@ const chatOfRecord = thread => ({ name: thread.title, externalId: thread.chatJid
 const unnamed = thread => ownNameOf(chatOfRecord(thread)) === '' || (kindOf(thread) === 'direct' && BARE_PHONE.test(thread.title ?? ''))
 // What a thread is told it works on, and its DSH Session's title: its name, else the word.
 const labelOf = (name, kind) => name ?? (kind === 'group' ? 'Group' : 'Chat')
+/** A thread's chat label on one line, bounded for notices and asks. */
+export const threadLabelOf = thread => (thread == null ? '' : thread.chatName ?? chatNameOf(chatOfRecord(thread)) ?? '').replace(/\s+/g, ' ').trim().slice(0, NAME_MAX)
 // A search that reads as a phone number ("+55 (11) 98888-7777", "11.98888.7777") goes to Omni as its digits,
 // the way a WhatsApp id writes them, so it finds the chat by its id; any other goes as typed.
 const PHONE_QUERY = /^\+?[\d\s().-]+$/
@@ -225,7 +254,8 @@ export function threadInstructions(thread) {
   ].filter(Boolean).join('\n')
 }
 
-export function answerInstructions(thread, bot) {
+// `person`: the person this child is bound to (person-binding.js), as their own rule last said.
+export function answerInstructions(thread, bot, person) {
   const answer = answerSettingsOf(bot)
   return [
     bot?.instructions ?? '',
@@ -235,8 +265,15 @@ export function answerInstructions(thread, bot) {
     'You run on read-only permissions. Use only your chat tools and the read-only tools the owner enabled. No shell, file writes, delegation, raw API calls or asking another bot.',
     sendingModeOf(thread) === 'sending' ? 'Staff let you send in your own chat without asking first. Every other rule here still applies.' : 'You are in training: staff approve each send before it goes. Only staff can change that.',
     'When staff write in your chat from their own phone, you are paused: read what arrives, but send, react and draft nothing until staff resume you or a quiet interval passes with no staff message.',
+    // #1707: one fixed rule, whatever the master instructions say about handing over.
+    'When the person needs someone from the team, call thread_needs_staff with a one-line reason, then tell the person the team has been told. Never say the team was told without calling it.',
     answer.visibility === 'collective' ? 'You may use answer_chats and thread_history to read the other chats owned by your bot. You may still reply and react only in your own chat.' : 'You may read only your own chat. Other chats and shared notes are private.',
     ...(answer.visibility === 'collective' && answer.sharedNotes ? [`## Shared notes (read only)\n${answer.sharedNotes}`] : []),
+    ...(answer.knowledgeFolder ? [`## Knowledge folder\nThe files in ${JSON.stringify(answer.knowledgeFolder)} are the business's reference (its instructions, FAQ and the like): look answers up there with read, glob and grep (whichever of them you have). Give each call an absolute path inside that folder; a read anywhere else is refused.`] : []),
+    ...(person?.context ? [`## About this person (staff notes from their access rule)\n${person.context}`] : []),
+    // While this child's Session holds its person's capability (thread-tools.js personMount).
+    ...(person?.capability && thread.personMounted === person.capability.name
+      ? [`## This person's own tools\nYou may also use the tools whose names start with ${JSON.stringify(toolPrefixOf(person.capability.name))}: staff gave them to this person, so use them for this person only.`] : []),
     ...(thread.notes ? [`## Child notes\n${thread.notes}`] : []),
   ].filter(Boolean).join('\n\n')
 }
@@ -272,6 +309,11 @@ export function archivedIds(ctx) {
 
 export function install(rt) {
   const { ctx, state } = rt
+  // Answer mode follows a channel's explicit owner only (omniOwnership.channels). The default
+  // bot also holds every unassigned channel as the catch-all; that never makes such a channel
+  // an answer source, nor lets its children read there (rt.channelOwner and rt.canChannel stay wider).
+  const explicitOwnerOf = channelId => state.omniOwnership?.channels?.[channelId]
+  const ownsExplicitly = (botId, channelId) => typeof botId === 'string' && explicitOwnerOf(channelId) === botId
   const threads = () => (state.omniThreads ??= {})
   const normalize = thread => {
     if (thread && typeof thread === 'object') {
@@ -358,6 +400,8 @@ export function install(rt) {
   ctx.on('approval/request', (request, next) => {
     const thread = bySession(request?.agent?.session?.id ?? request?.agent?.id)
     if (thread === undefined) return next()
+    // #1715: an answer child's draft on this card shows in the phone pane while it waits.
+    rt.answerApprovalWaiting?.(thread, request)
     thread.status = 'waiting'
     persist()
     // An answer child's training card also counts toward its streak (thread-tools.js).
@@ -365,6 +409,7 @@ export function install(rt) {
       await rt.answerApprovalOutcome?.(thread, request, outcome)
       return outcome
     }).finally(() => {
+      rt.answerApprovalWaiting?.(thread, request, false)
       const still = byId(thread.id)
       if (still?.status !== 'waiting') return
       still.status = rt.teamResume?.running?.(still.sessionId) === false ? 'idle' : 'working'
@@ -379,7 +424,7 @@ export function install(rt) {
     interpolate: false,
     text: (context) => {
       const thread = bySession(context?.agent?.id)
-      return thread === undefined ? '' : isAnswerChild(thread) ? answerInstructions(thread, rt.botOf(thread.ownerBotId)) : [OPERATOR_RULES, threadInstructions(thread)].join('\n\n')
+      return thread === undefined ? '' : isAnswerChild(thread) ? answerInstructions(thread, rt.botOf(thread.ownerBotId), rt.personOf(thread)) : [OPERATOR_RULES, threadInstructions(thread)].join('\n\n')
     },
   }), 'omni-channels: thread instructions')
 
@@ -394,10 +439,10 @@ export function install(rt) {
   const ready = () => rt.teamResume?.ready === true
 
   // Omni's answer, read with the link key; `null` when no Omni is linked here.
-  async function ask(path) {
+  async function ask(path, link) {
     let response
     try {
-      response = await rt.omniRequest('GET', path)
+      response = await rt.omniRequest('GET', path, link)
     } catch {
       throw refused('Could not reach Omni. Try again in a moment.')
     }
@@ -482,9 +527,10 @@ export function install(rt) {
     if (byAutomation && list().filter(thread => thread.madeBy === 'automation').length >= AUTOMATION_THREADS_MAX) return { ok: false, reason: THREADS_FULL }
     return makeResolved(resolved.chats, byAutomation)
   }
-  async function makeResolved(chats, byAutomation, title, notes = '') {
+  async function makeResolved(chats, byAutomation, title, notes = '', { trainingOnly = false, check } = {}) {
     const chat = chats[0]
-    const answer = answerSettingsOf(rt.botOf(rt.channelOwner?.(chat.instanceId)))
+    const owner = explicitOwnerOf(chat.instanceId)
+    const answer = answerSettingsOf(rt.botOf(owner))
     const answerChild = answer.enabled
     if (answerChild && chats.length !== 1) return { ok: false, reason: 'An answer child belongs to exactly one chat.' }
     const channelId = chat.instanceId
@@ -492,30 +538,46 @@ export function install(rt) {
     const chatIds = chats.map(member => member.id)
     const link = rt.omniLink?.() ?? null
     const threadId = randomUUID()
-    const minted = await rt.threadKeys.mint(threadId, chatIds.length === 1 ? chatId : chatIds)
+    if (trainingOnly) check()
+    const minted = await rt.threadKeys.mint(threadId, chatIds.length === 1 ? chatId : chatIds, { check })
     if (!minted.ok) return minted
     const name = title ?? chatNameOf(chat)
     const kind = chat.chatType === 'dm' ? 'direct' : 'group'
     const chatName = labelOf(name, kind)
     let sessionId
     try {
+      if (trainingOnly) check()
       sessionId = await rt.createSession(chatName.slice(0, TITLE_MAX))
     } catch (error) {
       await rt.threadKeys.revoke(threadId).catch(cut => rt.warn('omni-channels: the key minted for %s could not be cut: %s', chatName, cut?.message ?? cut))
-      return { ok: false, reason: `The thread's Session could not be made: ${error?.message ?? error}` }
+      return { ok: false, reason: trainingOnly && error?.code === 'bot/refused' ? error.message : `The thread's Session could not be made: ${error?.message ?? error}` }
     }
     const thread = {
-      id: threadId, sessionId, ownerBotId: rt.channelOwner?.(channelId) ?? rt.eventsBotId?.(), chatId, chatIds, notes, ...(title === undefined ? {} : { namedSet: true }), ...(chats.length === 1 ? {} : { members: chats.map(member => ({ chatId: member.id, channelId: member.instanceId })) }), chatJid: chat.externalId, chatName, channelId, origin: link?.url ?? '',
+      id: threadId, sessionId, ownerBotId: trainingOnly ? owner : rt.channelOwner?.(channelId) ?? rt.eventsBotId?.(), chatId, chatIds, notes, ...(title === undefined ? {} : { namedSet: true }), ...(chats.length === 1 ? {} : { members: chats.map(member => ({ chatId: member.id, channelId: member.instanceId })) }), chatJid: chat.externalId, chatName, channelId, origin: link?.url ?? '',
       self: minted.self ?? null, title: name?.slice(0, TITLE_MAX) ?? null, kind, status: 'idle', turnOpenAt: null, at: Date.now(),
       ...(byAutomation ? { madeBy: 'automation' } : {}),
       // Only a newly made child takes the bot's default; converted threads keep their own.
-      ...(answerChild ? { answerChild: true, sendingMode: answer.newChildMode, approvedStreak: 0 } : {}),
+      ...(answerChild ? { answerChild: true, sendingMode: trainingOnly ? 'training' : answer.newChildMode, approvedStreak: 0 } : {}),
+      ...(trainingOnly ? { trainingSelectedAt: Date.now() } : {}),
     }
     if (!answerChild) await selectOmniModel(rt, sessionId, thread.ownerBotId).catch(error => rt.warn('omni-channels: the thread %s keeps DSH\'s model, the Omni Bot\'s was not applied: %s', chatName, error?.message ?? error))
-    threads()[threadId] = thread
+    if (!trainingOnly) threads()[threadId] = thread
     try {
-      if (answerChild) { await rt.prepareAnswerThread(thread); await selectOmniModel(rt, sessionId, thread.ownerBotId) }
-      await rt.save()
+      if (trainingOnly) check()
+      if (answerChild) {
+        await rt.prepareAnswerThread(thread)
+        if (trainingOnly) check()
+        await selectOmniModel(rt, sessionId, thread.ownerBotId)
+      }
+      if (trainingOnly) {
+        await saveTrainingSelection(thread, true, thread.trainingSelectedAt, () => {
+          check()
+          threads()[threadId] = thread
+          return () => { delete threads()[threadId] }
+        })
+      } else {
+        await rt.save()
+      }
     } catch (error) {
       // Undone: the Session archived with its work stopped, then the key cut. A key that can be
       // neither cut nor marked keeps the record (in memory), so a remove finishes it.
@@ -524,13 +586,109 @@ export function install(rt) {
       try {
         await rt.threadKeys.revoke(threadId)
       } catch (cut) {
+        if (trainingOnly) return { ok: false, reason: 'The training selection could not be kept, and its chat key could not be cut.' }
         return { ok: false, reason: `The thread could not be kept, and its chat key could not be cut, so it stays until it is removed: ${cut?.message ?? cut}` }
       }
-      delete threads()[threadId]
+      if (!trainingOnly) delete threads()[threadId]
       return { ok: false, reason: `The thread could not be kept: ${error?.message ?? error}` }
     }
     await tell(added, thread, 'added')
     return { ok: true, thread }
+  }
+
+  const isSelected = thread => Number.isFinite(thread?.trainingSelectedAt)
+  const matchesTrainingThread = (thread, chatId, channelId, owner, link) =>
+    isAnswerChild(thread) && thread.chatIds.length === 1 && thread.chatIds[0] === chatId &&
+    thread.channelId === channelId && ownsExplicitly(owner, channelId) && thread.ownerBotId === owner && thread.origin === link?.url
+
+  const trainingState = thread => ({
+    selected: isSelected(thread), threadId: thread?.id ?? null, sendingMode: thread ? sendingModeOf(thread) : null,
+  })
+  const trainingRefusal = error => error?.message ?? 'The training selection could not be saved.'
+  const trainingLinkChanged = () => refused('The Omni link changed while selecting this chat.')
+  function checkExpectedTrainingLink(expected, current) {
+    if (expected !== undefined && current?.url !== expected) throw trainingLinkChanged()
+  }
+  function trainingOf(chat) {
+    const thread = byChat(chat.id)
+    return trainingState(matchesTrainingThread(thread, chat.id, chat.channelId, explicitOwnerOf(chat.channelId), rt.omniLink?.()) ? thread : undefined)
+  }
+
+  function saveTrainingSelection(thread, selected, at, apply) {
+    const name = selected ? 'training.selected' : 'training.deselected'
+    const { chatId, channelId, id: threadId } = thread
+    return rt.saveOmniTransition(name, thread.origin, channelId, { chatId, threadId, selected, at }, apply)
+  }
+
+  function checkTrainingAuthority(chat, owner, link) {
+    const readOnly = rt.readOnly?.()
+    if (readOnly !== undefined) throw refused(readOnly)
+    const current = rt.omniLink?.()
+    if (current?.url !== link.url || current?.key !== link.key) throw trainingLinkChanged()
+    if (!ownsExplicitly(owner, chat.instanceId)) throw refused('This chat needs a channel with the same explicit Bot owner.')
+    const answer = answerSettingsOf(rt.botOf(owner))
+    if (!answer.enabled) throw refused('Answer Mode is off on the owning Bot.')
+    if (!rt.canChannel(owner, chat.instanceId, 'write')) throw refused('The owning Bot may not write to this channel.')
+    if (answer.needsStaffChatId === chat.id) throw refused(NEEDS_STAFF_CHAT_REFUSAL)
+  }
+
+  async function selectTrainingNow(chatId, selected, expectedLink) {
+    const readOnly = rt.readOnly?.()
+    if (readOnly !== undefined) throw refused(readOnly)
+    const link = rt.omniLink?.()
+    checkExpectedTrainingLink(expectedLink, link)
+    if (!link) throw refused(NOT_LINKED)
+    const answer = ChatAnswer.safeParse(await ask(`/chats/${chatId}`, link))
+    if (!answer.success || answer.data.data.id !== chatId) throw refused('Omni answered something else for that chat.')
+    const chat = answer.data.data
+    if (!isCanonicalDirectChat(chat)) throw refused('Answer Mode training requires a direct chat.')
+    const owner = explicitOwnerOf(chat.instanceId)
+    const check = () => checkTrainingAuthority(chat, owner, link)
+    check()
+    const thread = byChat(chatId)
+    if (!thread) {
+      if (!selected) return {}
+      if (!ready()) throw refused(rt.teamResume?.reason ?? NEEDS_NEWER_TEAM)
+      const named = await namedChat(chat, chat.instanceId, link)
+      const made = await makeResolved([named], false, undefined, '', { trainingOnly: true, check })
+      if (!made.ok) throw refused(made.reason)
+      return { thread: made.thread }
+    }
+    if (!isAnswerChild(thread)) throw refused('This chat already belongs to a non-answer thread.')
+    if (!matchesTrainingThread(thread, chatId, chat.instanceId, owner, link)) {
+      throw refused('This chat already belongs to a thread with a different owner, channel, Omni, or more than one chat.')
+    }
+    if (isSelected(thread) !== selected) {
+      const before = thread.trainingSelectedAt
+      const at = Date.now()
+      try {
+        await saveTrainingSelection(thread, selected, at, () => {
+          check()
+          if (selected) thread.trainingSelectedAt = at
+          else delete thread.trainingSelectedAt
+          return () => {
+            if (before === undefined) delete thread.trainingSelectedAt
+            else thread.trainingSelectedAt = before
+          }
+        })
+      } catch (error) {
+        if (selected) throw error
+        check()
+        return { thread, refusal: trainingRefusal(error) }
+      }
+    }
+    return { thread }
+  }
+
+  function provisionTraining(chatId, selected = true, expectedLink) {
+    return serial(async () => {
+      try {
+        const { thread, refusal = null } = await selectTrainingNow(chatId, selected, expectedLink)
+        return { chatId, ...trainingState(thread), refusal }
+      } catch (error) {
+        return { chatId, ...trainingState(), refusal: trainingRefusal(error) }
+      }
+    })
   }
 
   // A chat's thread for an automation's event (subscriptions.js): the one it has, else one made
@@ -556,13 +714,14 @@ export function install(rt) {
     return making
   }
 
-  const AnswerTarget = z.object({ ownerBotId: z.string().min(1), channelId: id, chatId: id }).strict()
+  const AnswerTarget = z.object({ ownerBotId: z.string().min(1), channelId: id, chatId: id, personRuleId: z.string().min(1).optional() }).strict()
   async function answerFor(input) {
     const target = AnswerTarget.parse(input)
     await rt.load()
     return serial(async () => {
-      const { ownerBotId, channelId, chatId } = target
-      if (!answerSettingsOf(rt.botOf(ownerBotId)).enabled || ownerBotId === rt.eventsBotId?.() || rt.channelOwner(channelId) !== ownerBotId || !rt.canChannel(ownerBotId, channelId, 'write')) throw refused('Answer mode is not enabled on this owning bot.')
+      const { ownerBotId, channelId, chatId, personRuleId } = target
+      const answer = answerSettingsOf(rt.botOf(ownerBotId))
+      if (!answer.enabled || !ownsExplicitly(ownerBotId, channelId) || !rt.canChannel(ownerBotId, channelId, 'write')) throw refused('Answer mode is not enabled on this owning bot.')
       let thread = byChat(chatId)
       if (!thread) {
         if (!ready() || rt.readOnly?.() !== undefined) throw refused('Answer children are not available on this host.')
@@ -571,8 +730,12 @@ export function install(rt) {
         thread = made.thread
       }
       if (thread.ownerBotId !== ownerBotId || thread.channelId !== channelId || thread.chatIds.length !== 1) throw refused('An answer child must belong to this owner and one chat.')
+      // #1704: the first message a one-person rule admits binds the child to that rule, once.
+      const bind = answer.personBinding && personRuleId !== undefined && thread.personRuleId === undefined
+      if (answer.personBinding && thread.personRuleId !== undefined && thread.personRuleId !== personRuleId) throw refused(PERSON_HELD)
+      if (bind && personBindingRefusal(answer) !== undefined) throw refused(personBindingRefusal(answer))
       const before = { ...thread }
-      Object.assign(thread, { answerChild: true, sendingMode: thread.sendingMode ?? 'training', approvedStreak: thread.approvedStreak ?? 0 })
+      Object.assign(thread, { answerChild: true, sendingMode: thread.sendingMode ?? 'training', approvedStreak: thread.approvedStreak ?? 0, ...(bind ? { personRuleId } : {}) })
       try {
         await rt.prepareAnswerThread(thread)
         await selectOmniModel(rt, thread.sessionId, ownerBotId)
@@ -587,9 +750,44 @@ export function install(rt) {
     })
   }
 
+  // #1704: each person's own rule as the intake last read it, by rule id, in memory only (the
+  // rule is the record; after a restart it returns with the person's next admitted message).
+  const persons = new Map()
+  const PERSONS_MAX = 1000
+  const warnedHeld = new Set()
+  /** The person a child is bound to, while its bot binds persons: null for none, undefined while not read yet. */
+  rt.personOf = thread => {
+    if (!isAnswerChild(thread) || thread.personRuleId === undefined || !answerSettingsOf(rt.botOf(thread.ownerBotId)).personBinding) return null
+    return persons.get(thread.personRuleId)
+  }
+  /**
+   * For a message the intake admitted (`person` named by its rule, else null), on a bot that binds
+   * persons: the rule id its child binds to or must already hold, and whether it is held, warned
+   * once per child and rule. Undefined while the bot does not bind persons.
+   */
+  rt.answerPerson = (row, person) => {
+    // Answer mode follows a channel's explicit owner only (explicitOwnerOf).
+    const ownerBotId = explicitOwnerOf(row?.instanceId)
+    if (!answerSettingsOf(rt.botOf(ownerBotId)).personBinding) return undefined
+    if (person !== null) {
+      persons.delete(person.ruleId)
+      persons.set(person.ruleId, person)
+      if (persons.size > PERSONS_MAX) persons.delete(persons.keys().next().value)
+    }
+    const thread = byChat(row.chatUuid)
+    const bound = isAnswerChild(thread) && thread.ownerBotId === ownerBotId ? thread.personRuleId : undefined
+    if (bound === undefined || bound === person?.ruleId) return { personRuleId: person?.ruleId, held: false }
+    const warning = JSON.stringify([thread.id, person?.ruleId ?? null])
+    if (!warnedHeld.has(warning)) {
+      warnedHeld.add(warning)
+      rt.warn('omni-channels: answer child %s is bound to one person; a message another rule (or none) admitted is held', thread.id)
+    }
+    return { held: true }
+  }
+
   const chatChannels = new Map()
   const activeAnswer = thread => isAnswerChild(thread) && answerSettingsOf(rt.botOf(thread.ownerBotId)).enabled
-    && rt.channelOwner(thread.channelId) === thread.ownerBotId && rt.canChannel(thread.ownerBotId, thread.channelId, 'write')
+    && ownsExplicitly(thread.ownerBotId, thread.channelId) && rt.canChannel(thread.ownerBotId, thread.channelId, 'write')
   rt.answerCanSend = (threadId, chatId) => {
     const thread = byId(threadId)
     return !!thread && activeAnswer(thread) && thread.chatIds.length === 1 && thread.chatId === chatId
@@ -606,7 +804,7 @@ export function install(rt) {
     if (thread.chatId === chatId) return true
     const channelId = byChat(chatId)?.channelId ?? chatChannels.get(chatId)
     return answerSettingsOf(rt.botOf(thread.ownerBotId)).visibility === 'collective' && !!channelId
-      && rt.channelOwner(channelId) === thread.ownerBotId && rt.canChannel(thread.ownerBotId, channelId, 'read')
+      && ownsExplicitly(thread.ownerBotId, channelId) && rt.canChannel(thread.ownerBotId, channelId, 'read')
   }
   rt.answerReadChat = async (thread, chatId) => {
     if (!activeAnswer(thread) || (chatId !== thread.chatId && answerSettingsOf(rt.botOf(thread.ownerBotId)).visibility !== 'collective')) throw refused('This child cannot read that chat.')
@@ -781,30 +979,70 @@ export function install(rt) {
   }, 'omni-channels: paused answer children')
 
   const AnswerSettings = z.object({
-    botId: z.string().min(1), enabled: z.boolean(), visibility: z.enum(['isolated', 'collective']), allowedTools: z.array(z.enum(ANSWER_EXTRA_TOOLS)).max(ANSWER_EXTRA_TOOLS.length), sharedNotes: z.string().max(8000),
+    botId: z.string().min(1), enabled: z.boolean(), visibility: z.enum(['isolated', 'collective']), allowedTools: z.array(z.enum(ANSWER_EXTRA_TOOLS)).max(ANSWER_EXTRA_TOOLS.length), sharedNotes: z.string().max(SHARED_NOTES_MAX),
     // Optional so an earlier client's save keeps them.
     newChildMode: z.enum(SENDING_MODES).optional(), graduateAfter: z.number().int().min(1).max(GRADUATE_MAX).nullable().optional(),
     resumeAfterMs: z.number().int().min(RESUME_AFTER_MIN_MS).max(RESUME_AFTER_MAX_MS).optional(),
+    // #1689: an absolute path, stored as its real path; null or empty clears it.
+    knowledgeFolder: z.string().max(4096).nullable().optional(),
+    personBinding: z.boolean().optional(),
+    // #1707: a staff chat's UUID; null clears it, left out keeps it.
+    needsStaffChatId: id.nullable().optional(),
+    // #1713: null or empty clears it, left out keeps it.
+    strangerReply: z.string().max(STRANGER_REPLY_MAX).nullable().optional(),
+    // #1732: null or empty clears it, left out keeps it.
+    codeWelcome: z.string().max(CODE_WELCOME_MAX).nullable().optional(),
   }).strict()
+  const realFolderOf = async value => {
+    if (!value) return null
+    const real = isAbsolute(value) ? await realpath(value).catch(() => null) : null
+    if (real === null || !(await stat(real).catch(() => null))?.isDirectory()) throw refused(KNOWLEDGE_FOLDER_REFUSAL)
+    return real
+  }
   ctx.effect(() => rt.hooks.endpoint('omni-answer-settings', async body => {
     const input = AnswerSettings.parse(body)
     await rt.load()
     if (rt.readOnly?.() !== undefined) throw refused(rt.readOnly())
     const bot = rt.botOf(input.botId)
-    if (bot?.kind !== 'omni' || bot.id === rt.eventsBotId?.()) throw refused('Answer mode needs a dedicated channel bot.')
-    if (input.enabled && list().some(thread => thread.ownerBotId === bot.id && thread.chatIds.length !== 1)) throw refused('Split existing multi-chat threads before enabling answer mode.')
+    if (bot?.kind !== 'omni') throw refused('Answer mode needs a channel bot.')
+    // Only threads with a chat on a channel the bot owns explicitly become its children; the
+    // default bot's threads on channels it holds as the catch-all stay ordinary threads. Any
+    // member counts, so a multi-chat thread is refused whichever channel its first chat is on.
+    const answerable = () => list().filter(thread => thread.ownerBotId === bot.id
+      && (thread.members ?? [{ channelId: thread.channelId }]).some(member => ownsExplicitly(bot.id, member.channelId)))
+    if (input.enabled && answerable().some(thread => thread.chatIds.length !== 1)) throw refused('Split existing multi-chat threads before enabling answer mode.')
     const before = bot.answer
     const kept = answerSettingsOf(bot)
-    bot.answer = {
+    const folder = input.knowledgeFolder === undefined ? kept.knowledgeFolder : await realFolderOf(input.knowledgeFolder)
+    // #1707: never a chat an answer child answers, or one this save makes a child of. One that
+    // became a child's chat since it was named does not hold up other settings: each send to
+    // it is refused (needs-staff.js) until staff pick another.
+    const staffChat = input.needsStaffChatId === undefined ? kept.needsStaffChatId : input.needsStaffChatId
+    const staffHolder = staffChat === null ? undefined : byChat(staffChat)
+    const childNow = isAnswerChild(staffHolder)
+    const strangerReply = input.strangerReply === undefined ? kept.strangerReply : strangerReplyOf(input.strangerReply)
+    const codeWelcome = input.codeWelcome === undefined ? kept.codeWelcome : codeWelcomeOf(input.codeWelcome)
+    if ((childNow && staffChat !== kept.needsStaffChatId) || (staffHolder !== undefined && !childNow && input.enabled && answerable().includes(staffHolder))) throw refused(NEEDS_STAFF_CHAT_REFUSAL)
+    const next = {
       enabled: input.enabled, visibility: input.visibility, allowedTools: [...new Set(input.allowedTools)], sharedNotes: input.sharedNotes,
       newChildMode: input.newChildMode ?? kept.newChildMode, graduateAfter: input.graduateAfter === undefined ? kept.graduateAfter : input.graduateAfter,
-      resumeAfterMs: input.resumeAfterMs ?? kept.resumeAfterMs,
+      resumeAfterMs: input.resumeAfterMs ?? kept.resumeAfterMs, ...(folder ? { knowledgeFolder: folder } : {}),
+      ...(input.personBinding ?? kept.personBinding ? { personBinding: true } : {}),
+      ...(staffChat === null ? {} : { needsStaffChatId: staffChat }),
+      ...(strangerReply === null ? {} : { strangerReply }),
+      ...(codeWelcome === null ? {} : { codeWelcome }),
     }
+    // #1704: never bind persons where a child could read past its own chat and folder.
+    const personRefusal = next.personBinding ? personBindingRefusal(answerSettingsOf({ answer: next })) : undefined
+    if (personRefusal !== undefined) throw refused(personRefusal)
+    bot.answer = next
     try {
-      if (input.enabled) for (const thread of list().filter(thread => thread.ownerBotId === bot.id)) {
+      if (input.enabled) for (const thread of answerable()) {
         Object.assign(thread, { answerChild: true, sendingMode: thread.sendingMode ?? 'training', approvedStreak: thread.approvedStreak ?? 0 })
         await rt.prepareAnswerThread(thread)
       }
+      // Switched off, a child keeps its binding but loses its person's capability.
+      if (!bot.answer.personBinding) for (const thread of list().filter(thread => thread.ownerBotId === bot.id)) await rt.personUnmount?.(thread)
       await rt.syncAnswerSubscriptions(); await rt.save()
     } catch (error) { bot.answer = before; await rt.syncAnswerSubscriptions(); throw error }
     // A changed interval moves every paused child's deadline at once.
@@ -812,7 +1050,9 @@ export function install(rt) {
     await rt.syncOmniEvents?.()
     return { ...bot.answer }
   }), 'omni-channels: answer settings')
-  ctx.effect(() => rt.hooks.view(() => ({ omniAnswers: Object.fromEntries(Object.values(state.bots ?? {}).filter(bot => bot.kind === 'omni' && bot.id !== rt.eventsBotId?.()).map(bot => [bot.id, answerSettingsOf(bot)])) })), 'omni-channels: answer settings view')
+  // #1742: with each bot's outside check as staff read it (answer-outside-check.js): everything
+  // but the secret, of which only whether one is set.
+  ctx.effect(() => rt.hooks.view(() => ({ omniAnswers: Object.fromEntries(Object.values(state.bots ?? {}).filter(bot => bot.kind === 'omni').map(bot => [bot.id, { ...answerSettingsOf(bot), outsideCheck: rt.outsideCheckSettingOf?.(bot.id) ?? null }])) })), 'omni-channels: answer settings view')
 
   // Removing a thread: its Session is archived with its work stopped, then its key is cut (or
   // marked pending, for a drain to cut), then the record goes. A Session that cannot be
@@ -839,6 +1079,8 @@ export function install(rt) {
         await rt.subscriptionEndpoint(automationChoice === 'delete' ? 'automation-delete' : 'automation-set-on', { id: automation.id, on: false })
       }
     }
+    // #1704: the person's capability leaves with the child, and its secrets' Session scope ends.
+    await rt.personUnmount?.(thread, { save: false })
     delete threads()[thread.id]
     await rt.save()
     await tell(removed, thread, 'removed')
@@ -915,6 +1157,8 @@ export function install(rt) {
     add,
     ensure,
     answerFor,
+    provisionTraining,
+    trainingOf,
     remove,
     // Each returns its unsubscribe, as rt.threadKeys.onChange does.
     onAdded: (listener) => {
@@ -947,9 +1191,15 @@ export function install(rt) {
         const reason = reasons === null ? rt.teamResume?.reason ?? NEEDS_NEWER_TEAM : reasons.get(thread.id) ?? null
         const reasonCode = reasonCodes === null ? 'needs_newer_team' : reasonCodes.get(thread.id)
         const status = live && rt.teamResume?.running?.(thread.sessionId) !== true ? 'idle' : thread.status ?? 'idle'
+        // #1715: the child's draft waiting on its card now (thread-tools.js), for the phone pane.
+        const waitingDraft = isAnswerChild(thread) && thread.status === 'waiting' ? rt.answerWaitingDraft?.(thread.id) : undefined
         return {
+          ...(waitingDraft ? { waitingDraft } : {}),
+          trainingSelected: isSelected(thread),
           ...(isAnswerChild(thread) ? { answerChild: true, sendingMode: sendingModeOf(thread), approvedStreak: thread.approvedStreak ?? 0, graduateAfter: answerSettingsOf(rt.botOf(thread.ownerBotId)).graduateAfter } : {}),
           ...(isAnswerChild(thread) && thread.paused === true ? { paused: true, pausedUntil: Number.isFinite(pausedUntilOf(thread, rt.botOf(thread.ownerBotId))) ? pausedUntilOf(thread, rt.botOf(thread.ownerBotId)) : null } : {}),
+          // #1707: the child asked for someone from the team (needs-staff.js); staff dismiss it.
+          ...(isAnswerChild(thread) && thread.needsStaff ? { needsStaff: { at: thread.needsStaff.at, reason: thread.needsStaff.reason } } : {}),
           id: thread.id, sessionId: thread.sessionId, ownerBotId: thread.ownerBotId, chatId: thread.chatId, chatIds: [...thread.chatIds], automations: rt.threadAutomations?.(thread) ?? [], channelId: thread.channelId, title: chatNameOf(chatOfRecord(thread)), kind: kindOf(thread),
           status, connected: reason === null, reason, ...(reasonCode === undefined ? {} : { reasonCode }),
           permissions: permissionsOf(thread, state.omniSettings), ownPermissions: ownPermissionsOf(thread), defaultPermissions: permissionsOf(undefined, state.omniSettings),
@@ -970,6 +1220,12 @@ export function install(rt) {
   ctx.effect(() => rt.hooks.view(() => rt.threadsView()), 'omni-channels: threads view')
   ctx.effect(() => rt.hooks.live(() => rt.threadsOffer()), 'omni-channels: threads offer')
 
+  // Names a thread's Session for the team's approval and stop notices only.
+  if (typeof rt.hooks?.sessionOwner === 'function') ctx.effect(() => rt.hooks.sessionOwner((sessionId) => {
+    const thread = bySession(sessionId)
+    return thread === undefined ? undefined : { botId: thread.ownerBotId ?? rt.eventsBotId?.(), label: threadLabelOf(thread) }
+  }), 'omni-channels: thread Session owners')
+
   const parse = (schema, value, what) => {
     const parsed = schema.safeParse(value ?? {})
     if (!parsed.success) throw invalid(what)
@@ -983,12 +1239,12 @@ export function install(rt) {
   // their name ("54958418317348@lid") where its list resolves the contact's name, so
   // a chat named by an id is read again from the channel's list: the thread is then named as
   // the picker showed it, never by the LID, and by the number only when nothing names it.
-  async function namedChat(chat, channelId) {
+  async function namedChat(chat, channelId, link) {
     if (ownNameOf(chat) !== '') return chat
     const phone = phoneOf(chat)
     const query = new URLSearchParams({ instanceId: channelId, limit: String(CHATS_LIMIT), sort: 'activity', search: phone ?? chat.externalId })
     try {
-      const answer = ChatList.safeParse(await ask(`/chats?${query}`))
+      const answer = ChatList.safeParse(await ask(`/chats?${query}`, link))
       if (!answer.success) return chat
       // The list's row of this same chat, never another chat that shares its number.
       const row = answer.data.items.find(item => item.id === chat.id)
@@ -1070,6 +1326,14 @@ export function install(rt) {
   // host that only reads the team does not serve them.
   ctx.effect(() => rt.hooks.endpoint('omni-thread-chats', chats, { read: true }), 'omni-channels: omni-thread-chats')
   for (const [name, run] of Object.entries(ENDPOINTS)) ctx.effect(() => rt.hooks.endpoint(name, run), `omni-channels: ${name}`)
+  ctx.effect(() => rt.hooks.endpoint('select_conversation_training', async (body) => {
+    const { chats: chatIds, selected, link } = parse(TrainingPayload, body, 'Pick 1–50 chats and whether to select them for training.')
+    await rt.load()
+    if (link !== undefined) checkExpectedTrainingLink(link, rt.omniLink?.())
+    const results = []
+    for (const chatId of new Set(chatIds)) results.push(await provisionTraining(chatId, selected, link))
+    return { results }
+  }), 'omni-channels: select_conversation_training')
 
   // A thread's name again, from Omni: its record, the view's title and its DSH Session's title
   // (the conversation header's) follow the chat as Omni has it now; nothing is written when

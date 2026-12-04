@@ -2,7 +2,7 @@
  * The HTTP surface of the inbound route.
  */
 
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 
 import { inboundShapeOf } from '../handlers/webhook';
 import { AscFlowPlugin } from '../plugin';
@@ -136,6 +136,23 @@ describe('handleWebhook', () => {
     expect(received()).toHaveLength(0);
   });
 
+  // Every push after the first of a turn wakes the flow, and at the opening it calls with no input at all: routine, so
+  // it names the atendimento at info. Only a body without the atendimento stays a warning.
+  it('logs the flow calling on its own with its atendimento, and warns only without one', async () => {
+    await boot();
+    const logger = plugin.getLogger();
+    const info = spyOn(logger, 'info');
+    const warn = spyOn(logger, 'warn');
+
+    await post({ codAtendimento: '42', chatInput: '', message: '' });
+    await post({ chatInput: '' });
+
+    expect(info.mock.calls.find(([msg]) => String(msg).includes('the flow calling on its own'))?.[1]).toMatchObject({
+      codAtendimento: '42',
+    });
+    expect(warn.mock.calls.filter(([msg]) => String(msg).includes('missing codAtendimento'))).toHaveLength(1);
+  });
+
   // The route is mounted auth-exempt, so this token is the only lock once it is
   // configured: a MISSING one must be refused exactly like a wrong one, or the
   // check is bypassed by simply not sending it.
@@ -143,7 +160,11 @@ describe('handleWebhook', () => {
     await boot({ webhookVerifyToken: 'secret' });
 
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=wrong')).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=secreX')).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=secret-extra')).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=')).status).toBe(401);
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '', { 'x-webhook-token': 'wrong' })).status).toBe(401);
+    expect((await post({ codAtendimento: '1', chatInput: 'x' }, '', { 'x-webhook-token': 'secreX' })).status).toBe(401);
     expect((await post({ codAtendimento: '1', chatInput: 'x' })).status).toBe(401);
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '?token=secret')).status).toBe(200);
     expect((await post({ codAtendimento: '1', chatInput: 'x' }, '', { 'x-webhook-token': 'secret' })).status).toBe(200);

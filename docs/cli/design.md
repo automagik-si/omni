@@ -15,8 +15,8 @@ status: current
 ## Installation
 
 ```bash
-# End users: install globally with Bun
-bun add -g @automagik/omni
+# End users: Omni's verified GitHub release (no npm), CLI only
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
 
 # Repo development: build and link from source (symlinks into ~/.bun/bin)
 make cli-link

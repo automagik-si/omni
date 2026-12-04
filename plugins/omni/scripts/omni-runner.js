@@ -34,7 +34,7 @@ const bun = findExecutable('bun');
 if (omni) {
   process.stderr.write(`[omni] CLI found: ${omni}\n`);
 } else {
-  process.stderr.write('[omni] CLI not found. Install manually: bun add -g @automagik/omni\n');
+  process.stderr.write('[omni] CLI not found. Install manually: curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli\n');
 }
 if (!bun) {
   process.stderr.write('[omni] Bun runtime not found. Install manually: https://bun.sh\n');

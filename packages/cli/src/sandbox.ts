@@ -13,6 +13,8 @@
  *   <home>/runtime/            @automagik/omni (+ pgserve off the autopg platforms), installed with bun
  *   <home>/autopg/<version>/   autopg's pinned release, where it has a build (autopg-runtime.ts)
  *   <home>/cache/              bun's package cache for that install
+ *   <home>/releases/           Omni's own package (automagik-omni-<v>.tgz) from its GitHub release,
+ *                              checked against the signed release lane (release-assets.ts)
  *   <home>/bin/nats-server     its own NATS binary (nats-server.pin: the release it was verified as)
  *   <home>/data/{pg,nats,media,packages}
  *   <home>/pgserve/            autopg/pgserve's config dir and Postgres binaries
@@ -45,7 +47,6 @@ import {
   openSync,
   readFileSync,
   rmSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -85,6 +86,7 @@ import {
 import { quoteSystemdArg } from './install-helpers.js';
 import { type NatsInstall, installNatsBinary } from './nats-install.js';
 import { buildNatsServerArgs } from './nats-server-args.js';
+import { ReleasePackageError, ensureReleasePackage, pruneReleasePackages } from './release-assets.js';
 import { generateApiKey } from './utils/keys.js';
 import { VERSION } from './version.js';
 
@@ -119,6 +121,8 @@ export interface SandboxLayout {
   configPath: string;
   runtimeDir: string;
   cacheDir: string;
+  /** Omni's verified release packages, one per version the runtime installs. */
+  releasesDir: string;
   natsBinary: string;
   dataDir: string;
   pgDataDir: string;
@@ -154,6 +158,7 @@ export function sandboxLayout(home: string): SandboxLayout {
     configPath: join(home, 'config', 'config.json'),
     runtimeDir: join(home, 'runtime'),
     cacheDir: join(home, 'cache'),
+    releasesDir: join(home, 'releases'),
     natsBinary: join(home, 'bin', 'nats-server'),
     dataDir,
     pgDataDir: join(dataDir, 'pg'),
@@ -649,6 +654,12 @@ export interface SandboxDeps {
   autopgPin: AutopgPin;
   /** Fetches a release asset: the autopg tarball. */
   download(url: string): Promise<Uint8Array>;
+  /**
+   * Omni's own package of `version` in `dir`, from its GitHub release and checked against the
+   * signed release lane: its path, or null when the lane does not list it (then the runtime
+   * installs `@automagik/omni@<version>` from the npm registry, as it always did). Absent: null.
+   */
+  releasePackage?(version: string, dir: string): Promise<string | null>;
   uid: number;
   /** The user's home, where launchd agents and systemd user units live. */
   userHome: string;
@@ -656,6 +667,7 @@ export interface SandboxDeps {
   bun: string;
   bunVersion: string;
   env: Record<string, string | undefined>;
+  userManagerReachable(): Promise<boolean>;
   run(cmd: string[], opts: { cwd?: string; env: Record<string, string>; timeoutMs?: number }): Promise<RunResult>;
   spawnDetached(cmd: string[], opts: { cwd: string; env: Record<string, string>; logPath: string }): number;
   isPortFree(port: number): Promise<boolean>;
@@ -747,17 +759,22 @@ export function processAlive(pid: number): boolean {
 }
 
 function defaultSandboxDeps(): SandboxDeps {
+  const platform = process.platform;
+  const env = process.env;
+  const uid = process.getuid?.() ?? 0;
   return {
-    platform: process.platform,
+    platform,
     arch: process.arch,
     libc: detectLibc(),
     autopgPin: AUTOPG_PIN,
     download: downloadRelease,
-    uid: process.getuid?.() ?? 0,
+    releasePackage: async (version, dir) => (await ensureReleasePackage(version, dir))?.path ?? null,
+    uid,
     userHome: homedir(),
     bun: process.execPath,
     bunVersion: Bun.version,
-    env: process.env,
+    env,
+    userManagerReachable: () => atLoginReachable({ platform, env, uid }),
     run: runCommand,
     spawnDetached: spawnDetachedProcess,
     isPortFree: isLoopbackPortFree,
@@ -862,6 +879,34 @@ async function report(layout: SandboxLayout, deps: SandboxDeps, checkHealthFor =
 // ----------------------------------------------------------------------------
 // Operations
 // ----------------------------------------------------------------------------
+
+/** Omni's package of `version` from the release lane, or null; a package that does not verify fails. */
+async function releasePackageOf(layout: SandboxLayout, version: string, deps: SandboxDeps): Promise<string | null> {
+  if (!deps.releasePackage) return null;
+  try {
+    return await deps.releasePackage(version, layout.releasesDir);
+  } catch (error) {
+    if (error instanceof ReleasePackageError) throw new SandboxError(error.message);
+    return null;
+  }
+}
+
+/**
+ * The CLI of `version` running `args`: from its verified release package when the lane lists
+ * it (`bun x --package <file> omni`), else `bun x @automagik/omni@<version>` from the registry.
+ */
+async function sandboxInstallerCommand(
+  layout: SandboxLayout,
+  bun: string,
+  version: string,
+  args: string[],
+  deps: SandboxDeps,
+): Promise<string[]> {
+  const pkg = await releasePackageOf(layout, version, deps);
+  return pkg
+    ? [bun, 'x', '--bun', '--package', pkg, 'omni', ...args]
+    : [bun, 'x', '--bun', `@automagik/omni@${version}`, ...args];
+}
 
 export interface SandboxInstallOptions {
   home: string;
@@ -997,8 +1042,52 @@ function serviceManagerEnv(deps: Pick<SandboxDeps, 'env' | 'platform' | 'uid'>):
   return env;
 }
 
+export async function atLoginReachable(
+  deps: Pick<SandboxDeps, 'env' | 'platform' | 'uid'>,
+  spawnProbe: (
+    options: Bun.Spawn.SpawnOptions<'ignore', 'ignore', 'ignore'> & { cmd: string[] },
+  ) => Pick<Bun.Subprocess<'ignore', 'ignore', 'ignore'>, 'exited' | 'kill' | 'signalCode'> = Bun.spawn,
+): Promise<boolean> {
+  if (deps.platform !== 'linux') return deps.platform === 'darwin';
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const child = spawnProbe({
+      cmd: ['systemctl', '--user', 'show-environment'],
+      env: serviceManagerEnv(deps),
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(false);
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // The process may already have exited.
+        }
+      }, 5000);
+    });
+    return await Promise.race([child.exited.then((code) => code === 0 && child.signalCode === null), timeout]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function atLoginSupported(deps: SandboxDeps): boolean {
   return deps.platform === 'darwin' || deps.platform === 'linux';
+}
+
+async function assertAtLoginReachable(previous: SandboxState | null, deps: SandboxDeps): Promise<void> {
+  if (deps.platform !== 'linux' || (await deps.userManagerReachable())) return;
+  throw new SandboxError(
+    previous?.atLogin
+      ? 'This sandbox starts at login, but the systemd user manager could not be reached here (it is missing in a container, for example). Run the install again with --no-at-login on the same --home to keep Omni for this session only, or try again once the user manager is running.'
+      : '--at-login needs the systemd user manager, which could not be reached here (it is missing in a container, for example). Install without --at-login: Omni then runs for this session only.',
+  );
 }
 
 async function writeAtLoginUnit(
@@ -1030,18 +1119,27 @@ async function writeAtLoginUnit(
   }
 }
 
-async function removeAtLoginUnit(layout: SandboxLayout, defaultHome: string, deps: SandboxDeps): Promise<void> {
+async function removeAtLoginUnit(
+  layout: SandboxLayout,
+  defaultHome: string,
+  deps: SandboxDeps,
+  { onlyIfPresent = false } = {},
+): Promise<void> {
+  if (!atLoginSupported(deps)) return;
   const names = sandboxUnitNames(layout.home, defaultHome);
   const paths = unitPaths(names, deps);
-  const env = serviceManagerEnv(deps);
-  if (deps.platform === 'darwin') {
-    await deps.run(['launchctl', 'bootout', `gui/${deps.uid}/${names.label}`], { env });
-    if (existsSync(paths.plist)) unlinkSync(paths.plist);
-  } else if (deps.platform === 'linux') {
-    await deps.run(['systemctl', '--user', 'disable', '--now', names.systemdUnit], { env });
-    if (existsSync(paths.unit)) unlinkSync(paths.unit);
-    await deps.run(['systemctl', '--user', 'daemon-reload'], { env });
-  }
+  const mac = deps.platform === 'darwin';
+  const path = mac ? paths.plist : paths.unit;
+  if (onlyIfPresent && !existsSync(path)) return;
+
+  const manager = { env: serviceManagerEnv(deps), timeoutMs: 10_000 };
+  const disable = mac
+    ? ['launchctl', 'bootout', `gui/${deps.uid}/${names.label}`]
+    : ['systemctl', '--user', 'disable', '--now', names.systemdUnit];
+  // The manager may be unavailable. Still remove the file that would load at the next login.
+  await deps.run(disable, manager).catch(() => undefined);
+  rmSync(path, { force: true });
+  if (!mac) await deps.run(['systemctl', '--user', 'daemon-reload'], manager).catch(() => undefined);
 }
 
 /**
@@ -1197,7 +1295,9 @@ export async function startSandbox(
       const names = sandboxUnitNames(layout.home, defaultHome);
       const result = await deps.run(['systemctl', '--user', 'enable', '--now', names.systemdUnit], { env });
       if (result.code !== 0)
-        throw new SandboxError(`systemctl could not start ${names.systemdUnit}: ${result.stderr.trim()}`);
+        throw new SandboxError(
+          `systemctl could not start ${names.systemdUnit}: ${result.stderr.trim()} (reinstall with --no-at-login to run Omni for this session only)`,
+        );
     } else {
       await startSessionSupervisor(layout, state, defaultHome, deps);
     }
@@ -1321,8 +1421,10 @@ export async function installSandbox(
   const layout = sandboxLayout(opts.home);
   assertNoSandboxUpdate(layout, deps, opts.start === false);
   const previous = readSandboxState(layout);
-  const packageSpec = opts.packageSpec?.trim() || VERSION;
+  // This CLI's own package from its release, else its version from the registry (as before).
+  const packageSpec = opts.packageSpec?.trim() || (await releasePackageOf(layout, VERSION, deps)) || VERSION;
   const atLogin = opts.atLogin ?? previous?.atLogin ?? false;
+  if (atLogin) await assertAtLoginReachable(previous, deps);
   const defaultHome = unitDefaultHome(previous, opts.defaultHome);
   const pg = resolveSandboxPg(layout, previous, opts, deps);
   ensureLayout(layout);
@@ -1377,9 +1479,16 @@ export async function installSandbox(
   };
   writeSandboxState(layout, state);
   writeSandboxConfig(layout, state, readSandboxApiKey(layout) ?? generateApiKey());
+  // Keep this version's package and the one before it (an update that rolls back reinstalls it).
+  pruneReleasePackages(
+    layout.releasesDir,
+    [version, previous?.version].filter((v): v is string => Boolean(v)),
+  );
 
   if (state.atLogin) await writeAtLoginUnit(layout, state, { ...opts, defaultHome }, deps);
-  else if (previous?.atLogin) await removeAtLoginUnit(layout, defaultHome, deps);
+  else if (opts.atLogin === false) {
+    await removeAtLoginUnit(layout, defaultHome, deps, { onlyIfPresent: !previous?.atLogin });
+  }
 
   if (opts.start === false) return report(layout, deps, 0);
   return startSandbox({ home: opts.home, defaultHome, healthTimeoutMs: opts.healthTimeoutMs }, deps);
@@ -1403,7 +1512,14 @@ export async function uninstallSandbox(
     if (home === '/' || home === resolve(deps.userHome)) throw new SandboxError(`Refusing to delete ${home}`);
     rmSync(home, { recursive: true, force: true });
   } else {
-    for (const path of [layout.statePath, layout.runtimeDir, layout.autopgDir, layout.cacheDir, layout.runDir]) {
+    for (const path of [
+      layout.statePath,
+      layout.runtimeDir,
+      layout.autopgDir,
+      layout.cacheDir,
+      layout.releasesDir,
+      layout.runDir,
+    ]) {
       rmSync(path, { recursive: true, force: true });
     }
   }
@@ -1554,30 +1670,23 @@ export async function installSupervisedSandboxUpdate(
   let transaction: ReturnType<typeof beginSandboxUpdateTransaction> | undefined;
   let failure = SANDBOX_UPDATE_ROLLED_BACK;
   try {
-    transaction = beginSandboxUpdateTransaction(layout.home, previous.version, opts.version);
-    const result = await deps.run(
-      [
-        previous.bun,
-        'x',
-        '--bun',
-        `@automagik/omni@${opts.version}`,
-        'install',
-        '--sandbox',
-        '--home',
-        layout.home,
-        '--no-start',
-        '--json',
-      ],
-      {
-        cwd: layout.home,
-        env: {
-          ...sandboxBaseEnv(layout, deps.env),
-          OMNI_SANDBOX_UPDATE_PID: String(opts.pid),
-          OMNI_SANDBOX_UPDATE_TOKEN: owner.token,
-        },
-        timeoutMs: SUPERVISED_INSTALL_TIMEOUT_MS,
-      },
+    const installer = await sandboxInstallerCommand(
+      layout,
+      previous.bun,
+      opts.version,
+      ['install', '--sandbox', '--home', layout.home, '--no-start', '--json'],
+      deps,
     );
+    transaction = beginSandboxUpdateTransaction(layout.home, previous.version, opts.version);
+    const result = await deps.run(installer, {
+      cwd: layout.home,
+      env: {
+        ...sandboxBaseEnv(layout, deps.env),
+        OMNI_SANDBOX_UPDATE_PID: String(opts.pid),
+        OMNI_SANDBOX_UPDATE_TOKEN: owner.token,
+      },
+      timeoutMs: SUPERVISED_INSTALL_TIMEOUT_MS,
+    });
     appendFileSync(sandboxUpdateLogPath(layout), `${result.stdout}\n${result.stderr}\n`, { mode: 0o600 });
     failure = supervisedInstallFailure(result);
     if (
@@ -1634,17 +1743,13 @@ export async function handOffSandboxUpdate(
       }
     }
   }
-  const cmd = [
+  const cmd = await sandboxInstallerCommand(
+    layout,
     state.bun,
-    'x',
-    '--bun',
-    `@automagik/omni@${opts.version}`,
-    'install',
-    '--sandbox',
-    '--home',
-    layout.home,
-    '--json',
-  ];
+    opts.version,
+    ['install', '--sandbox', '--home', layout.home, '--json'],
+    deps,
+  );
   const env = sandboxBaseEnv(layout, deps.env);
   const logPath = sandboxUpdateLogPath(layout);
   if (deps.platform === 'linux') {

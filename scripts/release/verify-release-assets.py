@@ -33,15 +33,22 @@ except (OSError, json.JSONDecodeError) as exc:
 if not isinstance(release, dict) or not isinstance(release.get("assets"), list):
     fail("release JSON has no asset array")
 
-expected = {
+binaries = {
     f"omni-{args.version}-{platform}.tar.gz{suffix}"
     for platform in ("linux-x64-glibc", "linux-x64-musl", "linux-arm64", "darwin-arm64")
     for suffix in ("", ".bundle", ".provenance.json")
 }
+# The npm-pack package (automagik-omni-<v>.tgz, its cosign bundle, provenance and
+# sha256 line) rides along since releases install without npm. A release cut
+# before it carries exactly the 12 binary assets; one cut after, exactly 16.
+package_name = f"automagik-omni-{args.version}.tgz"
+package = {f"{package_name}{suffix}" for suffix in ("", ".bundle", ".provenance.json", ".sha256")}
 assets = release["assets"]
 names = [asset.get("name") for asset in assets if isinstance(asset, dict)]
-if len(assets) != 12 or len(names) != 12 or set(names) != expected:
-    fail("public release inventory does not match the exact signed 12-asset contract")
+with_package = bool(package & set(names)) or any((dist / name).exists() for name in package)
+expected = binaries | package if with_package else binaries
+if len(assets) != len(expected) or len(names) != len(expected) or set(names) != expected:
+    fail(f"public release inventory does not match the exact signed {len(expected)}-asset contract")
 local_digests: dict[str, str] = {}
 for asset in assets:
     name = asset["name"]
@@ -93,5 +100,11 @@ def verify_provenance_bundle(name: str) -> None:
 for name in sorted(local_digests):
     if name.endswith(".provenance.json"):
         verify_provenance_bundle(name)
+
+if with_package:
+    # The sha256 asset is one `sha256sum` line naming the package and its digest.
+    line = (dist / f"{package_name}.sha256").read_text(encoding="utf-8").strip()
+    if line != f"{local_digests[package_name].removeprefix('sha256:')}  {package_name}":
+        fail(f"the sha256 asset does not name {package_name} with its digest")
 
 print("release_assets_verified=true")
