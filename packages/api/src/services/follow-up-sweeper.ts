@@ -30,7 +30,7 @@ import {
   sweepFollowUps,
 } from '@omni/core';
 import type { Database } from '@omni/db';
-import { chatFollowUpState, chats, instances, resolveEnforcementMode } from '@omni/db';
+import { agents, chatFollowUpState, chats, instances, resolveEnforcementMode } from '@omni/db';
 import { type SQL, and, eq, gt, isNull, lt, lte, notInArray, or, sql } from 'drizzle-orm';
 import { notInActiveCloseStateSql } from '../lib/close-contact-state';
 import { isMultitenancyEnabled } from '../tenancy/feature-flag';
@@ -334,6 +334,7 @@ export class FollowUpSweeperService {
             .from(chatFollowUpState)
             .leftJoin(chats, eq(chatFollowUpState.chatId, chats.id))
             .leftJoin(instances, eq(chatFollowUpState.instanceId, instances.id))
+            .leftJoin(agents, eq(chatFollowUpState.agentId, agents.id))
             .where(
               and(
                 eq(chatFollowUpState.disarmReason, 'customer_replied'),
@@ -342,7 +343,24 @@ export class FollowUpSweeperService {
                 // Same null-safe agentPaused gate as `findAndLockDue` —
                 // preserves the #528 race fix for the re-arm path.
                 sql`(${chats.settings}->>'agentPaused') IS DISTINCT FROM 'true'`,
-                sql`(${chats.settings}->'followUpConfig'->>'enabled') IS DISTINCT FROM 'false'`,
+                // Closest-wins followUpConfig check (chat -> instance -> agent),
+                // matching `resolveFollowUpConfig` / `isFollowUpSwitchedOff`.
+                // `jsonb_typeof(...) = 'object'` prevents JSON `null` at a
+                // narrower scope from shadowing a broader scope.
+                sql`(COALESCE(
+                  CASE
+                    WHEN jsonb_typeof(${chats.settings}->'followUpConfig') = 'object'
+                    THEN ${chats.settings}->'followUpConfig'
+                  END,
+                  CASE
+                    WHEN jsonb_typeof(${instances.followUpConfig}) = 'object'
+                    THEN ${instances.followUpConfig}
+                  END,
+                  CASE
+                    WHEN jsonb_typeof(${agents.followUpConfig}) = 'object'
+                    THEN ${agents.followUpConfig}
+                  END
+                )->>'enabled') IS DISTINCT FROM 'false'`,
                 notInActiveCloseStateSql(chats.settings, now),
                 or(
                   isNull(instances.channel),
@@ -364,46 +382,63 @@ export class FollowUpSweeperService {
 
     let rearmed = 0;
     for (const row of candidates) {
-      if (!row.lastInboundCustomerMessageAt) continue;
-      const config = row.sequenceConfig as FollowUpSequenceConfig | null;
-      if (!config) continue;
-
-      const firstIntervalMinutes =
-        config.schedule.kind === 'fixed' ? config.schedule.intervalsMinutes[0] : config.schedule.initialMinutes;
-      if (typeof firstIntervalMinutes !== 'number' || firstIntervalMinutes <= 0) continue;
-
-      const ageMs = now.getTime() - row.lastInboundCustomerMessageAt.getTime();
-      if (ageMs < firstIntervalMinutes * 60_000) {
-        // Row's customer inbound is more recent than the row's own first
-        // interval — not stale enough for THIS row's config. Will surface
-        // again on a future tick once the threshold elapses.
-        continue;
-      }
-
-      try {
-        await this.lifecycle.armForInbound({
-          chatId: row.chatId,
-          instanceId: row.instanceId,
-          agentId: row.agentId,
-          config,
-          lastInboundCustomerMessageAt: row.lastInboundCustomerMessageAt,
-          // Thread the pass's trusted tenant (G5): the lifecycle scopes its
-          // own DB blocks from it and stamps the `follow_up.armed` envelope.
-          // Legacy worlds thread nothing and stay byte-identical.
-          tenantId: trustedTenantId,
-        });
+      if (await this.tryRearmStaleCandidate(this.lifecycle, row, now, trustedTenantId)) {
         rearmed += 1;
-      } catch (err) {
-        // Swallow — failure of one row must not abort the rest of the pass.
-        // `armForInbound` already logs internally.
-        this.logger.warn('follow-up sweeper: stale-pause re-arm failed for row', {
-          chatId: row.chatId,
-          instanceId: row.instanceId,
-          error: err instanceof Error ? err.message : String(err),
-        });
       }
     }
     return rearmed;
+  }
+
+  private async tryRearmStaleCandidate(
+    lifecycle: FollowUpLifecycleService,
+    row: {
+      chatId: string;
+      instanceId: string;
+      agentId: string | null;
+      sequenceConfig: unknown;
+      lastInboundCustomerMessageAt: Date | null;
+    },
+    now: Date,
+    trustedTenantId: string | null,
+  ): Promise<boolean> {
+    if (!row.lastInboundCustomerMessageAt) return false;
+    const config = row.sequenceConfig as FollowUpSequenceConfig | null;
+    if (!config) return false;
+
+    const firstIntervalMinutes =
+      config.schedule.kind === 'fixed' ? config.schedule.intervalsMinutes[0] : config.schedule.initialMinutes;
+    if (typeof firstIntervalMinutes !== 'number' || firstIntervalMinutes <= 0) return false;
+
+    const ageMs = now.getTime() - row.lastInboundCustomerMessageAt.getTime();
+    if (ageMs < firstIntervalMinutes * 60_000) {
+      // Row's customer inbound is more recent than the row's own first
+      // interval — not stale enough for THIS row's config. Will surface
+      // again on a future tick once the threshold elapses.
+      return false;
+    }
+
+    try {
+      return await lifecycle.armForInbound({
+        chatId: row.chatId,
+        instanceId: row.instanceId,
+        agentId: row.agentId,
+        config,
+        lastInboundCustomerMessageAt: row.lastInboundCustomerMessageAt,
+        // Thread the pass's trusted tenant (G5): the lifecycle scopes its
+        // own DB blocks from it and stamps the `follow_up.armed` envelope.
+        // Legacy worlds thread nothing and stay byte-identical.
+        tenantId: trustedTenantId,
+      });
+    } catch (err) {
+      // Swallow — failure of one row must not abort the rest of the pass.
+      // `armForInbound` already logs internally.
+      this.logger.warn('follow-up sweeper: stale-pause re-arm failed for row', {
+        chatId: row.chatId,
+        instanceId: row.instanceId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
   }
 
   /**

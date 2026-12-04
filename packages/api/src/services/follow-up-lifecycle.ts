@@ -389,11 +389,11 @@ export class FollowUpLifecycleService {
     lastInboundCustomerMessageAt: Date;
     /** Trusted tenant of the work item (G5) — see {@link workDb}. */
     tenantId?: string | null;
-  }): Promise<void> {
-    if (!this.eventBus) return;
+  }): Promise<boolean> {
+    if (!this.eventBus) return false;
     const tenantId = input.tenantId ?? null;
 
-    if (await this.workDb(tenantId, () => this.isInActiveCloseState(input.chatId, input.instanceId))) return;
+    if (await this.workDb(tenantId, () => this.isInActiveCloseState(input.chatId, input.instanceId))) return false;
 
     const inputs = await this.readConfigInputs(input.chatId, input.instanceId, input.agentId, tenantId);
     if (isFollowUpSwitchedOff(inputs)) {
@@ -401,10 +401,10 @@ export class FollowUpLifecycleService {
         chatId: input.chatId,
         instanceId: input.instanceId,
       });
-      return;
+      return false;
     }
     const config = input.config ?? resolveFollowUpConfig(inputs);
-    if (!config || config.enabled === false) return;
+    if (!config || config.enabled === false) return false;
 
     if (
       await this.workDb(tenantId, () =>
@@ -415,11 +415,11 @@ export class FollowUpLifecycleService {
         }),
       )
     ) {
-      return;
+      return false;
     }
 
     try {
-      await armSequence(
+      const result = await armSequence(
         { repo: this.repoFor(tenantId), eventBus: this.eventBus, logger: this.logger },
         {
           chatId: input.chatId,
@@ -435,17 +435,20 @@ export class FollowUpLifecycleService {
           lastAgentMessageAt: input.lastInboundCustomerMessageAt,
         },
       );
+      if (!result.armed) return false;
       this.logger.info('follow-up lifecycle: re-armed from inbound', {
         chatId: input.chatId,
         instanceId: input.instanceId,
         lastInboundCustomerMessageAt: input.lastInboundCustomerMessageAt.toISOString(),
       });
+      return true;
     } catch (err) {
       this.logger.error('follow-up lifecycle: armForInbound failed', {
         chatId: input.chatId,
         instanceId: input.instanceId,
         error: err instanceof Error ? err.message : String(err),
       });
+      return false;
     }
   }
 

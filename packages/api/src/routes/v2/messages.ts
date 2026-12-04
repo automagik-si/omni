@@ -2284,15 +2284,9 @@ messagesRoutes.post('/send/close-contact', zValidator('json', sendCloseContactSc
   // The dispatcher's close-contact gate honours `closed === true` (hard
   // terminal) for skip and treats a pure soft cooldown as pass.
   const closedAt = new Date();
-  // Merge into existing settings — replacing the whole JSONB column here would
-  // drop unrelated keys such as followUpConfig.
-  const closeChat = await services.chats.getById(data.chatId);
-  await services.chats.update(data.chatId, {
-    settings: {
-      ...((closeChat?.settings as Record<string, unknown>) ?? {}),
-      ...closeSettings,
-    } as Record<string, unknown>,
-  });
+  // Atomically merge into existing settings — reading then writing here would
+  // race with concurrent settings updates (e.g., followUpConfig, closeUntil).
+  await services.chats.update(data.chatId, { settings: closeSettings }, { mergeSettings: true });
 
   // ── 5. Disarm inline (idempotent with the chat.closed → follow-up-hooks chain) ──
   await services.followUpLifecycle.disarm({

@@ -11,7 +11,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import type { EventBus, FollowUpSequenceConfig } from '@omni/core';
 import type { Database } from '@omni/db';
-import { chatFollowUpState, chats, instances } from '@omni/db';
+import { agents, chatFollowUpState, chats, instances } from '@omni/db';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { FollowUpLifecycleService } from '../services/follow-up-lifecycle';
 import { FollowUpSweeperService } from '../services/follow-up-sweeper';
@@ -43,6 +43,7 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
   let publishedEvents: Array<{ type: string; payload: Record<string, unknown> }>;
   let eventBus: EventBus;
   const extraInstanceIds: string[] = [];
+  const extraAgentIds: string[] = [];
 
   async function seedChats(
     channel: typeof instances.$inferInsert.channel,
@@ -70,7 +71,26 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
     return created.map((chat) => chat.id);
   }
 
-  async function seedCustomerReplied(chatIds: string[], inboundAt: Date, cfg: FollowUpSequenceConfig): Promise<void> {
+  async function seedAgent(followUpConfig: FollowUpSequenceConfig | null): Promise<string> {
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        name: `test-follow-up-agent-${crypto.randomUUID()}`,
+        provider: 'claude',
+        followUpConfig,
+      })
+      .returning();
+    if (!agent) throw new Error('Expected the seeded agent row');
+    extraAgentIds.push(agent.id);
+    return agent.id;
+  }
+
+  async function seedCustomerReplied(
+    chatIds: string[],
+    inboundAt: Date,
+    cfg: FollowUpSequenceConfig,
+    agentId: string | null = null,
+  ): Promise<void> {
     const rows = await db
       .select({ id: chats.id, instanceId: chats.instanceId })
       .from(chats)
@@ -81,7 +101,7 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
         return {
           chatId: chat.id,
           instanceId: chat.instanceId,
-          agentId: null,
+          agentId,
           sequenceConfig: cfg,
           sequenceIndex: 1,
           lastAgentMessageAt: inboundAt,
@@ -162,6 +182,10 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
       extraInstanceIds.length = 0;
     }
     await db.delete(chatFollowUpState).where(eq(chatFollowUpState.chatId, testChatId));
+    if (extraAgentIds.length > 0) {
+      await db.delete(agents).where(inArray(agents.id, extraAgentIds));
+      extraAgentIds.length = 0;
+    }
     // Defensive cleanup — if a test wrote `settings.agentPaused`, strip only
     // that key. Runs unconditionally so a failed test can't leak paused
     // state into subsequent cases sharing `testChatId`.
@@ -713,9 +737,91 @@ postgresDescribe('FollowUpSweeperService (integration)', () => {
       .where(eq(instances.id, instanceId));
     await seedCustomerReplied([inheritsId, chatOnId], new Date(now - 30 * MS_PER_MINUTE), config());
 
-    await service.sweep();
+    const stats = await service.sweep();
 
+    expect(stats.rearmed).toBe(1);
     expect(await disarmReasonOf(inheritsId)).toBe('customer_replied');
     expect(await disarmReasonOf(chatOnId)).toBeNull();
+  });
+
+  test('disabled instance and agent rows do not increment stats.rearmed', async () => {
+    const now = Date.now();
+    const [instOffChatId] = await seedChats('whatsapp-baileys', [{}]);
+    if (!instOffChatId) throw new Error('Expected the seeded fixture row');
+    const disabledInstanceId = extraInstanceIds[extraInstanceIds.length - 1];
+    if (!disabledInstanceId) throw new Error('Expected the seeded instance');
+    await db
+      .update(instances)
+      .set({ followUpConfig: config({ enabled: false }) })
+      .where(eq(instances.id, disabledInstanceId));
+    await seedCustomerReplied([instOffChatId], new Date(now - 30 * MS_PER_MINUTE), config());
+
+    const disabledAgentId = await seedAgent(config({ enabled: false }));
+    const [agentOffChatId] = await seedChats('whatsapp-baileys', [{ followUpConfig: null }]);
+    if (!agentOffChatId) throw new Error('Expected the seeded fixture row');
+    await seedCustomerReplied([agentOffChatId], new Date(now - 30 * MS_PER_MINUTE), config(), disabledAgentId);
+
+    const stats = await service.sweep();
+
+    expect(stats.rearmed).toBe(0);
+    expect(await disarmReasonOf(instOffChatId)).toBe('customer_replied');
+    expect(await disarmReasonOf(agentOffChatId)).toBe('customer_replied');
+    expect(publishedEvents.map((event) => event.type)).not.toContain('follow_up.armed');
+  });
+
+  test('instance-disabled rows (and JSON null chat config) do not starve an eligible row behind 100', async () => {
+    const now = Date.now();
+    const offIds = await seedChats(
+      'whatsapp-baileys',
+      Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? {} : { followUpConfig: null })),
+    );
+    const disabledInstanceId = extraInstanceIds[extraInstanceIds.length - 1];
+    if (!disabledInstanceId) throw new Error('Expected the seeded instance');
+    await db
+      .update(instances)
+      .set({ followUpConfig: config({ enabled: false }) })
+      .where(eq(instances.id, disabledInstanceId));
+    await seedCustomerReplied(offIds, new Date(now - 60 * MS_PER_MINUTE), config());
+
+    const [eligibleId] = await seedChats('whatsapp-baileys', [{}]);
+    if (!eligibleId) throw new Error('Expected the seeded fixture row');
+    await seedCustomerReplied([eligibleId], new Date(now - 30 * MS_PER_MINUTE), config());
+
+    const stats = await service.sweep();
+
+    expect(stats.rearmed).toBe(1);
+    expect(await disarmReasonOf(eligibleId)).toBeNull();
+    if (!offIds[0] || !offIds[1]) throw new Error('Expected switched-off fixtures');
+    expect(await disarmReasonOf(offIds[0])).toBe('customer_replied');
+    expect(await disarmReasonOf(offIds[1])).toBe('customer_replied');
+  });
+
+  test('agent-disabled rows do not starve an eligible row behind 100 rows and respect overrides', async () => {
+    const now = Date.now();
+    const disabledAgentId = await seedAgent(config({ enabled: false }));
+    const offIds = await seedChats(
+      'whatsapp-baileys',
+      Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? {} : { followUpConfig: null })),
+    );
+    await seedCustomerReplied(offIds, new Date(now - 60 * MS_PER_MINUTE), config(), disabledAgentId);
+
+    // Instance-level enabled=true overrides the agent-level enabled=false.
+    const [instanceOverrideId] = await seedChats('whatsapp-baileys', [{}]);
+    if (!instanceOverrideId) throw new Error('Expected the seeded fixture row');
+    const overrideInstanceId = extraInstanceIds[extraInstanceIds.length - 1];
+    if (!overrideInstanceId) throw new Error('Expected the seeded instance');
+    await db
+      .update(instances)
+      .set({ followUpConfig: config({ enabled: true }) })
+      .where(eq(instances.id, overrideInstanceId));
+    await seedCustomerReplied([instanceOverrideId], new Date(now - 30 * MS_PER_MINUTE), config(), disabledAgentId);
+
+    const stats = await service.sweep();
+
+    expect(stats.rearmed).toBe(1);
+    expect(await disarmReasonOf(instanceOverrideId)).toBeNull();
+    if (!offIds[0] || !offIds[1]) throw new Error('Expected switched-off fixtures');
+    expect(await disarmReasonOf(offIds[0])).toBe('customer_replied');
+    expect(await disarmReasonOf(offIds[1])).toBe('customer_replied');
   });
 });
