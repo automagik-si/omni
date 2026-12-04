@@ -34,6 +34,8 @@ function mountCloseContactRoute(options: MountOptions = {}) {
   });
   const auditValues: Record<string, unknown>[] = [];
   const chatUpdates: Record<string, unknown>[] = [];
+  const chatUpdateOptions: Array<{ mergeSettings?: boolean } | undefined> = [];
+  const getChatById = mock(async () => ({ id: CHAT_ID, settings: { keep: true } }));
   const disarm = mock(async (_input: unknown) => undefined);
   const publish = mock(async (_type: string, _payload: unknown, _metadata: unknown) => undefined);
 
@@ -73,9 +75,10 @@ function mountCloseContactRoute(options: MountOptions = {}) {
         getIdentityForChannel: mock(async () => null),
       },
       chats: {
-        getById: mock(async () => ({ id: CHAT_ID, settings: { keep: true } })),
-        update: mock(async (_id: string, patch: Record<string, unknown>) => {
+        getById: getChatById,
+        update: mock(async (_id: string, patch: Record<string, unknown>, opts?: { mergeSettings?: boolean }) => {
           chatUpdates.push(patch);
+          chatUpdateOptions.push(opts);
         }),
       },
       followUpLifecycle: { disarm },
@@ -98,7 +101,17 @@ function mountCloseContactRoute(options: MountOptions = {}) {
     await next();
   });
   app.route('/messages', messagesRoutes);
-  return { app, sendMessage, auditValues, chatUpdates, disarm, publish, escalationUpdates };
+  return {
+    app,
+    sendMessage,
+    auditValues,
+    chatUpdates,
+    chatUpdateOptions,
+    getChatById,
+    disarm,
+    publish,
+    escalationUpdates,
+  };
 }
 
 async function postCloseContact(app: Hono<{ Variables: AppVariables }>, body: Record<string, unknown>) {
@@ -135,7 +148,8 @@ describe('POST /messages/send/close-contact — farewell text', () => {
   });
 
   test('without text: sends the native close with empty text and keeps every side effect', async () => {
-    const { app, sendMessage, auditValues, chatUpdates, disarm, publish } = mountCloseContactRoute();
+    const { app, sendMessage, auditValues, chatUpdates, chatUpdateOptions, getChatById, disarm, publish } =
+      mountCloseContactRoute();
 
     const res = await postCloseContact(app, { reason: 'sale completed' });
 
@@ -152,7 +166,9 @@ describe('POST /messages/send/close-contact — farewell text', () => {
 
     expect(auditValues[0]?.text).toBe('');
     expect(auditValues[0]?.metadata).toMatchObject({ channelCloseSent: true, withoutFarewell: true });
-    expect(chatUpdates[0]?.settings).toMatchObject({ keep: true, closed: true, closeOutcome: 'won' });
+    expect(getChatById).not.toHaveBeenCalled();
+    expect(chatUpdates[0]?.settings).toEqual({ closed: true, closeUntil: null, closeOutcome: 'won' });
+    expect(chatUpdateOptions[0]).toEqual({ mergeSettings: true });
     expect(disarm).toHaveBeenCalledTimes(1);
     expect(publish.mock.calls.map((call) => call[0])).toContain('chat.closed');
   });
@@ -340,5 +356,124 @@ describe('POST /messages/send/close-contact — per-instance closeContactConfig'
     const closeUntil = Date.parse(String(json.data.closeUntil));
     expect(closeUntil - before).toBeGreaterThanOrEqual(59_000);
     expect(closeUntil - before).toBeLessThanOrEqual(65_000);
+  });
+});
+
+describe('POST /messages/send/close-contact — keepReachable', () => {
+  test('lost without keepReachable still closes and pauses the chat', async () => {
+    const { app, chatUpdates, chatUpdateOptions, getChatById } = mountCloseContactRoute();
+
+    const res = await postCloseContact(app, { outcome: 'lost' });
+
+    const json = (await res.json()) as { data: Record<string, unknown> };
+    expect(json.data.terminal).toBe(true);
+    expect(getChatById).not.toHaveBeenCalled();
+    expect(chatUpdates[0]?.settings).toEqual({
+      closed: true,
+      agentPaused: true,
+      closeUntil: null,
+      closeOutcome: 'lost',
+    });
+    expect(chatUpdateOptions[0]).toEqual({ mergeSettings: true });
+  });
+
+  test('lost with keepReachable writes neither closed nor agentPaused and keeps every other side effect', async () => {
+    const { app, sendMessage, auditValues, chatUpdates, chatUpdateOptions, getChatById, disarm, publish } =
+      mountCloseContactRoute();
+
+    const res = await postCloseContact(app, { outcome: 'lost', text: 'Goodbye', keepReachable: true });
+
+    expect(res.status).toBe(201);
+    const json = (await res.json()) as { data: Record<string, unknown> };
+    expect(json.data.status).toBe('closed');
+    expect(json.data.terminal).toBe(false);
+    expect(json.data.closeUntil).toBeNull();
+    expect(json.data.outcome).toBe('lost');
+
+    expect(getChatById).not.toHaveBeenCalled();
+    const settings = chatUpdates[0]?.settings as Record<string, unknown>;
+    expect(settings).toEqual({ closeUntil: null, closeOutcome: 'lost' });
+    expect('closed' in settings).toBe(false);
+    expect('agentPaused' in settings).toBe(false);
+    expect(chatUpdateOptions[0]).toEqual({ mergeSettings: true });
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(auditValues[0]).toMatchObject({ outcome: 'lost', text: 'Goodbye' });
+    expect(disarm).toHaveBeenCalledWith({ chatId: CHAT_ID, instanceId: INSTANCE_ID, reason: 'contact_closed' });
+    expect(publish.mock.calls.map((call) => call[0])).toContain('chat.closed');
+  });
+
+  test('won with keepReachable takes closeUntil from the instance cooldown for the outcome', async () => {
+    const { app, chatUpdates } = mountCloseContactRoute({ closeContactConfig: { won: { cooldownMs: 60_000 } } });
+    const before = Date.now();
+
+    const res = await postCloseContact(app, { outcome: 'won', keepReachable: true });
+
+    const json = (await res.json()) as { data: Record<string, unknown> };
+    expect(json.data.terminal).toBe(false);
+    const closeUntil = Date.parse(String(json.data.closeUntil));
+    expect(closeUntil - before).toBeGreaterThanOrEqual(59_000);
+    expect(closeUntil - before).toBeLessThanOrEqual(65_000);
+    expect(chatUpdates[0]?.settings).toMatchObject({ closeUntil: json.data.closeUntil, closeOutcome: 'won' });
+    expect('closed' in (chatUpdates[0]?.settings as Record<string, unknown>)).toBe(false);
+  });
+
+  test('an escalated soft close with keepReachable stays reachable for the outcome cooldown', async () => {
+    const { app, chatUpdates, escalationUpdates } = mountCloseContactRoute({ recentCloseCount: 3 });
+    const before = Date.now();
+
+    const res = await postCloseContact(app, { outcome: 'no_response', keepReachable: true });
+
+    const json = (await res.json()) as { data: Record<string, unknown> };
+    expect(json.data.terminal).toBe(false);
+    expect(json.data.escalated).toBe(true);
+    expect(escalationUpdates).toEqual([{ escalated: true }]);
+    const closeUntil = Date.parse(String(json.data.closeUntil));
+    expect(closeUntil - before).toBeGreaterThanOrEqual(48 * 60 * 60 * 1000 - 1000);
+    expect(closeUntil - before).toBeLessThanOrEqual(48 * 60 * 60 * 1000 + 5000);
+    expect('closed' in (chatUpdates[0]?.settings as Record<string, unknown>)).toBe(false);
+  });
+
+  test('keepReachable must be a boolean', async () => {
+    const { app, chatUpdates } = mountCloseContactRoute();
+
+    const res = await postCloseContact(app, { outcome: 'lost', keepReachable: 'yes' });
+
+    expect(res.status).toBe(400);
+    expect(chatUpdates).toHaveLength(0);
+  });
+
+  test('lost with keepReachable on a channel without native close does not send plain-text farewell fallback or pause agent', async () => {
+    const { app, sendMessage, auditValues, chatUpdates, chatUpdateOptions, disarm, publish } = mountCloseContactRoute({
+      capabilities: { canCloseContact: false },
+    });
+
+    const res = await postCloseContact(app, {
+      outcome: 'lost',
+      text: 'Goodbye',
+      keepReachable: true,
+    });
+
+    expect(res.status).toBe(201);
+    const json = (await res.json()) as { data: Record<string, unknown> };
+    expect(json.data.status).toBe('closed');
+    expect(json.data.terminal).toBe(false);
+    expect(json.data.messageId).toBeNull();
+    expect(json.data.outcome).toBe('lost');
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(auditValues[0]?.externalMessageId).toBeNull();
+    expect(auditValues[0]?.metadata).toMatchObject({
+      channelCloseSupported: false,
+      channelCloseSent: false,
+      farewellSentAsText: false,
+    });
+    const settings = chatUpdates[0]?.settings as Record<string, unknown>;
+    expect(settings).toEqual({ closeUntil: null, closeOutcome: 'lost' });
+    expect('closed' in settings).toBe(false);
+    expect('agentPaused' in settings).toBe(false);
+    expect(chatUpdateOptions[0]).toEqual({ mergeSettings: true });
+    expect(disarm).toHaveBeenCalledWith({ chatId: CHAT_ID, instanceId: INSTANCE_ID, reason: 'contact_closed' });
+    expect(publish.mock.calls.map((call) => call[0])).toContain('chat.closed');
   });
 });
