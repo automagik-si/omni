@@ -6265,6 +6265,13 @@ async function shouldSkipViaGate(
 }
 
 /**
+ * How long shutdown waits for inbound handlers that outlived the subscription's
+ * 8 s grace. With that grace it stays well inside the API's 40 s force-exit, so
+ * a stuck handler cannot also keep the persistence lanes from stopping cleanly.
+ */
+const LATE_INBOUND_HANDLER_WAIT_MS = 15_000;
+
+/**
  * Set up agent dispatcher - subscribes to message AND reaction events
  * Returns a cleanup function that should be called on shutdown.
  */
@@ -6394,12 +6401,28 @@ export async function setupAgentDispatcher(
   // fan-out stay open until the bus closes, because a flushed turn can still wait
   // on a media result or be stopped.
   const inboundSubscriptions: Array<Awaited<ReturnType<EventBus['subscribe']>>> = [];
+  // Their handlers still running. A handler can outlive the subscription's grace,
+  // for example on a slow idempotency claim, and buffer after the final flush;
+  // shutdown waits for these so that message still reaches the agent.
+  const runningInbound = new Set<Promise<void>>();
+  const subscribeInbound: EventBus['subscribe'] = (eventType, handler, options) =>
+    eventBus.subscribe(
+      eventType,
+      (event) => {
+        const run = handler(event);
+        runningInbound.add(run);
+        const forget = () => runningInbound.delete(run);
+        void run.then(forget, forget);
+        return run;
+      },
+      options,
+    );
 
   try {
     // ========================================
     // Subscribe to message.received
     // ========================================
-    const messageTrigger = await eventBus.subscribe(
+    const messageTrigger = await subscribeInbound(
       'message.received',
       async (event) => {
         const payload = event.payload as MessageReceivedPayload;
@@ -6532,7 +6555,7 @@ export async function setupAgentDispatcher(
     // ========================================
     // Subscribe to reaction.received
     // ========================================
-    const reactionTrigger = await eventBus.subscribe(
+    const reactionTrigger = await subscribeInbound(
       'reaction.received',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6600,7 +6623,7 @@ export async function setupAgentDispatcher(
     // ========================================
     // Subscribe to reaction.removed
     // ========================================
-    const reactionRemovedTrigger = await eventBus.subscribe(
+    const reactionRemovedTrigger = await subscribeInbound(
       'reaction.removed',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6667,7 +6690,7 @@ export async function setupAgentDispatcher(
     // ========================================
     // Subscribe to presence.typing (for debounce)
     // ========================================
-    const typingTrigger = await eventBus.subscribe(
+    const typingTrigger = await subscribeInbound(
       'presence.typing',
       async (event) => {
         const payload = event.payload as { chatId: string; from: string };
@@ -6798,14 +6821,30 @@ export async function setupAgentDispatcher(
     throw error;
   }
 
+  async function waitForLateInboundHandlers(): Promise<void> {
+    if (runningInbound.size === 0) return;
+    log.warn('Inbound dispatcher handlers still running after the subscription grace', {
+      count: runningInbound.size,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), LATE_INBOUND_HANDLER_WAIT_MS);
+    });
+    const settled = Promise.allSettled([...runningInbound]).then(() => false);
+    const timedOut = await Promise.race([settled, expired]);
+    clearTimeout(timer);
+    if (timedOut) {
+      log.warn('Gave up waiting for inbound dispatcher handlers', { count: runningInbound.size });
+    }
+  }
+
   // Return cleanup function for graceful shutdown
   return async () => {
     log.info('Shutting down agent dispatcher');
     clearInterval(mediaCleanupInterval);
     // Stop taking inbound messages first. The subscriptions give running handlers
     // a grace period and hand back what they had not started, so what this process
-    // accepted is in the debouncer when it flushes. A handler that outlives the
-    // grace buffers later, and the draining debouncer dispatches it at once.
+    // accepted is in the debouncer when it flushes.
     await Promise.all(
       inboundSubscriptions.map((subscription) =>
         subscription.unsubscribe().catch((error: unknown) => {
@@ -6814,7 +6853,10 @@ export async function setupAgentDispatcher(
       ),
     );
     // flushAll (not clear) so a burst buffered right before shutdown is
-    // delivered as a final turn instead of silently dropped.
+    // delivered as a final turn instead of silently dropped. Meanwhile wait for
+    // handlers that outlived the grace: the draining debouncer dispatches what
+    // they buffer at once, and the second flushAll waits for those turns.
+    await Promise.all([debouncer.flushAll({ final: true }), waitForLateInboundHandlers()]);
     await debouncer.flushAll({ final: true });
 
     // Reject any pending media promises on shutdown

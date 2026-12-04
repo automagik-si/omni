@@ -504,6 +504,60 @@ describe('agent-dispatcher', () => {
       ]);
     });
 
+    it('shutdown waits for an inbound handler that outlived the subscription grace and dispatches its message', async () => {
+      const eventBus = createMockEventBus();
+      let releaseHandler = () => {};
+      const handlerHeld = new Promise<void>((resolve) => {
+        releaseHandler = resolve;
+      });
+      let releaseTurn = () => {};
+      const turnHeld = new Promise<void>((resolve) => {
+        releaseTurn = resolve;
+      });
+      const agentRunner = {
+        // Holds the handler mid-flight, before it buffers, as a slow claim would.
+        getInstanceWithProvider: mock(async () => {
+          await handlerHeld;
+          return createMockInstance({
+            messageDebounceMode: 'fixed',
+            messageDebounceMinMs: 60_000,
+            messageDebounceMaxMs: 60_000,
+          });
+        }),
+        getSenderName: mock(async () => 'User'),
+        run: mock(async () => {
+          await turnHeld;
+          return { parts: ['late turn'], metadata: { runId: 'r', sessionId: 's', status: 'completed' } };
+        }),
+      };
+      const services = createMockServices({ agentRunner });
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        services,
+        mockDb,
+      );
+      const handled = eventBus.fire('message.received', createMessageEvent());
+
+      // The subscriptions stop at once, as if the grace had already expired.
+      let finished = false;
+      const done = cleanup().then(() => {
+        finished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(finished).toBe(false);
+
+      releaseHandler();
+      await handled;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // The late message is dispatched at once, and cleanup waits for its turn.
+      expect(agentRunner.run).toHaveBeenCalledTimes(1);
+      expect(finished).toBe(false);
+
+      releaseTurn();
+      await done;
+      expect(finished).toBe(true);
+    });
+
     it('cancelActiveAgentRun resolves false when nothing is in flight (#914)', async () => {
       await expect(cancelActiveAgentRun('inst-none', 'chat-none', 'user_stop')).resolves.toBe(false);
     });
