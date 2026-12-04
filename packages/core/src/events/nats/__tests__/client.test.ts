@@ -229,6 +229,47 @@ describe('NatsEventBus connection resilience', () => {
 });
 
 describe('NatsEventBus subscribe wiring', () => {
+  it('releases individual subscription handles when unsubscribed', async () => {
+    const bus = new NatsEventBus();
+    await bus.connect();
+    try {
+      for (let i = 0; i < 3; i++) {
+        const subscription = await bus.subscribePattern('custom.test.>', async () => {});
+        expect(bus.getSubscriptionCount()).toBe(1);
+        await subscription.unsubscribe();
+        expect(bus.getSubscriptionCount()).toBe(0);
+      }
+    } finally {
+      await bus.close();
+    }
+  });
+
+  it('releases combined and child handles after subscribeMany unsubscribes', async () => {
+    const bus = new NatsEventBus();
+    await bus.connect();
+    try {
+      const subscription = await bus.subscribeMany(['message.received', 'message.sent'], async () => {});
+      expect(bus.getSubscriptionCount()).toBe(3);
+      await subscription.unsubscribe();
+      expect(bus.getSubscriptionCount()).toBe(0);
+    } finally {
+      await bus.close();
+    }
+  });
+
+  it('releases combined and child handles after subscribeAll unsubscribes', async () => {
+    const bus = new NatsEventBus();
+    await bus.connect();
+    try {
+      const subscription = await bus.subscribeAll(async () => {});
+      expect(bus.getSubscriptionCount()).toBeGreaterThan(1);
+      await subscription.unsubscribe();
+      expect(bus.getSubscriptionCount()).toBe(0);
+    } finally {
+      await bus.close();
+    }
+  });
+
   it('passes orderingKey to the subscription', async () => {
     const bus = new NatsEventBus();
     await bus.connect();

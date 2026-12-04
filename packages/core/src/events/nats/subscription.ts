@@ -490,6 +490,12 @@ export class SubscriptionManager {
    * Add a subscription to track
    */
   add(subscription: Subscription): void {
+    const unsubscribe = subscription.unsubscribe.bind(subscription);
+    let stopping: Promise<void> | undefined;
+    subscription.unsubscribe = () => {
+      stopping ??= unsubscribe().finally(() => this.remove(subscription.id));
+      return stopping;
+    };
     this.subscriptions.set(subscription.id, subscription);
   }
 

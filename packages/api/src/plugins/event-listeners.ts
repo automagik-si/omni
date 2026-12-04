@@ -201,7 +201,7 @@ export async function setupLidMappingListener(eventBus: EventBus, db?: Database)
   if (!db) return;
 
   try {
-    await eventBus.subscribePattern('custom.lid-mapping.batch', async (event) => {
+    await eventBus.subscribePattern('custom.lid-mapping.batch.>', async (event) => {
       const instanceId = event.metadata.instanceId;
       const mappings = (event.payload as { mappings: { lidJid: string; phoneJid: string }[] }).mappings;
       if (!instanceId || !mappings?.length) return;
@@ -303,7 +303,7 @@ export async function setupContactNamesListener(eventBus: EventBus, db?: Databas
   if (!db) return;
 
   try {
-    await eventBus.subscribePattern('custom.contacts.names', async (event) => {
+    await eventBus.subscribePattern('custom.contacts.names.>', async (event) => {
       const instanceId = event.metadata.instanceId;
       const names = (event.payload as { names: { jid: string; name: string }[] }).names;
       if (!instanceId || !names?.length) return;
@@ -342,7 +342,7 @@ export async function setupChatUnreadListener(eventBus: EventBus, db?: Database)
   if (!db) return;
 
   try {
-    await eventBus.subscribePattern('custom.chat.unread-updated', async (event) => {
+    await eventBus.subscribePattern('custom.chat.unread-updated.>', async (event) => {
       const instanceId = event.metadata.instanceId;
       const { chatId, unreadCount } = event.payload as { chatId: string; unreadCount: number };
       if (!instanceId || !chatId) return;

@@ -139,6 +139,35 @@ function asStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
 }
 
+const MODELED_OR_ANNOTATION_KEYWORDS = new Set([
+  'type',
+  'properties',
+  'required',
+  'title',
+  'description',
+  '$comment',
+  'default',
+  'examples',
+  'readOnly',
+  'writeOnly',
+  'deprecated',
+]);
+
+/** Keywords the compatibility rule does not model must stay identical. */
+function unmodeledKeywordChanges(previous: EventJsonSchema, next: EventJsonSchema): string[] {
+  const reasons: string[] = [];
+  for (const keyword of new Set([...Object.keys(previous), ...Object.keys(next)])) {
+    if (MODELED_OR_ANNOTATION_KEYWORDS.has(keyword)) continue;
+    // Boolean additionalProperties is checked by the caller; a subschema is not modeled.
+    if (keyword === 'additionalProperties' && (next[keyword] === undefined || typeof next[keyword] === 'boolean'))
+      continue;
+    if (!deepEqual(previous[keyword], next[keyword])) {
+      reasons.push(`unmodeled keyword '${keyword}' changed`);
+    }
+  }
+  return reasons;
+}
+
 /**
  * The evolution rule, enforced at register time (issue #959 §6): replacing an
  * event_type's schema is allowed only when every payload valid under the
@@ -153,6 +182,7 @@ function asStringArray(value: unknown): string[] {
  *   - no NEW required property (previously-required may become optional —
  *     that widens);
  *   - `additionalProperties` must not tighten to `false`.
+ * Unmodeled keywords must stay identical; annotations may change freely.
  */
 export function checkSchemaCompatibility(previous: EventJsonSchema, next: EventJsonSchema): SchemaCompatibility {
   const reasons: string[] = [];
@@ -182,6 +212,8 @@ export function checkSchemaCompatibility(previous: EventJsonSchema, next: EventJ
   if (next.additionalProperties === false && prevAdditional !== false) {
     reasons.push('additionalProperties tightened to false');
   }
+
+  reasons.push(...unmodeledKeywordChanges(previous, next));
 
   return { compatible: reasons.length === 0, reasons };
 }

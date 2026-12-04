@@ -111,7 +111,7 @@ function captureBus() {
     },
   } as unknown as EventBus;
   const fire = (type: string, event: unknown): Promise<void> => {
-    const handler = handlers.get(type);
+    const handler = handlers.get(type) ?? handlers.get(`${type}.>`);
     if (!handler) throw new Error(`no handler registered for ${type}`);
     return handler(event);
   };
