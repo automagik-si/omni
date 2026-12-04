@@ -191,6 +191,12 @@ export interface CreateMessageOptions {
   isThreadBroadcast?: boolean;
   // Actor FK
   senderAgentId?: string | null;
+  /**
+   * An edit event stored as its own row (WhatsApp and Discord give it a fresh
+   * externalId). It carries the edit time, not the time of a new message, so it
+   * leaves the chat summary as it is.
+   */
+  isEdit?: boolean;
   // Raw data
   rawPayload?: Record<string, unknown>;
   // Event links (optional - only for realtime)
@@ -797,10 +803,13 @@ export class MessageService {
       // receive time on GupShup but whole seconds on Baileys, where an inbound
       // within 1 s after a send can lose to it. The clamp uses the clock at write
       // time, so a future-stamped message stored late in a backlog is not caught.
+      // An edit stored as its own row carries the edit time and moves nothing.
       const preview = buildMessagePreview(options);
       const isFromMe = options.isFromMe ?? false;
       const timestamp = clampFuture(options.platformTimestamp).toISOString();
-      const newer = sql`(${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${chats.lastMessageAt} = ${timestamp} AND ${isFromMe}))`;
+      const newer = options.isEdit
+        ? sql`false`
+        : sql`(${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${chats.lastMessageAt} = ${timestamp} AND ${isFromMe}))`;
       await tx
         .update(chats)
         .set({

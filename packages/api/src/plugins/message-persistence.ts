@@ -1097,6 +1097,7 @@ async function handleMessageReceived(
     threadExternalId: truncate(payload.threadId, 255),
     isThreadBroadcast: rawPayload?.isThreadBroadcast === true,
     isForwarded: !!(rawPayload?.isForwarded || rawPayload?.forwardingScore),
+    isEdit: payload.content.type === 'edit',
     rawPayload,
   });
 
@@ -1510,6 +1511,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
               mediaUrl: sentContent.mediaUrl,
               mediaLocalPath: sentContent.mediaLocalPath,
               mediaMetadata: sentContent.mediaMetadata,
+              isEdit: payload.content.type === 'edit',
               rawPayload: sentContent.rawPayload,
               // Reply info - truncate varchar(255) fields
               replyToExternalId: truncate(payload.replyToId, 255),

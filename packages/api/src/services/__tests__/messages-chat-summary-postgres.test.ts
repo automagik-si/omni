@@ -70,6 +70,7 @@ postgresDescribe('chat summary written by messages.create (real PostgreSQL)', ()
     isFromMe: boolean,
     text: string,
     source: 'realtime' | 'sync' = 'realtime',
+    isEdit = false,
   ) {
     await service.create({
       chatId,
@@ -79,6 +80,7 @@ postgresDescribe('chat summary written by messages.create (real PostgreSQL)', ()
       textContent: text,
       platformTimestamp: ts,
       isFromMe,
+      isEdit,
     });
   }
 
@@ -154,5 +156,19 @@ postgresDescribe('chat summary written by messages.create (real PostgreSQL)', ()
     const s = await summary(chatId);
     expect(s.fromMe).toBe(true);
     expect(s.preview).toContain('reply');
+  });
+
+  test('an edit stored as its own row does not move the summary', async () => {
+    const chatId = await newChat();
+    await store(chatId, at(0), false, 'question');
+    await store(chatId, at(20_000), true, 'answer');
+    // The contact edits the question after the reply; the edit event carries the edit time.
+    await store(chatId, at(25_000), false, 'question, corrected', 'realtime', true);
+
+    const s = await summary(chatId);
+    expect(s.at).toBe(at(20_000).toISOString());
+    expect(s.fromMe).toBe(true);
+    expect(s.preview).toContain('answer');
+    expect(s.count).toBe(3);
   });
 });
