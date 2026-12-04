@@ -182,11 +182,14 @@ export class TelegramStreamSender implements StreamSender {
   }
 
   async onError(delta: StreamDelta & { phase: 'error' }): Promise<boolean> {
+    const showedContent = this.phase === 'content';
     this.phase = 'done';
     this.clearPendingEdit();
     log.error('Stream error', { chatId: this.chatId, error: delta.error });
-    await this.deleteIfExists();
-    return false;
+    // Partial answer text that could not be deleted is still shown, so no fallback.
+    // A thinking placeholder is not an answer, whether or not its delete worked.
+    const deleted = await this.deleteIfExists();
+    return showedContent && !deleted;
   }
 
   async abort(): Promise<void> {
@@ -307,14 +310,18 @@ export class TelegramStreamSender implements StreamSender {
     });
   }
 
-  private async deleteIfExists(): Promise<void> {
-    if (!this.messageId) return;
+  /** Delete the partial reply. Returns false when it could not be deleted and stays visible. */
+  private async deleteIfExists(): Promise<boolean> {
+    if (!this.messageId) return true;
+    let deleted = true;
     try {
       await this.bot.api.deleteMessage(this.chatId, this.messageId);
     } catch {
       // Best effort — message may already be gone
+      deleted = false;
     }
     this.messageId = null;
+    return deleted;
   }
 
   private clearPendingEdit(): void {
