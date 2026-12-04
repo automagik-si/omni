@@ -620,7 +620,7 @@ describe('MessageDebouncer', () => {
         release = resolve;
       });
       debouncer = new MessageDebouncer(async (_chatKey, messages) => {
-        turns.push(messages.map((m) => m.payload.text ?? ''));
+        turns.push(messages.map((m) => m.payload.externalId.replace('ext-', '')));
         if (turns.length === 1) await firstTurn;
       });
 
@@ -643,6 +643,57 @@ describe('MessageDebouncer', () => {
       await done;
       // 'b' went out before flushAll returned, not on a timer that dies with the process.
       expect(turns).toEqual([['a'], ['b']]);
+    });
+
+    it("drains each chat on its own, so a slow turn does not hold another chat's batch", async () => {
+      const turns: string[][] = [];
+      let releaseB = () => {};
+      const slowA = new Promise<void>(() => {}); // never ends before the test does
+      const turnB = new Promise<void>((resolve) => {
+        releaseB = resolve;
+      });
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        const texts = messages.map((m) => m.payload.externalId.replace('ext-', ''));
+        turns.push(texts);
+        if (texts[0] === 'a1') await slowA;
+        if (texts[0] === 'b1') await turnB;
+      });
+
+      debouncer.buffer('inst-1', 'chat-a', makeMessage('a1'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-b', makeMessage('b1'), fixedConfig);
+      await advance(150);
+      debouncer.buffer('inst-1', 'chat-b', makeMessage('b2'), longConfig);
+
+      void debouncer.flushAll();
+      releaseB();
+      await advance(0);
+      // b2 goes out as soon as b1 ends, not after a1 and not on b's 10 s window.
+      expect(turns).toEqual([['a1'], ['b1'], ['b2']]);
+    });
+
+    it('dispatches a message buffered after flushAll at once instead of on a timer', async () => {
+      const turns: string[][] = [];
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        turns.push(messages.map((m) => m.payload.externalId.replace('ext-', '')));
+      });
+
+      await debouncer.flushAll({ final: true });
+      // A handler that outlived the subscription grace buffers after the flush.
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('late'), longConfig);
+      await advance(0);
+      expect(turns).toEqual([['late']]);
+    });
+
+    it('debounces again after a flushAll that is not final', async () => {
+      const turns: string[][] = [];
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        turns.push(messages.map((m) => m.payload.externalId.replace('ext-', '')));
+      });
+
+      await debouncer.flushAll();
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('a'), longConfig);
+      await advance(0);
+      expect(turns).toEqual([]);
     });
 
     it('clear() drops pending buffers — the shutdown gap flushAll closes', async () => {

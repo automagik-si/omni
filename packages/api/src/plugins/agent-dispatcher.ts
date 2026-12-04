@@ -6802,9 +6802,10 @@ export async function setupAgentDispatcher(
   return async () => {
     log.info('Shutting down agent dispatcher');
     clearInterval(mediaCleanupInterval);
-    // Stop taking inbound messages first. The subscriptions let running handlers
-    // finish and hand back what they had not started, so everything this process
-    // accepted is in the debouncer when it flushes.
+    // Stop taking inbound messages first. The subscriptions give running handlers
+    // a grace period and hand back what they had not started, so what this process
+    // accepted is in the debouncer when it flushes. A handler that outlives the
+    // grace buffers later, and the draining debouncer dispatches it at once.
     await Promise.all(
       inboundSubscriptions.map((subscription) =>
         subscription.unsubscribe().catch((error: unknown) => {
@@ -6814,7 +6815,7 @@ export async function setupAgentDispatcher(
     );
     // flushAll (not clear) so a burst buffered right before shutdown is
     // delivered as a final turn instead of silently dropped.
-    await debouncer.flushAll();
+    await debouncer.flushAll({ final: true });
 
     // Reject any pending media promises on shutdown
     for (const [mediaId, pending] of mediaCompletions.entries()) {
