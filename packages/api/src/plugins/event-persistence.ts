@@ -349,6 +349,7 @@ export async function setupEventPersistence(eventBus: EventBus, db: Database): P
             externalId: payload.externalId,
             error: String(error),
           });
+          throw error;
         }
       },
       { ...CONSUMER_OPTIONS, durable: 'event-persistence-received' },
@@ -415,6 +416,7 @@ export async function setupEventPersistence(eventBus: EventBus, db: Database): P
             externalId: payload.externalId,
             error: String(error),
           });
+          throw error;
         }
       },
       { ...CONSUMER_OPTIONS, durable: 'event-persistence-sent' },

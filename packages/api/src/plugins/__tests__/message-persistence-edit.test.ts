@@ -19,6 +19,7 @@ function harness(found: boolean) {
 }
 
 const AT = new Date('2026-09-10T00:00:00Z');
+const EVENT_ID = '3f8b1c2e-5d4a-4b6c-9e7f-0a1b2c3d4e5f';
 
 describe('maybeRecordMessageEdit', () => {
   test("'edit' event applies the new text to the original message via editedMessageId", async () => {
@@ -33,6 +34,7 @@ describe('maybeRecordMessageEdit', () => {
       'corrected text',
       AT,
       '5511888888888',
+      EVENT_ID,
     );
     expect(h.getByExternalId).toHaveBeenCalledWith('chat-1', 'ORIG123');
     expect(h.recordEdit).toHaveBeenCalledWith(
@@ -40,6 +42,7 @@ describe('maybeRecordMessageEdit', () => {
       'corrected text',
       new Date(1_700_000_000_000),
       '5511888888888',
+      EVENT_ID,
     );
   });
 
@@ -51,9 +54,20 @@ describe('maybeRecordMessageEdit', () => {
 
   test('Telegram isEdited on an existing row records the edit on that row', async () => {
     const h = harness(true);
-    await maybeRecordMessageEdit(h.services, false, { isEdited: true }, 'chat-1', 'row-uuid', 'text', 'new', AT, 'u');
+    await maybeRecordMessageEdit(
+      h.services,
+      false,
+      { isEdited: true },
+      'chat-1',
+      'row-uuid',
+      'text',
+      'new',
+      AT,
+      'u',
+      EVENT_ID,
+    );
     expect(h.getByExternalId).not.toHaveBeenCalled();
-    expect(h.recordEdit).toHaveBeenCalledWith('row-uuid', 'new', AT, 'u');
+    expect(h.recordEdit).toHaveBeenCalledWith('row-uuid', 'new', AT, 'u', EVENT_ID);
   });
 
   test('a freshly created ordinary message is not an edit', async () => {
