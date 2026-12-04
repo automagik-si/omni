@@ -1417,7 +1417,10 @@ export function setupMessageHandlers(
     if ('keys' in deletion) {
       // Batch deletion
       for (const key of deletion.keys) {
-        await plugin.handleMessageDeleted(instanceId, key.id || '', key.remoteJid || '', key.fromMe || false);
+        // Same chat id as the upsert of the original, so persistence orders the delete
+        // after it instead of on a separate phone-or-LID key.
+        const { chatId } = resolveChatId(plugin, instanceId, { key } as WAMessage);
+        await plugin.handleMessageDeleted(instanceId, key.id || '', chatId, key.fromMe || false);
       }
     }
   });
