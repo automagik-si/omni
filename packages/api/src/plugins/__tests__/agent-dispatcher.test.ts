@@ -200,11 +200,25 @@ type SubscribeHandler = (event: Record<string, unknown>) => Promise<void>;
 
 function createMockEventBus() {
   const handlers = new Map<string, SubscribeHandler>();
+  // Stop order of the subscriptions, and an optional gate that holds one stop open.
+  const stopped: string[] = [];
+  const stopGates = new Map<string, Promise<void>>();
 
   return {
     handlers,
+    stopped,
+    stopGates,
     subscribe: mock(async (type: string, handler: SubscribeHandler, _options?: unknown) => {
       handlers.set(type, handler);
+      return {
+        id: `sub-${type}`,
+        pattern: `${type}.>`,
+        isAlive: () => !stopped.includes(type),
+        unsubscribe: async () => {
+          await stopGates.get(type);
+          stopped.push(type);
+        },
+      };
     }),
     publish: mock(async () => ({ seq: 1 })),
     connect: mock(async () => {}),
@@ -422,6 +436,56 @@ describe('agent-dispatcher', () => {
         mediaCompletions.delete('media-fresh');
         await cleanup?.();
       }
+    });
+
+    it('shutdown stops the inbound triggers before the final flush and leaves media and cancel open', async () => {
+      const eventBus = createMockEventBus();
+      const agentRunner = {
+        getInstanceWithProvider: mock(async () =>
+          createMockInstance({
+            messageDebounceMode: 'fixed',
+            messageDebounceMinMs: 60_000,
+            messageDebounceMaxMs: 60_000,
+          }),
+        ),
+        getSenderName: mock(async () => 'User'),
+        run: mock(async () => ({
+          parts: ['final turn'],
+          metadata: { runId: 'r', sessionId: 's', status: 'completed' },
+        })),
+      };
+      const services = createMockServices({ agentRunner });
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        services,
+        mockDb,
+      );
+      await eventBus.fire('message.received', createMessageEvent());
+      expect(agentRunner.getSenderName).not.toHaveBeenCalled();
+
+      // Hold the message.received stop open: the buffered message must not flush yet,
+      // because a message taken after the flush would wait on a timer that dies with
+      // the process.
+      let release = () => {};
+      eventBus.stopGates.set(
+        'message.received',
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      );
+      const done = cleanup();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(agentRunner.getSenderName).not.toHaveBeenCalled();
+
+      release();
+      await done;
+      expect(agentRunner.getSenderName).toHaveBeenCalledTimes(1);
+      expect([...eventBus.stopped].sort()).toEqual([
+        'message.received',
+        'presence.typing',
+        'reaction.received',
+        'reaction.removed',
+      ]);
     });
 
     it('cancelActiveAgentRun resolves false when nothing is in flight (#914)', async () => {

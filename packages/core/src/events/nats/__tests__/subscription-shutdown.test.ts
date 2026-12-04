@@ -137,6 +137,40 @@ describe('subscription shutdown', () => {
     expect(outcomes[1]).toBe('naked');
   });
 
+  test('a second unsubscribe waits for the same shutdown instead of starting another', async () => {
+    const outcomes: Outcome[] = [];
+    const consumer = bufferedConsumer([0, 1].map((i) => fakeMsg(outcomes, i)));
+    const gate: { release?: () => void } = {};
+    const sub = createSubscription({
+      pattern: 'message.received.>',
+      consumer: consumer as unknown as ConsumerMessages,
+      concurrency: 1,
+      handler: () =>
+        new Promise<void>((resolve) => {
+          gate.release = resolve;
+        }),
+    });
+    await tick();
+
+    // A plugin stops its subscription early; the bus stops it again on close.
+    const first = sub.unsubscribe();
+    const second = sub.unsubscribe();
+    expect(second).toBe(first);
+    let settled = false;
+    void second.then(() => {
+      settled = true;
+    });
+    await tick();
+    expect(settled).toBe(false);
+    expect(consumer.closeCalls).toBe(1);
+
+    gate.release?.();
+    await second;
+    await sub.unsubscribe();
+    expect(consumer.closeCalls).toBe(1);
+    expect(outcomes).toEqual(['acked', 'naked']);
+  });
+
   test('returns at once when nothing is running', async () => {
     const outcomes: Outcome[] = [];
     const consumer = bufferedConsumer([]);

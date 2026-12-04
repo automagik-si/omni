@@ -6388,11 +6388,18 @@ export async function setupAgentDispatcher(
   });
   activeMessageDebouncer = debouncer;
 
+  // The inbound triggers that feed the debouncer. Shutdown stops them before the
+  // final flush: a message taken after the flush is claimed and acked, then waits
+  // on a debounce timer that dies with the process. media.processed and the cancel
+  // fan-out stay open until the bus closes, because a flushed turn can still wait
+  // on a media result or be stopped.
+  const inboundSubscriptions: Array<Awaited<ReturnType<EventBus['subscribe']>>> = [];
+
   try {
     // ========================================
     // Subscribe to message.received
     // ========================================
-    await eventBus.subscribe(
+    const messageTrigger = await eventBus.subscribe(
       'message.received',
       async (event) => {
         const payload = event.payload as MessageReceivedPayload;
@@ -6514,11 +6521,12 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): per-chat debounce/turn state assumes messages arrive in chat order
       },
     );
+    inboundSubscriptions.push(messageTrigger);
 
     // ========================================
     // Subscribe to reaction.received
     // ========================================
-    await eventBus.subscribe(
+    const reactionTrigger = await eventBus.subscribe(
       'reaction.received',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6581,11 +6589,12 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): reaction trigger add/remove must apply in order
       },
     );
+    inboundSubscriptions.push(reactionTrigger);
 
     // ========================================
     // Subscribe to reaction.removed
     // ========================================
-    await eventBus.subscribe(
+    const reactionRemovedTrigger = await eventBus.subscribe(
       'reaction.removed',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6647,11 +6656,12 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): reaction trigger add/remove must apply in order
       },
     );
+    inboundSubscriptions.push(reactionRemovedTrigger);
 
     // ========================================
     // Subscribe to presence.typing (for debounce)
     // ========================================
-    await eventBus.subscribe(
+    const typingTrigger = await eventBus.subscribe(
       'presence.typing',
       async (event) => {
         const payload = event.payload as { chatId: string; from: string };
@@ -6704,6 +6714,7 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): typing start/stop must apply in order to extend debounce correctly
       },
     );
+    inboundSubscriptions.push(typingTrigger);
 
     // ========================================
     // Subscribe to media.processed (event-driven media wait)
@@ -6775,6 +6786,8 @@ export async function setupAgentDispatcher(
   } catch (error) {
     log.error('Failed to set up agent dispatcher', { error: String(error) });
     clearInterval(mediaCleanupInterval);
+    // Do not leave the triggers opened so far consuming into a dispatcher that failed.
+    await Promise.all(inboundSubscriptions.map((subscription) => subscription.unsubscribe().catch(() => {})));
     debouncer.clear();
     throw error;
   }
@@ -6783,6 +6796,16 @@ export async function setupAgentDispatcher(
   return async () => {
     log.info('Shutting down agent dispatcher');
     clearInterval(mediaCleanupInterval);
+    // Stop taking inbound messages first. The subscriptions let running handlers
+    // finish and hand back what they had not started, so everything this process
+    // accepted is in the debouncer when it flushes.
+    await Promise.all(
+      inboundSubscriptions.map((subscription) =>
+        subscription.unsubscribe().catch((error: unknown) => {
+          log.warn('Failed to stop an inbound dispatcher subscription', { error: String(error) });
+        }),
+      ),
+    );
     // flushAll (not clear) so a burst buffered right before shutdown is
     // delivered as a final turn instead of silently dropped.
     await debouncer.flushAll();

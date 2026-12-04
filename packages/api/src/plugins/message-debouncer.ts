@@ -101,6 +101,8 @@ export class MessageDebouncer {
   private timers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   /** Chats with a flush in flight, mapped to the traceId of the batch being run. */
   private inFlight: Map<string, string | undefined> = new Map();
+  /** Flushes in progress, settled once their finally block has run; flushAll waits on them. */
+  private running: Map<string, Promise<void>> = new Map();
   /** Timestamp of the first buffered message per chat — anchors the maxWaitMs cap. */
   private firstBufferedAt: Map<string, number> = new Map();
   /**
@@ -246,6 +248,13 @@ export class MessageDebouncer {
     if (!messages?.length) return;
 
     this.inFlight.set(chatKey, messages[0]?.metadata.traceId);
+    let settle = () => {};
+    this.running.set(
+      chatKey,
+      new Promise<void>((resolve) => {
+        settle = resolve;
+      }),
+    );
     try {
       await this.onFlush(chatKey, messages);
     } catch (error) {
@@ -277,6 +286,8 @@ export class MessageDebouncer {
       } else {
         this.lastConfig.delete(chatKey);
       }
+      this.running.delete(chatKey);
+      settle();
     }
   }
 
@@ -290,8 +301,15 @@ export class MessageDebouncer {
    * semantics are preserved (messages arriving mid-flush are re-flushed).
    */
   async flushAll(): Promise<void> {
-    const chatKeys = [...this.buffers.keys()];
-    await Promise.all(chatKeys.map((chatKey) => this.flush(chatKey)));
+    // Wait for turns already running, then flush the chats with no turn running.
+    // A turn that ends with messages pending re-arms a timer for them, so loop
+    // until nothing is buffered or running: a timer would die with the process.
+    for (;;) {
+      const running = [...this.running.values()];
+      const idle = [...this.buffers.keys()].filter((chatKey) => !this.running.has(chatKey));
+      if (running.length === 0 && idle.length === 0) break;
+      await Promise.all([...running, ...idle.map((chatKey) => this.flush(chatKey))]);
+    }
     // flush() already clears per-key state; drop any residual timers/anchors
     // (e.g. empty windows) so the debouncer is left clean.
     for (const timer of this.timers.values()) clearTimeout(timer);
@@ -305,5 +323,6 @@ export class MessageDebouncer {
     this.timers.clear();
     this.firstBufferedAt.clear();
     this.inFlight.clear();
+    this.running.clear();
   }
 }

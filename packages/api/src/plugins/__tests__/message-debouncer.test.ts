@@ -613,6 +613,38 @@ describe('MessageDebouncer', () => {
       expect(byKey['inst-2:chat-1']).toBe(1);
     });
 
+    it('waits for a turn already running and flushes what arrived during it before returning', async () => {
+      const turns: string[][] = [];
+      let release = () => {};
+      const firstTurn = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        turns.push(messages.map((m) => m.payload.text ?? ''));
+        if (turns.length === 1) await firstTurn;
+      });
+
+      // A turn started by its own timer just before shutdown, still running.
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('a'), fixedConfig);
+      await advance(150);
+      expect(turns).toEqual([['a']]);
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('b'), longConfig);
+
+      let drained = false;
+      const done = debouncer.flushAll().then(() => {
+        drained = true;
+      });
+      await advance(20);
+      // Shutdown waits for the running turn and does not start a second one for the chat.
+      expect(drained).toBe(false);
+      expect(turns).toEqual([['a']]);
+
+      release();
+      await done;
+      // 'b' went out before flushAll returned, not on a timer that dies with the process.
+      expect(turns).toEqual([['a'], ['b']]);
+    });
+
     it('clear() drops pending buffers — the shutdown gap flushAll closes', async () => {
       const flushCalls: BufferedMessage[][] = [];
       debouncer = new MessageDebouncer(async (_chatKey, messages) => {

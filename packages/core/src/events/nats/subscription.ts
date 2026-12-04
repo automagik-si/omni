@@ -123,6 +123,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   let activeCount = 0;
   const pendingMessages: Array<() => void> = [];
   let onIdle: (() => void) | null = null;
+  let stopping: Promise<void> | undefined;
   // Last queued run per ordering key; a message starts after the previous one
   // with its key settles. Waiting messages hold a slot, so memory stays bounded.
   const keyed = keyedQueue();
@@ -303,35 +304,42 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
     isAlive(): boolean {
       return isActive;
     },
-    async unsubscribe(): Promise<void> {
-      isActive = false;
-      abortController.abort();
-
-      // Release the message waiting for a slot first: the loop hands it back,
-      // and close() only settles once the loop has moved on.
-      for (const wake of pendingMessages.splice(0)) wake();
-
-      // Stop pulling and let running handlers ack before the caller drains NATS
-      // and closes the DB pool. One deadline covers both, because a stuck
-      // handler also keeps the loop, and so close(), from finishing.
-      const closed = consumer.close().catch(() => {});
-      const idle =
-        activeCount === 0
-          ? Promise.resolve()
-          : new Promise<void>((resolve) => {
-              onIdle = resolve;
-            });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const expired = new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(true), shutdownGraceMs);
-      });
-      const timedOut = await Promise.race([Promise.all([closed, idle]).then(() => false), expired]);
-      clearTimeout(timer);
-      if (timedOut) {
-        log.warn('Shutdown grace expired before the subscription stopped', { subscriptionId, pattern, activeCount });
-      }
+    unsubscribe(): Promise<void> {
+      // A caller may stop a subscription early and the bus stops it again on
+      // close: both wait for the same shutdown.
+      stopping ??= stop();
+      return stopping;
     },
   };
+
+  async function stop(): Promise<void> {
+    isActive = false;
+    abortController.abort();
+
+    // Release the message waiting for a slot first: the loop hands it back,
+    // and close() only settles once the loop has moved on.
+    for (const wake of pendingMessages.splice(0)) wake();
+
+    // Stop pulling and let running handlers ack before the caller drains NATS
+    // and closes the DB pool. One deadline covers both, because a stuck
+    // handler also keeps the loop, and so close(), from finishing.
+    const closed = consumer.close().catch(() => {});
+    const idle =
+      activeCount === 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            onIdle = resolve;
+          });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), shutdownGraceMs);
+    });
+    const timedOut = await Promise.race([Promise.all([closed, idle]).then(() => false), expired]);
+    clearTimeout(timer);
+    if (timedOut) {
+      log.warn('Shutdown grace expired before the subscription stopped', { subscriptionId, pattern, activeCount });
+    }
+  }
 }
 
 /**
