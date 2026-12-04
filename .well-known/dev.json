@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "channel": "dev",
-  "version": "2.261204.2",
-  "released_at": "2026-12-04T16:19:34Z",
-  "tarball_base": "https://github.com/automagik-si/omni/releases/download/v2.261204.2",
+  "version": "2.261204.4",
+  "released_at": "2026-12-04T19:01:54Z",
+  "tarball_base": "https://github.com/automagik-si/omni/releases/download/v2.261204.4",
   "platforms": ["linux-x64-glibc", "linux-x64-musl", "linux-arm64", "darwin-arm64"]
 }
