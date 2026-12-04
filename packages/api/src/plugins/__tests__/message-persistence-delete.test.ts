@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'bun:test';
-import type { EventBus, TypedOmniEvent } from '@omni/core';
+import { type EventBus, RetryLaterError, type TypedOmniEvent } from '@omni/core';
 import type { Services } from '../../services';
-import { setupMessagePersistence } from '../message-persistence';
+import { MUTATION_TARGET_ATTEMPTS, PERSISTENCE_MAX_RETRIES, setupMessagePersistence } from '../message-persistence';
 
 const EVENT_ID = '3f8b1c2e-5d4a-4b6c-9e7f-0a1b2c3d4e5f';
 const EVENT_TIMESTAMP = 1_700_000_001_000;
@@ -9,14 +9,14 @@ const PLATFORM_TIMESTAMP = 1_700_000_000_000;
 const CHAT_EXTERNAL_ID = 'chat-platform-id';
 const TARGET_EXTERNAL_ID = 'message-platform-id';
 
-async function harness(options: { hasTarget?: boolean } = {}) {
+async function harness(options: { hasTarget?: boolean; hasChat?: boolean } = {}) {
   const chat = { id: 'chat-uuid', canonicalId: null, name: null };
   const target = { id: 'message-uuid', deletedAt: null as Date | null };
   const recordEdit = mock(async () => undefined);
   const slackTargets = mock(async () =>
     options.hasTarget === false ? [] : [target, { id: 'attachment-uuid', deletedAt: null }],
   );
-  const findChat = mock(async () => chat);
+  const findChat = mock(async () => (options.hasChat === false ? null : chat));
   const getTarget = mock(async () => (options.hasTarget === false ? null : target));
   const markDeleted = mock(async (_id: string, _eventId: string | undefined, deletedAt: Date) => {
     target.deletedAt = deletedAt;
@@ -157,4 +157,59 @@ describe('passive Slack mutations', () => {
       expect(h.findOrCreateChat).not.toHaveBeenCalled();
     });
   }
+});
+
+describe('a deletion that arrives before its target row', () => {
+  function attempt(n: number) {
+    const event = deletionEvent({ deletedMessageId: TARGET_EXTERNAL_ID, deletedAt: PLATFORM_TIMESTAMP });
+    event.metadata.deliveryAttempt = n;
+    return event;
+  }
+
+  test('asks to be retried while the target may still be written, without acking progress', async () => {
+    const h = await harness({ hasTarget: false });
+    for (let n = 1; n < MUTATION_TARGET_ATTEMPTS; n++) {
+      await expect(h.receive(attempt(n))).rejects.toBeInstanceOf(RetryLaterError);
+    }
+    expect(h.markDeleted).not.toHaveBeenCalled();
+    expect(h.updateOffset).not.toHaveBeenCalled();
+  });
+
+  test('waits for a chat that does not exist yet too', async () => {
+    const h = await harness({ hasChat: false });
+    await expect(h.receive(attempt(1))).rejects.toBeInstanceOf(RetryLaterError);
+    expect(h.getTarget).not.toHaveBeenCalled();
+  });
+
+  test('gives up on the last attempt and acks, so a never-stored target is not dead-lettered', async () => {
+    const h = await harness({ hasTarget: false });
+    await h.receive(attempt(MUTATION_TARGET_ATTEMPTS));
+    expect(h.markDeleted).not.toHaveBeenCalled();
+    expect(h.updateOffset).toHaveBeenCalledTimes(1);
+  });
+
+  test('applies once the target row exists on a later delivery', async () => {
+    let stored = false;
+    const h = await harness();
+    h.getTarget.mockImplementation(async () => (stored ? { id: 'message-uuid', deletedAt: null } : null));
+    await expect(h.receive(attempt(1))).rejects.toBeInstanceOf(RetryLaterError);
+    stored = true;
+    await h.receive(attempt(2));
+    expect(h.markDeleted).toHaveBeenCalledWith('message-uuid', EVENT_ID, new Date(PLATFORM_TIMESTAMP));
+  });
+
+  test('a passive Slack edit waits the same way', async () => {
+    const h = await harness({ hasTarget: false });
+    const event = attempt(1);
+    event.metadata.channelType = 'slack';
+    event.payload.rawPayload = { editedMessageId: '1700000000.000123', noAgentDispatch: true };
+    event.payload.content = { type: 'edit', text: 'revised' };
+    await expect(h.receive(event)).rejects.toBeInstanceOf(RetryLaterError);
+    expect(h.recordEdit).not.toHaveBeenCalled();
+  });
+
+  test('the last attempt comes before the lane dead-letters', () => {
+    expect(MUTATION_TARGET_ATTEMPTS).toBeGreaterThan(1);
+    expect(MUTATION_TARGET_ATTEMPTS).toBeLessThanOrEqual(PERSISTENCE_MAX_RETRIES + 1);
+  });
 });

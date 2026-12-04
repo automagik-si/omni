@@ -57,7 +57,14 @@
  * byte-identical down to the call order.
  */
 
-import type { EventBus, MessageReceivedPayload, MessageSentPayload, OmniEvent, TypedOmniEvent } from '@omni/core';
+import {
+  type EventBus,
+  type MessageReceivedPayload,
+  type MessageSentPayload,
+  type OmniEvent,
+  RetryLaterError,
+  type TypedOmniEvent,
+} from '@omni/core';
 import { classifyEnvelope, createLogger, isValidUuid } from '@omni/core';
 import type { ChannelType, ChatType, Database, MessageType } from '@omni/db';
 import { omniEvents } from '@omni/db';
@@ -800,6 +807,29 @@ const mutationTargetSchema = z.object({
   at: z.number().int().nonnegative().max(8_640_000_000_000_000).optional().catch(undefined),
 });
 
+/**
+ * Deliveries a delete or stored edit may wait for its target. `message.sent` runs on
+ * its own subscription, so the delete of an outbound message can arrive before the
+ * sent row is written. Six deliveries span the backoff 1 + 2 + 4 + 8 + 16 s. After
+ * that the target is taken as never stored (a message older than the instance) and
+ * the event is acked, never dead-lettered. Must stay at or below the lane's
+ * maxRetries + 1, or the broker stops delivering before the last attempt.
+ */
+export const MUTATION_TARGET_ATTEMPTS = 6;
+
+function waitForMutationTarget(event: TypedOmniEvent<'message.received'>, missing: 'chat' | 'target'): void {
+  const attempt = event.metadata.deliveryAttempt;
+  if (attempt !== undefined && attempt < MUTATION_TARGET_ATTEMPTS) {
+    throw new RetryLaterError(`mutation ${missing} not stored yet`);
+  }
+  log.info('Mutation target not found, not applied', {
+    eventId: event.id,
+    missing,
+    attempt,
+    contentType: event.payload.content.type,
+  });
+}
+
 /** Apply a mutation in its existing chat without inserting a message for the event. */
 async function handleStoredMessageMutation(
   services: Services,
@@ -820,7 +850,10 @@ async function handleStoredMessageMutation(
 
   const chatExternalId = truncate(payload.chatId, 255) ?? payload.chatId;
   const chat = await services.chats.findByExternalIdSmart(instanceId, chatExternalId);
-  if (!chat) return;
+  if (!chat) {
+    waitForMutationTarget(event, 'chat');
+    return;
+  }
 
   const at = new Date(parsed.data.at ?? event.timestamp);
   const eventId = isValidUuid(event.id) ? event.id : undefined;
@@ -828,7 +861,10 @@ async function handleStoredMessageMutation(
     event.metadata.channelType === 'slack'
       ? await services.messages.getSlackMessageParts(chat.id, targetExternalId)
       : [await services.messages.getByExternalId(chat.id, targetExternalId)].filter((target) => target !== null);
-  if (!targets.length) return;
+  if (!targets.length) {
+    waitForMutationTarget(event, 'target');
+    return;
+  }
   for (const target of targets) {
     if (edit) {
       await services.messages.recordEdit(
@@ -1157,6 +1193,8 @@ async function handleMessageReceived(
  * Log detailed error info for message.received failures
  */
 function logMessageReceivedError(payload: MessageReceivedPayload, error: unknown): void {
+  // A mutation waiting for its target is retried, not failed.
+  if (error instanceof RetryLaterError) return;
   const rawPayload = payload.rawPayload;
   const quotedMsg = rawPayload?.quotedMessage as Record<string, unknown> | undefined;
   const longFields = findLongStrings(rawPayload, 'raw.');
@@ -1325,7 +1363,7 @@ export async function handleReactionState(
  * so a message that always fails reaches the dead letter a few minutes later
  * than before.
  */
-const PERSISTENCE_MAX_RETRIES = 9;
+export const PERSISTENCE_MAX_RETRIES = 9;
 
 /**
  * Set up message persistence - subscribes to message events and writes to chats/messages tables
