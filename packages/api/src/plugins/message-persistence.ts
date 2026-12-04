@@ -824,13 +824,48 @@ const mutationTargetSchema = z.object({
  */
 export const MUTATION_TARGET_ATTEMPTS = 6;
 
-function waitForMutationTarget(event: TypedOmniEvent<'message.received'>, missing: 'chat' | 'target'): void {
+/**
+ * Mutations one process lets wait at once. A burst of deletes of our own messages
+ * that were never stored (sent before the instance existed) took six deliveries
+ * each and held the received lane for minutes in a load test, at about 0.13 s of
+ * lane time per delivery. Past the cap a mutation is acked at once, as before the
+ * wait existed; twenty waiting mutations add at most about 13 s of lane work.
+ */
+export const MUTATION_WAIT_CAP = 20;
+const MUTATION_WAIT_TTL_MS = 60_000;
+
+/** Event ids of the mutations waiting for their target in this process. */
+export class MutationWaits {
+  private readonly until = new Map<string, number>();
+
+  constructor(
+    private readonly cap = MUTATION_WAIT_CAP,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** Whether this mutation may wait: it already waits here, or there is room. */
+  admit(eventId: string): boolean {
+    const now = this.now();
+    for (const [id, expiry] of this.until) if (expiry <= now) this.until.delete(id);
+    if (!this.until.has(eventId) && this.until.size >= this.cap) return false;
+    this.until.set(eventId, now + MUTATION_WAIT_TTL_MS);
+    return true;
+  }
+}
+
+function waitForMutationTarget(
+  event: TypedOmniEvent<'message.received'>,
+  missing: 'chat' | 'target',
+  waits: MutationWaits,
+): void {
   const attempt = event.metadata.deliveryAttempt;
   if (event.payload.rawPayload?.isFromMe === false) return;
-  if (attempt !== undefined && attempt < MUTATION_TARGET_ATTEMPTS) {
-    throw new RetryLaterError(`mutation ${missing} not stored yet`);
+  if (attempt === undefined || attempt >= MUTATION_TARGET_ATTEMPTS) {
+    log.info('Mutation target not found, not applied', { eventId: event.id, missing, attempt });
+    return;
   }
-  log.info('Mutation target not found, not applied', {
+  if (waits.admit(event.id)) throw new RetryLaterError(`mutation ${missing} not stored yet`);
+  log.debug('Mutation target not found, too many waiting, not applied', {
     eventId: event.id,
     missing,
     attempt,
@@ -843,6 +878,7 @@ async function handleStoredMessageMutation(
   services: Services,
   event: TypedOmniEvent<'message.received'>,
   instanceId: string,
+  waits: MutationWaits,
 ): Promise<JournalLink | undefined> {
   const { payload } = event;
   const edit = payload.content.type === 'edit';
@@ -859,7 +895,7 @@ async function handleStoredMessageMutation(
   const chatExternalId = truncate(payload.chatId, 255) ?? payload.chatId;
   const chat = await services.chats.findByExternalIdSmart(instanceId, chatExternalId);
   if (!chat) {
-    waitForMutationTarget(event, 'chat');
+    waitForMutationTarget(event, 'chat', waits);
     return;
   }
 
@@ -870,7 +906,7 @@ async function handleStoredMessageMutation(
       ? await services.messages.getSlackMessageParts(chat.id, targetExternalId)
       : [await services.messages.getByExternalId(chat.id, targetExternalId)].filter((target) => target !== null);
   if (!targets.length) {
-    waitForMutationTarget(event, 'target');
+    waitForMutationTarget(event, 'target', waits);
     return;
   }
   for (const target of targets) {
@@ -1377,6 +1413,7 @@ export const PERSISTENCE_MAX_RETRIES = 9;
  * Set up message persistence - subscribes to message events and writes to chats/messages tables
  */
 export async function setupMessagePersistence(eventBus: EventBus, services: Services): Promise<void> {
+  const mutationWaits = new MutationWaits();
   try {
     // Subscribe to message.received with durable consumer for reliability
     // - durable: survives API restarts, resumes from last acked message
@@ -1449,7 +1486,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
               );
           const journalLink = await runConsumerInTenantContext(services.db, event, () =>
             identity === null
-              ? handleStoredMessageMutation(services, event, instanceId)
+              ? handleStoredMessageMutation(services, event, instanceId, mutationWaits)
               : handleMessageReceived(services, payload, workMetadata, event.timestamp, trustedTenantId, identity),
           );
           // After commit: the event-persistence consumer races this one, so its

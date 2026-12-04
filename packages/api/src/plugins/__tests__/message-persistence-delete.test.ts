@@ -1,7 +1,13 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { type EventBus, RetryLaterError, type TypedOmniEvent } from '@omni/core';
 import type { Services } from '../../services';
-import { MUTATION_TARGET_ATTEMPTS, PERSISTENCE_MAX_RETRIES, setupMessagePersistence } from '../message-persistence';
+import {
+  MUTATION_TARGET_ATTEMPTS,
+  MUTATION_WAIT_CAP,
+  MutationWaits,
+  PERSISTENCE_MAX_RETRIES,
+  setupMessagePersistence,
+} from '../message-persistence';
 
 const EVENT_ID = '3f8b1c2e-5d4a-4b6c-9e7f-0a1b2c3d4e5f';
 const EVENT_TIMESTAMP = 1_700_000_001_000;
@@ -218,6 +224,33 @@ describe('a deletion that arrives before its target row', () => {
     event.payload.content = { type: 'edit', text: 'revised' };
     await expect(h.receive(event)).rejects.toBeInstanceOf(RetryLaterError);
     expect(h.recordEdit).not.toHaveBeenCalled();
+  });
+
+  test('past the cap of waiting mutations, a new one is acked at once and a waiting one keeps waiting', async () => {
+    // A burst of deletes of our own never-stored messages held the lane for minutes without a cap.
+    const h = await harness({ hasTarget: false });
+    const numbered = (k: number) => {
+      const event = attempt(1);
+      event.id = `delete-event-${k}`;
+      return event;
+    };
+    for (let k = 0; k < MUTATION_WAIT_CAP; k++) {
+      await expect(h.receive(numbered(k))).rejects.toBeInstanceOf(RetryLaterError);
+    }
+    await h.receive(numbered(MUTATION_WAIT_CAP));
+    expect(h.updateOffset).toHaveBeenCalledTimes(1);
+    const again = numbered(0);
+    again.metadata.deliveryAttempt = 2;
+    await expect(h.receive(again)).rejects.toBeInstanceOf(RetryLaterError);
+  });
+
+  test('a waiting mutation frees its place after a minute', () => {
+    let now = 0;
+    const waits = new MutationWaits(1, () => now);
+    expect(waits.admit('a')).toBe(true);
+    expect(waits.admit('b')).toBe(false);
+    now = 60_000;
+    expect(waits.admit('b')).toBe(true);
   });
 
   test('the last attempt comes before the lane dead-letters', () => {
