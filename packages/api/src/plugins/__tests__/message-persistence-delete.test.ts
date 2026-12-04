@@ -212,14 +212,15 @@ describe('a deletion of an outbound message that arrives before its target row',
     expect(unmarked.updateOffset).toHaveBeenCalledTimes(1);
   });
 
-  test('an outbound edit waits the same way as a delete', async () => {
+  test('a passive Slack edit carries no isFromMe, so a missing target is acked at once', async () => {
     const h = await harness({ hasTarget: false });
     const event = attempt(1);
     event.metadata.channelType = 'slack';
-    event.payload.rawPayload = { editedMessageId: '1700000000.000123', isFromMe: true };
+    event.payload.rawPayload = { editedMessageId: '1700000000.000123', noAgentDispatch: true };
     event.payload.content = { type: 'edit', text: 'revised' };
-    await expect(h.receive(event)).rejects.toBeInstanceOf(RetryLaterError);
+    await h.receive(event);
     expect(h.recordEdit).not.toHaveBeenCalled();
+    expect(h.updateOffset).toHaveBeenCalledTimes(1);
   });
 
   test('the last attempt comes before the lane dead-letters', () => {
