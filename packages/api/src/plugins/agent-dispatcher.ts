@@ -103,7 +103,7 @@ import { runInWorkerTenantScope } from '../tenancy/worker-tenant-context';
 import { isPersonlessChannel } from '../utils/canonical-handle';
 import { fetchMediaUrl } from '../utils/safe-media-fetch';
 import { AgentDispatchLimiter, loadAgentDispatchLimiterConfig } from './agent-dispatch-limiter';
-import { extractAgentOptions } from './agent-options';
+import { type AgentOptionsParse, extractAgentOptions, extractAgentReplyOptions } from './agent-options';
 import { getPlugin } from './loader';
 import {
   type BufferedMessage,
@@ -598,6 +598,14 @@ export class OutboundDeliveryError extends Error {
   }
 }
 
+/** Send paths verified to consume content.buttons; canSendButtons alone is not sufficient. */
+function rendersAgentOptionButtons(channel: ChannelType, canSendButtons: boolean | undefined): boolean {
+  return (
+    canSendButtons === true &&
+    ['whatsapp-business', 'telegram', 'hermes', 'asc', 'asc-flow', 'harness'].includes(channel)
+  );
+}
+
 async function sendTextMessage(
   channel: ChannelType,
   instanceId: string,
@@ -610,6 +618,7 @@ async function sendTextMessage(
   systemNotice?: boolean,
   part?: { index: number; count: number },
   outboundPacing?: 'humanized' | 'immediate' | null,
+  preparedReply?: AgentOptionsParse,
 ): Promise<void> {
   const plugin = await getPlugin(channel);
   if (!plugin) {
@@ -627,11 +636,13 @@ async function sendTextMessage(
   const sanitized = sanitizeOutboundText(text);
   if (!sanitized) return; // Entire message was internal metadata — nothing to send
 
-  // An option block inside the reply becomes native buttons/list (GH #1818);
-  // channels without canSendButtons get the text exactly as before.
-  const reply = extractAgentOptions(sanitized, {
-    buttonsSupported: plugin.capabilities?.canSendButtons === true,
-  });
+  // Response parts are already parsed before chunking. Direct sends still
+  // need marker extraction, using the actual text sender's button support.
+  const reply =
+    preparedReply ??
+    extractAgentOptions(sanitized, {
+      buttonsSupported: rendersAgentOptionButtons(channel, plugin.capabilities?.canSendButtons),
+    });
 
   const sendResult = await plugin.sendMessage(instanceId, {
     to: chatId,
@@ -1712,16 +1723,21 @@ async function sendResponseParts(
   outboundPacing?: 'humanized' | 'immediate' | null,
 ): Promise<void> {
   const messageLimit = getMessageLimit(channel);
-  const chunked: string[] = [];
-  for (const part of parts) {
-    chunked.push(...chunkText(part, messageLimit));
-  }
-
-  // Sanitize BEFORE numbering. `sendTextMessage` drops a chunk that is nothing
-  // but internal metadata, and `partIndex`/`partCount` must count the sends
-  // that really happen — a channel that answers its turn on the LAST part
-  // (asc-flow) would otherwise wait for a part that never arrives.
-  const allChunks = chunked.map((chunk) => sanitizeOutboundText(chunk)).filter(Boolean);
+  const plugin = await getPlugin(channel);
+  const buttonsSupported = rendersAgentOptionButtons(channel, plugin?.capabilities?.canSendButtons);
+  // Parse the whole sanitized reply before chunkText can split its marker.
+  // Empty metadata-only parts must not affect the actual send numbering.
+  const { parts: replyParts, ...options } = extractAgentReplyOptions(
+    parts.map((part) => sanitizeOutboundText(part)).filter(Boolean),
+    { buttonsSupported },
+  );
+  const allChunks: AgentOptionsParse[] = replyParts
+    .flatMap((part) => chunkText(part, messageLimit))
+    .filter(Boolean)
+    .map((text) => ({ text }));
+  // The choices belong to the reply's final send, once, after all its text.
+  const lastChunk = allChunks.at(-1);
+  if (lastChunk) Object.assign(lastChunk, options);
 
   // Slack needs thread_ts on every message to stay in thread.
   // WhatsApp/Discord senders only quote the first chunk internally,
@@ -1735,7 +1751,7 @@ async function sendResponseParts(
         channel,
         instanceId,
         chatId,
-        chunk,
+        chunk.text,
         messageFormatMode,
         chunkReplyTo,
         correlationId,
@@ -1746,6 +1762,7 @@ async function sendResponseParts(
         // carries a single answer per polled turn.
         { index, count: allChunks.length },
         outboundPacing,
+        chunk,
       );
     } catch (sendError) {
       if (sendError instanceof OutboundDeliveryError) {

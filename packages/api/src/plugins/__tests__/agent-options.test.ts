@@ -58,11 +58,11 @@ describe('extractAgentOptions', () => {
     expect(extractAgentOptions(text, supported)).toEqual({ text });
   });
 
-  it('does nothing on a channel without canSendButtons', () => {
+  it('uses plain lines on a channel without button rendering', () => {
     const text = 'Escolha: [[opções: A | B]]';
 
-    expect(extractAgentOptions(text)).toEqual({ text });
-    expect(extractAgentOptions(text, { buttonsSupported: false })).toEqual({ text });
+    expect(extractAgentOptions(text)).toEqual({ text: 'Escolha:\n\n• A\n• B' });
+    expect(extractAgentOptions(text, { buttonsSupported: false })).toEqual({ text: 'Escolha:\n\n• A\n• B' });
   });
 
   it('accepts the English marker', () => {
@@ -72,15 +72,20 @@ describe('extractAgentOptions', () => {
     expect(parsed.text).toBe('Pick one:');
   });
 
-  it('keeps the reply when the block is the whole message (no body left)', () => {
+  it('sends option lines when the block is the whole message (no body left)', () => {
     const text = '[[opções: A | B]]';
 
-    expect(extractAgentOptions(text, supported)).toEqual({ text });
+    expect(extractAgentOptions(text, supported)).toEqual({ text: '• A\n• B' });
   });
 
   it('drops bullet prefixes the model may add to the items', () => {
     const parsed = extractAgentOptions('Qual? [[opções: - A | • B | * C]]', supported);
 
     expect(parsed.buttons?.map((button) => button.text)).toEqual(['A', 'B', 'C']);
+  });
+  it('preserves negative values while stripping actual bullet prefixes', () => {
+    const parsed = extractAgentOptions('Pick: [[options: -10°C | -5% | - a | * a | •a]]', supported);
+
+    expect(parsed.buttons?.map((button) => button.text)).toEqual(['-10°C', '-5%', 'a', 'a', 'a']);
   });
 });

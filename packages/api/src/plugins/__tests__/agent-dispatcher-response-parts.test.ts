@@ -13,15 +13,21 @@
  */
 
 import { describe, expect, it, mock } from 'bun:test';
+import type { OutgoingContent } from '@omni/channel-sdk';
+import type { ChannelType } from '@omni/core';
 
-const sends: Array<{ text: string; metadata: Record<string, unknown> }> = [];
+const sends: Array<{ text: string; content: OutgoingContent; metadata: Record<string, unknown> }> = [];
+let buttonsSupported = true;
 
 // Mock the plugin loader — same pattern as agent-dispatch-error-message.test.ts.
 // Without it the module init crashes loading the parent agent-dispatcher.ts.
 mock.module('../loader', () => ({
   getPlugin: mock(async () => ({
-    async sendMessage(_instanceId: string, message: { content: { text: string }; metadata: Record<string, unknown> }) {
-      sends.push({ text: message.content.text, metadata: message.metadata });
+    get capabilities() {
+      return { canSendButtons: buttonsSupported };
+    },
+    async sendMessage(_instanceId: string, message: { content: OutgoingContent; metadata: Record<string, unknown> }) {
+      sends.push({ text: message.content.text ?? '', content: message.content, metadata: message.metadata });
       return { success: true, timestamp: Date.now() };
     },
   })),
@@ -31,9 +37,9 @@ import { __test__ } from '../agent-dispatcher';
 
 const NO_DELAY = { mode: 'disabled', fixedMs: 0, minMs: 0, maxMs: 0 } as const;
 
-const send = (parts: string[]) => {
+const send = (parts: string[], channel: ChannelType = 'asc-flow') => {
   sends.length = 0;
-  return __test__.sendResponseParts('asc-flow' as never, 'inst-1', '42', parts, NO_DELAY);
+  return __test__.sendResponseParts(channel, 'inst-1', '42', parts, NO_DELAY);
 };
 
 describe('sendResponseParts stamps where each send sits in the reply', () => {
@@ -64,5 +70,68 @@ describe('sendResponseParts stamps where each send sits in the reply', () => {
     expect(sends.map((s) => s.text)).toEqual(['primeiro', 'ultimo']);
     expect(sends.map((s) => s.metadata.partCount)).toEqual([2, 2]);
     expect(sends.at(-1)?.metadata.partIndex).toBe(1);
+  });
+});
+
+describe('agent option delivery', () => {
+  it.each(['slack', 'discord'] as const)('keeps every option as text on %s', async (channel) => {
+    await send(['Pick: [[options: First | Second]]'], channel);
+
+    expect(sends.map((s) => s.text).join('\n')).toBe('Pick:\n\n• First\n• Second');
+    expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
+  });
+
+  it('uses text lines when the plugin does not support buttons', async () => {
+    buttonsSupported = false;
+    try {
+      await send(['Pick: [[options: First | Second]]'], 'whatsapp-baileys');
+      expect(sends.map((s) => s.text).join('\n')).toBe('Pick:\n\n• First\n• Second');
+      expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
+    } finally {
+      buttonsSupported = true;
+    }
+  });
+
+  it('extracts a marker across the text limit and sends buttons only once', async () => {
+    const body = 'x'.repeat(3985);
+    await send([`${body} [[options: First | Second]]`]);
+
+    expect(sends.map((s) => s.text).join('')).toBe(body);
+    expect(sends.flatMap((s) => s.content.buttons ?? [])).toEqual([{ text: 'First' }, { text: 'Second' }]);
+    expect(sends.every((s) => !s.text.includes('[['))).toBe(true);
+  });
+
+  it('never sends a raw marker when the marker is the only part', async () => {
+    await send(['[[options: First | Second]]']);
+
+    expect(sends.map((s) => s.text)).toEqual(['• First\n• Second']);
+    expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
+  });
+  it.each(['whatsapp-business', 'telegram', 'hermes', 'asc', 'asc-flow', 'harness'] as const)(
+    'sends choices once after the last text chunk on %s',
+    async (channel) => {
+      await send([`${'x'.repeat(70000)} [[options: First | Second]]`], channel);
+
+      expect(sends.length).toBeGreaterThan(1);
+      expect(sends.map((s) => s.text).join('')).toBe('x'.repeat(70000));
+      expect(sends.slice(0, -1).every((s) => s.content.buttons === undefined)).toBe(true);
+      expect(sends.at(-1)?.content.buttons).toEqual([{ text: 'First' }, { text: 'Second' }]);
+      expect(sends.at(-1)?.metadata).toMatchObject({ partIndex: sends.length - 1, partCount: sends.length });
+    },
+  );
+  it('extracts from the whole reply when an option marker spans response parts', async () => {
+    await send(['Pick:', '[[options: First |', 'Second]]']);
+
+    expect(sends.map((s) => s.text)).toEqual(['Pick:']);
+    expect(sends[0]?.content.buttons).toEqual([{ text: 'First' }, { text: 'Second' }]);
+    expect(sends[0]?.metadata).toMatchObject({ partIndex: 0, partCount: 1 });
+  });
+
+  it('attaches a marker-only part to the preceding reply body once', async () => {
+    await send(['First paragraph', 'Pick:', '[[options: First | Second]]']);
+
+    expect(sends.map((s) => s.text)).toEqual(['First paragraph', 'Pick:']);
+    expect(sends[0]?.content.buttons).toBeUndefined();
+    expect(sends[1]?.content.buttons).toEqual([{ text: 'First' }, { text: 'Second' }]);
   });
 });
