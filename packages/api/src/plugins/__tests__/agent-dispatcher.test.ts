@@ -400,6 +400,22 @@ describe('agent-dispatcher', () => {
       cleanup();
     });
 
+    it('message.received pulls a small batch, so a serial lane does not hold messages past ack_wait', async () => {
+      const eventBus = createMockEventBus();
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        createMockServices(),
+        mockDb,
+      );
+      const call = eventBus.subscribe.mock.calls.find((c: unknown[]) => c[0] === 'message.received');
+      const options = call?.[2] as { batchSize?: number; concurrency?: number; maxRetries?: number };
+      // At about 1 s per message (several DB round trips), 10 queued messages wait
+      // about 10 s, well inside the 30 s ack_wait; the nats.js default of 100 does not.
+      expect(options.concurrency).toBe(1);
+      expect(options.batchSize).toBe(10);
+      await cleanup();
+    });
+
     it('the 60s media sweep rejects and drops promises older than 10 minutes only', async () => {
       const realSetInterval = globalThis.setInterval;
       const sweeps: Array<() => void> = [];

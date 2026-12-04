@@ -6519,6 +6519,12 @@ export async function setupAgentDispatcher(
         // prevents arbitrary-time replay of an old event.
         startFrom: 'new',
         concurrency: 1, // serial (#1200): per-chat debounce/turn state assumes messages arrive in chat order
+        // Pull a few at a time, as the persistence consumers do. With the nats.js
+        // default of 100, a serial lane holds messages past ack_wait (30 s), so NATS
+        // delivers them again while they wait and each copy spends one of the
+        // three deliveries. A shutdown hand-back moves a whole buffer to the next
+        // process at once, which made this frequent.
+        batchSize: 10,
       },
     );
     inboundSubscriptions.push(messageTrigger);
