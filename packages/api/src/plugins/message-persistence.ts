@@ -815,18 +815,18 @@ const mutationTargetSchema = z.object({
  * instance) and the event is acked, never dead-lettered. Must stay at or below the
  * lane's maxRetries + 1, or the broker stops delivering before the last attempt.
  *
- * Only mutations marked `rawPayload.isFromMe` wait. An inbound message is published
- * on this lane before its mutation and shares its chat key, so a missing inbound
- * target is almost always one that was never stored. Retrying those costs six
- * deliveries each, and a burst of them (history revoked by a contact) held the
- * lane for minutes in a load test.
+ * A mutation marked inbound (`rawPayload.isFromMe === false`) does not wait and is
+ * acked as before: its target is published on this lane before it, so a missing one
+ * was almost always never stored, and retrying a burst of those (history revoked by
+ * a contact) held the lane for minutes in a load test. The trade-off: an inbound
+ * original written late (redelivered, or stored by another process) still misses
+ * its delete, as it did before. A mutation that does not say (Slack) waits.
  */
 export const MUTATION_TARGET_ATTEMPTS = 6;
 
 function waitForMutationTarget(event: TypedOmniEvent<'message.received'>, missing: 'chat' | 'target'): void {
   const attempt = event.metadata.deliveryAttempt;
-  // Inbound: published before its mutation on this lane. Ack as before.
-  if (event.payload.rawPayload?.isFromMe !== true) return;
+  if (event.payload.rawPayload?.isFromMe === false) return;
   if (attempt !== undefined && attempt < MUTATION_TARGET_ATTEMPTS) {
     throw new RetryLaterError(`mutation ${missing} not stored yet`);
   }

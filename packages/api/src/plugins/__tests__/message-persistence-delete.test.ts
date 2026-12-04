@@ -159,7 +159,7 @@ describe('passive Slack mutations', () => {
   }
 });
 
-describe('a deletion of an outbound message that arrives before its target row', () => {
+describe('a deletion that arrives before its target row', () => {
   function attempt(n: number, isFromMe = true) {
     const event = deletionEvent({ deletedMessageId: TARGET_EXTERNAL_ID, deletedAt: PLATFORM_TIMESTAMP, isFromMe });
     event.metadata.deliveryAttempt = n;
@@ -198,29 +198,26 @@ describe('a deletion of an outbound message that arrives before its target row',
     expect(h.markDeleted).toHaveBeenCalledWith('message-uuid', EVENT_ID, new Date(PLATFORM_TIMESTAMP));
   });
 
-  test('a deletion of an inbound message is not retried: a missing target was never stored', async () => {
+  test('a deletion marked inbound is not retried: a missing target was almost always never stored', async () => {
     // A burst of these (history revoked by a contact) held the lane for minutes when retried.
     const h = await harness({ hasTarget: false });
     await h.receive(attempt(1, false));
     expect(h.markDeleted).not.toHaveBeenCalled();
     expect(h.updateOffset).toHaveBeenCalledTimes(1);
 
-    const unmarked = await harness({ hasChat: false });
-    const event = attempt(1);
-    event.payload.rawPayload = { deletedMessageId: TARGET_EXTERNAL_ID, deletedAt: PLATFORM_TIMESTAMP };
-    await unmarked.receive(event);
-    expect(unmarked.updateOffset).toHaveBeenCalledTimes(1);
+    const noChat = await harness({ hasChat: false });
+    await noChat.receive(attempt(1, false));
+    expect(noChat.updateOffset).toHaveBeenCalledTimes(1);
   });
 
-  test('a passive Slack edit carries no isFromMe, so a missing target is acked at once', async () => {
+  test('a passive Slack edit, which does not say its direction, waits like an outbound delete', async () => {
     const h = await harness({ hasTarget: false });
     const event = attempt(1);
     event.metadata.channelType = 'slack';
     event.payload.rawPayload = { editedMessageId: '1700000000.000123', noAgentDispatch: true };
     event.payload.content = { type: 'edit', text: 'revised' };
-    await h.receive(event);
+    await expect(h.receive(event)).rejects.toBeInstanceOf(RetryLaterError);
     expect(h.recordEdit).not.toHaveBeenCalled();
-    expect(h.updateOffset).toHaveBeenCalledTimes(1);
   });
 
   test('the last attempt comes before the lane dead-letters', () => {
