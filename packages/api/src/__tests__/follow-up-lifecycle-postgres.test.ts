@@ -839,7 +839,10 @@ postgresDescribe('FollowUpLifecycleService (integration)', () => {
   test('armForInbound returns true when armed and false when switched off or in active close state', async () => {
     const inboundAt = new Date(Date.now() - 10 * MS_PER_MINUTE);
 
-    await db.update(chats).set({ settings: { closed: true } }).where(eq(chats.id, testChatId));
+    await db
+      .update(chats)
+      .set({ settings: { closed: true } })
+      .where(eq(chats.id, testChatId));
     expect(
       await service.armForInbound({
         chatId: testChatId,
