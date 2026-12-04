@@ -149,6 +149,13 @@ describe('an edit event does not move the chat summary', () => {
     expect(text.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: false });
   });
 
+  test('a received edit flagged only by rawPayload.isEdited is stored with isEdit', async () => {
+    // Telegram marks an edit this way. With the original row missing it is created.
+    const edit = await harness(null);
+    await edit.handler('message.received')(received({ type: 'text', text: 'oi' }, {}, { isEdited: true }));
+    expect(edit.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: true });
+  });
+
   test('a sent edit is stored with isEdit, an ordinary message without', async () => {
     const edit = await harness(null);
     await edit.handler('message.sent')(sent({ type: 'edit', text: 'oi' }));

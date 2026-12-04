@@ -772,6 +772,15 @@ async function isStoredCopy(
   return true;
 }
 
+/**
+ * An edit arrives as content type edit (WhatsApp, Discord) or, on Telegram, as the
+ * original externalId with rawPayload.isEdited. Either form may take the create
+ * path when the original row is missing.
+ */
+function isReceivedEdit(payload: MessageReceivedPayload): boolean {
+  return payload.content.type === 'edit' || payload.rawPayload?.isEdited === true;
+}
+
 function isReceivedCopyCandidate(
   payload: MessageReceivedPayload,
   metadata: { ingestMode?: 'realtime' | 'history-sync' },
@@ -1097,7 +1106,7 @@ async function handleMessageReceived(
     threadExternalId: truncate(payload.threadId, 255),
     isThreadBroadcast: rawPayload?.isThreadBroadcast === true,
     isForwarded: !!(rawPayload?.isForwarded || rawPayload?.forwardingScore),
-    isEdit: payload.content.type === 'edit',
+    isEdit: isReceivedEdit(payload),
     rawPayload,
   });
 
