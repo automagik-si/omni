@@ -7,7 +7,16 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 
 import { AscPlugin } from '../plugin';
-import { MockEventBus, ORIGINADOR, connectPlugin, createContext, instanceId, jsonResponse } from './helpers';
+import { buildAscWebhookUrl } from '../utils/webhook-url';
+import {
+  MockEventBus,
+  ORIGINADOR,
+  VERIFY_TOKEN,
+  connectPlugin,
+  createContext,
+  instanceId,
+  jsonResponse,
+} from './helpers';
 
 const WAMID = 'wamid.HBgLMjM5Njc4OTQ3NzU4OTQ4NFUABgIFINfR_T4yFQ';
 
@@ -349,5 +358,47 @@ describe('AscPlugin', () => {
     expect(health.checks).toHaveLength(1);
     expect(health.checks[0]?.name).toBe(`asc:${instanceId}`);
     expect(health.checkedAt).toBeInstanceOf(Date);
+  });
+
+  describe('webhook registration (setWebhook)', () => {
+    it('buildAscWebhookUrl puts the token in ?token= (URL-encoded) and trims trailing slashes', () => {
+      expect(buildAscWebhookUrl('https://omni.example.com/', instanceId, 'a b&c')).toBe(
+        `https://omni.example.com/api/v2/channels/asc/${instanceId}/webhook?token=a+b%26c`,
+      );
+      expect(buildAscWebhookUrl('https://omni.example.com', instanceId)).toBe(
+        `https://omni.example.com/api/v2/channels/asc/${instanceId}/webhook`,
+      );
+    });
+
+    it('re-registration sends the ?token= URL and the same value as chave', async () => {
+      await plugin.disconnect(instanceId);
+      spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ id: '1234567890' }));
+      await connectPlugin(plugin, { webhookVerifyToken: VERIFY_TOKEN });
+      const fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ webhook_configuration: {} }));
+
+      const url = await plugin.registerWebhook(instanceId, 'https://omni.example.com');
+
+      expect(url).toBe(`https://omni.example.com/api/v2/channels/asc/${instanceId}/webhook?token=${VERIFY_TOKEN}`);
+      const call = fetchCall(fetchSpy, fetchSpy.mock.calls.length - 1);
+      expect(call.url).toBe('https://apigw.ascbrazil.com.br/api/v1/setWebhook');
+      expect(call.init?.method).toBe('POST');
+      expect(call.init?.headers).toMatchObject({ originador: ORIGINADOR, 'asc-token': 'test-asc-token' });
+      expect(sentBody(fetchSpy, fetchSpy.mock.calls.length - 1)).toEqual({ url, chave: VERIFY_TOKEN });
+    });
+
+    it('without a verify token registers the bare URL and no chave', async () => {
+      const fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ webhook_configuration: {} }));
+
+      const url = await plugin.registerWebhook(instanceId, 'https://omni.example.com');
+
+      expect(url).toBe(`https://omni.example.com/api/v2/channels/asc/${instanceId}/webhook`);
+      expect(sentBody(fetchSpy, fetchSpy.mock.calls.length - 1)).toEqual({ url });
+    });
+
+    it('throws ASC_NOT_CONNECTED for an unknown instance', async () => {
+      await expect(plugin.registerWebhook('missing-instance', 'https://omni.example.com')).rejects.toThrow(
+        /not connected/,
+      );
+    });
   });
 });

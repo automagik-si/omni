@@ -3,7 +3,7 @@
  */
 
 import type { EventBus } from '@omni/core';
-import { NotFoundError } from '@omni/core';
+import { NotFoundError, ValidationError } from '@omni/core';
 import type { ChannelType } from '@omni/core/types';
 import type { Database } from '@omni/db';
 import {
@@ -16,8 +16,78 @@ import {
   platformIdentities,
 } from '@omni/db';
 import { and, desc, eq, isNotNull, ne, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { canonicalizeHandle } from '../utils/canonical-handle';
+
+/**
+ * Cursor for `listIdentitiesByInstance` (the `platform_identities` source of
+ * `GET /instances/:id/contacts`). Opaque base64url JSON tagged `src: 'identities'`
+ * so the contacts route can pin a continuation to this source.
+ *
+ * `createdAt` is the row's exact `created_at` rendered by PostgreSQL in UTC with
+ * microseconds — a JS `Date` would truncate to milliseconds and skip rows whose
+ * timestamps differ below the millisecond. `id` must be a UUID: it is compared
+ * against the uuid primary key, so anything else is rejected here, at the API
+ * boundary, instead of failing the query.
+ *
+ * Bare ISO-8601 datetimes are the cursors this endpoint emitted before the
+ * composite cursor existed; they are still accepted (`created_at < iso`).
+ */
+// Only timestamps PostgreSQL's timestamptz input is certain to accept get through, so a
+// cursor never passes validation and then fails the cast as a 500:
+//   - composite: exactly what `identityCursorCreatedAt` renders (UTC, 6 fractional digits);
+//   - legacy ISO: what `Date#toISOString()` emitted, widened to ≤ 6 fractional digits and
+//     `Z` or an offset within ±15:59 (PostgreSQL's limit).
+// Both exclude year 0000 (PostgreSQL has no year 0); zod's datetime() still checks the calendar.
+const COMPOSITE_CREATED_AT = /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const LEGACY_ISO_CURSOR =
+  /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:0\d|1[0-5]):?[0-5]\d)$/;
+const identityCursorSchema = z.object({
+  src: z.literal('identities'),
+  createdAt: z.string().datetime().regex(COMPOSITE_CREATED_AT),
+  id: z.string().uuid(),
+});
+const identityIsoCursorSchema = z.string().datetime({ offset: true }).regex(LEGACY_ISO_CURSOR);
+
+/** SQLSTATE class 22 (data exception) anywhere in an error's cause chain. */
+function isDataException(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && /^22[0-9A-Z]{3}$/.test(code)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/** Both forms keep the timestamp as text: PostgreSQL parses it, so no precision is lost in JS. */
+export type IdentityCursor = { kind: 'composite'; createdAt: string; id: string } | { kind: 'iso'; createdAt: string };
+
+/** `createdAt` must be the PostgreSQL UTC text with microseconds (see `identityCursorCreatedAt`). */
+export function encodeIdentityCursor(createdAt: string, id: string): string {
+  return Buffer.from(JSON.stringify({ src: 'identities', createdAt, id })).toString('base64url');
+}
+
+export function decodeIdentityCursor(raw: string): IdentityCursor | null {
+  const iso = identityIsoCursorSchema.safeParse(raw);
+  if (iso.success) {
+    return { kind: 'iso', createdAt: iso.data };
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const composite = identityCursorSchema.safeParse(parsed);
+    if (composite.success) {
+      return { kind: 'composite', createdAt: composite.data.createdAt, id: composite.data.id };
+    }
+  } catch {
+    // not base64url JSON
+  }
+  return null;
+}
+
+/** `created_at` as UTC ISO-8601 text with full microsecond precision. */
+const identityCursorCreatedAt = sql<string>`to_char(${platformIdentities.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
 export interface PersonWithIdentities extends Person {
   identities: PlatformIdentity[];
@@ -288,6 +358,10 @@ export class PersonService {
       throw new Error('Failed to create person');
     }
 
+    publishRecordChange(this.eventBus, 'person.created', {
+      personId: created.id,
+      changedKeys: changedRecordKeys(data),
+    });
     return created;
   }
 
@@ -305,6 +379,10 @@ export class PersonService {
       throw new NotFoundError('Person', id);
     }
 
+    publishRecordChange(this.eventBus, 'person.updated', {
+      personId: updated.id,
+      changedKeys: changedRecordKeys(data),
+    });
     return updated;
   }
 
@@ -399,6 +477,7 @@ export class PersonService {
       displayName?: string;
     },
     handle: Database = this.db,
+    onCreated?: (person: Person) => void,
   ): Promise<{ personId?: string; wasLinked: boolean }> {
     try {
       const [newPerson] = await handle
@@ -411,7 +490,19 @@ export class PersonService {
         .onConflictDoNothing() // If phone already exists (UNIQUE constraint), skip insert
         .returning();
 
-      if (newPerson) return { personId: newPerson.id, wasLinked: false };
+      if (newPerson) {
+        if (onCreated) onCreated(newPerson);
+        else
+          publishRecordChange(this.eventBus, 'person.created', {
+            personId: newPerson.id,
+            changedKeys: changedRecordKeys({
+              displayName: linkOptions.displayName,
+              primaryPhone: linkOptions.matchByPhone,
+              primaryEmail: linkOptions.matchByEmail,
+            }),
+          });
+        return { personId: newPerson.id, wasLinked: false };
+      }
 
       // Insert was skipped due to conflict — find and return existing person by phone
       if (linkOptions.matchByPhone) {
@@ -586,7 +677,8 @@ export class PersonService {
     const { data, personId, wasLinked, linkedBy, linkReason, confidence, createPersonOptions } = params;
     const { instanceId, channel, platformUserId } = data;
 
-    return this.db.transaction(async (tx) => {
+    let createdPerson: Person | undefined;
+    const result = await this.db.transaction(async (tx) => {
       // The transaction handle runs the same query builder as the pooled handle;
       // treat it as a `Database` (mirrors `scopedHandle`) so the identity insert,
       // person creation, and person link all share one atomic transaction.
@@ -636,7 +728,9 @@ export class PersonService {
         return { identity: inserted, person, isNew: true, wasLinked };
       }
 
-      const created = await this.createPersonWithConflictHandling(createPersonOptions, txDb);
+      const created = await this.createPersonWithConflictHandling(createPersonOptions, txDb, (person) => {
+        createdPerson = person;
+      });
       if (!created.personId) {
         return { identity: inserted, person: null, isNew: true, wasLinked };
       }
@@ -650,6 +744,16 @@ export class PersonService {
       const person = await this.getById(created.personId, txDb);
       return { identity: linked ?? inserted, person, isNew: true, wasLinked: created.wasLinked };
     });
+    if (createdPerson)
+      publishRecordChange(this.eventBus, 'person.created', {
+        personId: createdPerson.id,
+        changedKeys: changedRecordKeys({
+          displayName: createPersonOptions?.displayName,
+          primaryPhone: createPersonOptions?.matchByPhone,
+          primaryEmail: createPersonOptions?.matchByEmail,
+        }),
+      });
+    return result;
   }
 
   /**
@@ -685,31 +789,50 @@ export class PersonService {
     instanceId: string,
     options: { limit?: number; cursor?: string } = {},
   ): Promise<{ items: PlatformIdentity[]; hasMore: boolean; cursor?: string }> {
-    const { limit = 100, cursor } = options;
+    const { limit = 100 } = options;
+    const normalizedCursor = options.cursor === '' ? undefined : options.cursor;
     const fetchLimit = limit + 1;
 
     const conditions = [eq(platformIdentities.instanceId, instanceId)];
-    if (cursor) {
-      conditions.push(sql`${platformIdentities.createdAt} < ${cursor}`);
+    if (normalizedCursor !== undefined) {
+      const decoded = decodeIdentityCursor(normalizedCursor);
+      if (!decoded) {
+        throw new ValidationError('Invalid pagination cursor', { cursor: ['INVALID_CURSOR'] });
+      }
+      conditions.push(
+        decoded.kind === 'composite'
+          ? sql`(${platformIdentities.createdAt}, ${platformIdentities.id}) < (${decoded.createdAt}::timestamptz, ${decoded.id}::uuid)`
+          : sql`${platformIdentities.createdAt} < ${decoded.createdAt}::timestamptz`,
+      );
     }
 
-    const items = await this.db
-      .select()
-      .from(platformIdentities)
-      .where(and(...conditions))
-      .orderBy(desc(platformIdentities.createdAt))
-      .limit(fetchLimit);
+    let rows: Array<{ identity: PlatformIdentity; cursorCreatedAt: string }>;
+    try {
+      rows = await this.db
+        .select({ identity: platformIdentities, cursorCreatedAt: identityCursorCreatedAt })
+        .from(platformIdentities)
+        .where(and(...conditions))
+        .orderBy(desc(platformIdentities.createdAt), desc(platformIdentities.id))
+        .limit(fetchLimit);
+    } catch (error) {
+      // Backstop for the decoder: a cursor value PostgreSQL still refuses (data
+      // exception) is the caller's bad cursor, not a server failure.
+      if (normalizedCursor !== undefined && isDataException(error)) {
+        throw new ValidationError('Invalid pagination cursor', { cursor: ['INVALID_CURSOR'] });
+      }
+      throw error;
+    }
 
-    const hasMore = items.length > limit;
+    const hasMore = rows.length > limit;
     if (hasMore) {
-      items.pop();
+      rows.pop();
     }
 
-    const lastItem = items[items.length - 1];
+    const lastRow = rows[rows.length - 1];
     return {
-      items,
+      items: rows.map((row) => row.identity),
       hasMore,
-      cursor: lastItem?.createdAt.toISOString(),
+      cursor: hasMore && lastRow ? encodeIdentityCursor(lastRow.cursorCreatedAt, lastRow.identity.id) : undefined,
     };
   }
 
@@ -795,11 +918,17 @@ export class PersonService {
 
     // Both have persons - merge B into A
     if (personIdA && personIdB) {
-      await this.db
+      const moved = await this.db
         .update(platformIdentities)
         .set({ personId: personIdA, linkedBy: 'manual', updatedAt: new Date() })
-        .where(eq(platformIdentities.personId, personIdB));
+        .where(eq(platformIdentities.personId, personIdB))
+        .returning({ id: platformIdentities.id });
       await this.db.delete(persons).where(eq(persons.id, personIdB));
+      publishRecordChange(this.eventBus, 'person.merged', {
+        sourcePersonId: personIdB,
+        targetPersonId: personIdA,
+        mergedIdentityIds: moved.map((row) => row.id),
+      });
       return personIdA;
     }
 
@@ -827,7 +956,7 @@ export class PersonService {
       throw new Error('Cannot use linkIdentities() to link agent-owned identities. Use linkIdentityToAgent() instead.');
     }
 
-    const [newPerson] = await this.db.insert(persons).values({}).returning();
+    const newPerson = await this.create({});
     if (!newPerson) throw new Error('Failed to create person');
 
     await this.db
@@ -886,7 +1015,7 @@ export class PersonService {
     }
 
     // Create a new person for this identity
-    const [newPerson] = await this.db.insert(persons).values({}).returning();
+    const newPerson = await this.create({});
 
     if (!newPerson) {
       throw new Error('Failed to create person');
@@ -959,6 +1088,11 @@ export class PersonService {
     await this.db.delete(persons).where(eq(persons.id, sourcePersonId));
 
     const person = await this.getById(targetPersonId);
+    publishRecordChange(this.eventBus, 'person.merged', {
+      sourcePersonId,
+      targetPersonId,
+      mergedIdentityIds: identityIds,
+    });
 
     return {
       person,

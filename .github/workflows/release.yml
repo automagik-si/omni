@@ -17,6 +17,8 @@ name: Release
 #   1. build           — workflow_call into build-tarballs.yml (matrix × 4 platforms)
 #   2. sign-attest     — workflow_call into sign-attest.yml (cosign keyless + GitHub-native provenance)
 #   3. publish         — workflow_call into release-publish.yml (GH release + assets)
+#   3b. omni-lane      — signed channels.json on the rolling omni-lane release
+#                        (scripts/release-channels.ts): how Omni installs without npm
 #   4. release-notes   — deterministic generator (scripts/release/
 #                        generate-release-notes.ts) writes the GH release body.
 #
@@ -47,12 +49,8 @@ on:
         description: 'Exact verified release source SHA'
         required: true
         type: string
-      expected_digest:
-        description: 'Stable only: exact verified omni-api OCI digest'
-        required: false
-        type: string
       orchestrator_run_id:
-        description: 'Stable only: exact in-progress image-build workflow run'
+        description: 'Stable only: exact in-progress release-stable workflow run'
         required: false
         type: string
 
@@ -71,8 +69,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      packages: read
-      attestations: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -83,11 +79,9 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'stable' }}
           ACTOR: ${{ github.actor }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
           ORCHESTRATOR_RUN_ID: ${{ inputs.orchestrator_run_id }}
           INPUT_VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/omni-api
         run: |
           set -euo pipefail
           [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]
@@ -98,19 +92,14 @@ jobs:
           [[ "${GITHUB_SHA}" == "${EXPECTED_SHA}" ]]
           if [[ "${CHANNEL}" == "stable" ]]; then
             [[ "${ACTOR}" == "github-actions[bot]" ]]
-            [[ "${EXPECTED_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "${ORCHESTRATOR_RUN_ID}" =~ ^[0-9]+$ ]]
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ORCHESTRATOR_RUN_ID}" > "${RUNNER_TEMP}/orchestrator.json"
             scripts/release/verify-orchestrator-run.py \
               --run-json "${RUNNER_TEMP}/orchestrator.json" \
               --repository "${GITHUB_REPOSITORY}" \
               --source-sha "${EXPECTED_SHA}" \
-              --expected-workflow .github/workflows/image-build.yml \
+              --expected-workflow .github/workflows/release-stable.yml \
               --allowed-event workflow_dispatch
-            gh attestation verify "oci://${IMAGE}@${EXPECTED_DIGEST}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --source-digest "${EXPECTED_SHA}" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/image-build.yml"
           fi
 
   # ---------------------------------------------------------------------------
@@ -143,7 +132,6 @@ jobs:
     permissions:
       contents: write       # gh release create/upload (no metadata push; .well-known/ is PR-owned)
       actions: read
-      packages: read
       attestations: read
     with:
       version: ${{ needs.sign-attest.outputs.version }}
@@ -152,7 +140,6 @@ jobs:
       channel: ${{ inputs.channel || 'stable' }}
       draft: false
       expected_sha: ${{ inputs.expected_sha }}
-      expected_digest: ${{ inputs.expected_digest }}
       orchestrator_run_id: ${{ inputs.orchestrator_run_id }}
       orchestrated: true
     # Only the omni-release dispatch PAT, never secrets: inherit.
@@ -218,6 +205,73 @@ jobs:
             [[ -f "lane/kept/$(basename "${file}")" ]] || gh release upload plugin-lane "${file}" --repo "${GITHUB_REPOSITORY}"
           done
           gh release upload plugin-lane lane/lane.json lane/lane.json.sig --clobber --repo "${GITHUB_REPOSITORY}"
+
+  # ---------------------------------------------------------------------------
+  # Release lane — after every publish (stable and dev), the signed channel
+  # manifest Omni installs and updates from without npm
+  # (scripts/release-channels.ts, omni-lane/README.md):
+  #   https://github.com/<repo>/releases/download/omni-lane/channels.json (+ .sig)
+  # `latest` is the newest stable release, `next` the newest of any channel,
+  # and each listed release names the sha256 and releases/download URL of its
+  # npm-pack package and its four binaries. Signed with the plugin lane's key
+  # (PLUGIN_LANE_KEY, keyId omni-2026-10). The rolling omni-lane release holds
+  # only channels.json and its signature; one writer at a time.
+  # ---------------------------------------------------------------------------
+  omni-lane:
+    needs: [sign-attest, publish]
+    name: Sign and post the release lane
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: omni-lane
+      cancel-in-progress: false
+    permissions:
+      contents: write       # the rolling omni-lane release only
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Write, sign and post channels.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+          PUBLISHED_VERSION: ${{ needs.sign-attest.outputs.version }}
+          PLUGIN_LANE_KEY: ${{ secrets.PLUGIN_LANE_KEY }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          [[ "${version}" == "${PUBLISHED_VERSION}" ]] || {
+            echo "::error::the checkout is ${version}, the published release is ${PUBLISHED_VERSION}"
+            exit 1
+          }
+          mkdir -p lane/previous
+          if ! gh release view omni-lane --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create omni-lane --repo "${GITHUB_REPOSITORY}" --target dev --prerelease --latest=false \
+              --title "Omni release lane" \
+              --notes "channels.json says which Omni each update channel (latest, next) points at, with the sha256 and download URL of every asset of each listed release; channels.json.sig is its ed25519 signature, checked against plugin-lane/keys.json. See scripts/release-channels.ts and omni-lane/README.md."
+          fi
+          # The lane carries on from the manifest it holds. One that is there but cannot be
+          # read or does not verify stops this job: the lane is never reset silently.
+          previous=()
+          posted=$(gh release view omni-lane --repo "${GITHUB_REPOSITORY}" --json assets --jq '[.assets[].name | select(. == "channels.json" or . == "channels.json.sig")] | length')
+          if [[ "${posted}" != "0" ]]; then
+            gh release download omni-lane --repo "${GITHUB_REPOSITORY}" --pattern 'channels.json*' --dir lane/previous
+            previous=(lane/previous/channels.json lane/previous/channels.json.sig)
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${version}" > lane/release.json
+          bun scripts/release-channels.ts manifest lane/release.json "${CHANNEL}" "${GITHUB_SHA}" \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${previous[@]}" > lane/channels.json
+          bun scripts/release-channels.ts sign lane/channels.json > lane/channels.json.sig
+          bun scripts/release-channels.ts verify lane/channels.json lane/channels.json.sig
+          gh release upload omni-lane lane/channels.json lane/channels.json.sig --clobber --repo "${GITHUB_REPOSITORY}"
 
   # ---------------------------------------------------------------------------
   # Release notes — runs after publish so the GH release exists. Renders the

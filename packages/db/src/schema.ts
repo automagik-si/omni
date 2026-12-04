@@ -10,7 +10,12 @@
  */
 
 import type { AgentEventManifest, ProviderSchema as CoreProviderSchema, FollowUpSequenceConfig } from '@omni/core';
-import { CORE_EVENT_TYPES, type CoreEventType, type SyncJobConfig as CoreSyncJobConfig } from '@omni/core/events';
+import {
+  CORE_EVENT_TYPES,
+  type CoreEventType,
+  type SyncJobConfig as CoreSyncJobConfig,
+  type SyncJobProgress as CoreSyncJobProgress,
+} from '@omni/core/events';
 import { CONTENT_TYPES, type ContentType as CoreContentType } from '@omni/core/types';
 import { relations, sql } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
@@ -49,6 +54,7 @@ export const channelTypes = [
   'asc',
   'asc-flow',
   'twilio-whatsapp',
+  'zenvia', // no-migration-needed: channel columns are varchar(50), not a pg enum — a new literal needs no DDL
   'internal',
   'harness', // no-migration-needed: channel columns are varchar(50), not a pg enum — a new literal needs no DDL
   'webchat', // no-migration-needed: same varchar(50) column — prototype channel
@@ -110,6 +116,11 @@ export interface GupshupHandoffOptions {
   fieldsByPhonePrefix?: Array<{ prefixes: string[]; fields: Record<string, string> }>;
   /** Ordered template; each entry is a literal (`value`) or a reference to a handoff field (`from`). */
   customerFields?: Array<{ apiKey: string; value?: string; from?: string }>;
+}
+
+export interface ZenviaHandoffRouting {
+  field: string;
+  groups: Record<string, string>;
 }
 
 /**
@@ -957,6 +968,16 @@ export const instances = pgTable(
     metaConnectionMethod: varchar('meta_connection_method', { length: 32 }).default('manual'),
     metaDisplayPhoneNumber: varchar('meta_display_phone_number', { length: 32 }),
     metaConnectedAt: timestamp('meta_connected_at', { withTimezone: true }),
+    // Meta-compatible provider (e.g. Kapso mirrors the Cloud API and forwards
+    // Meta's webhooks). All NULL = Meta direct, exactly as before.
+    /** Provider API base URL, version included. NULL = Graph API. */
+    metaApiBaseUrl: text('meta_api_base_url'),
+    /** 'bearer' (Meta) | 'x-api-key' (provider key header). NULL = 'bearer'. */
+    metaAuthMode: varchar('meta_auth_mode', { length: 16 }),
+    /** Secret a provider signs forwarded webhooks with; stored like metaAccessToken. */
+    metaWebhookSecret: text('meta_webhook_secret'),
+    /** 'x-hub-signature-256' (Meta) | 'x-webhook-signature' (provider). NULL = Meta. */
+    metaSignatureMode: varchar('meta_signature_mode', { length: 32 }),
 
     // ---- Hermes (Mutant WhatsApp gateway) Configuration ----
     // Per-instance credentials for the H3rmes API (Brazilian BSP-style gateway).
@@ -983,6 +1004,22 @@ export const instances = pgTable(
     ascToken: text('asc_token'),
     /** WABA phone number (digits-only E.164) — the `originador` header. */
     ascOriginador: varchar('asc_originador', { length: 32 }),
+
+    zenviaApiToken: text('zenvia_api_token'),
+    zenviaSenderId: varchar('zenvia_sender_id', { length: 64 }),
+    zenviaHandoffSolution: varchar('zenvia_handoff_solution', { length: 32 }).$type<
+      'conversion' | 'zenvia_chat' | 'nlu'
+    >(),
+    zenviaSalesApiKey: text('zenvia_sales_api_key'),
+    zenviaHandoffGroupId: varchar('zenvia_handoff_group_id', { length: 64 }),
+    zenviaHandoffUserId: varchar('zenvia_handoff_user_id', { length: 64 }),
+    zenviaHandoffRouting: jsonb('zenvia_handoff_routing').$type<ZenviaHandoffRouting>(),
+    zenviaConnectorSlug: varchar('zenvia_connector_slug', { length: 128 }),
+    zenviaConnectorIntegrationId: varchar('zenvia_connector_integration_id', { length: 128 }),
+    zenviaConnectorAccessToken: text('zenvia_connector_access_token'),
+    zenviaConnectorAccessKey: text('zenvia_connector_access_key'),
+    zenviaConnectorEnv: varchar('zenvia_connector_env', { length: 16 }).$type<'homol' | 'prod'>(),
+    zenviaConnectorReopenExpirationMinutes: integer('zenvia_connector_reopen_expiration_minutes'),
 
     // ---- ASC platform Flow Configuration ----
     // Per-instance credentials for the ASC platform REST API (/rest/v2), the
@@ -2430,19 +2467,8 @@ export type SyncJobConfig = CoreSyncJobConfig;
 /**
  * Sync job progress tracking.
  */
-export interface SyncJobProgress {
-  fetched: number;
-  stored: number;
-  duplicates: number;
-  mediaDownloaded: number;
-  totalEstimated?: number;
-  /**
-   * ISO-8601 timestamp of the last `updateProgress` call. Lets clients
-   * distinguish "running slowly" from "stuck" when `progressPercent` cannot
-   * be computed (e.g. Baileys never reports a denominator). See issue #398.
-   */
-  lastProgressAt?: string;
-}
+// no-migration-needed: progress remains JSONB; share its TypeScript shape with core events only.
+export type SyncJobProgress = CoreSyncJobProgress;
 
 /**
  * Sync jobs track async sync operations.
@@ -4688,6 +4714,8 @@ export const tenantKeyLineage = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true }),
     rateLimit: integer('rate_limit'),
     budget: integer('budget'),
+    /** Durable cumulative count of mutating/action requests consumed against `budget`. */
+    budgetUsed: integer('budget_used').notNull().default(0),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokeReason: text('revoke_reason'),
     revocationEpoch: integer('revocation_epoch').notNull().default(0),
@@ -4720,6 +4748,10 @@ export const tenantKeyLineage = pgTable(
     positiveLimitsCheck: check(
       'tenant_key_lineage_positive_limits_check',
       sql`(${table.rateLimit} IS NULL OR ${table.rateLimit} > 0) AND (${table.budget} IS NULL OR ${table.budget} > 0)`,
+    ),
+    budgetUsedNonnegativeCheck: check(
+      'tenant_key_lineage_budget_used_nonnegative_check',
+      sql`${table.budgetUsed} >= 0`,
     ),
     principalMembershipPairCheck: check(
       'tenant_key_lineage_principal_membership_pair_check',

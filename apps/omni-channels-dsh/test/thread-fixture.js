@@ -10,7 +10,7 @@ import { createRuntime as createTeam } from '@automagik/bots-dsh'
 import { createRuntime } from '../index.js'
 import { LINK_FILE } from '../src/host/omni-link.js'
 import { KEYS_FILE } from '../src/host/thread-keys.js'
-import { fakeContext } from './team.js'
+import { fakeContext, PRESET_TOOLS } from './team.js'
 import { until } from './until.js'
 
 export { until } from './until.js'
@@ -108,12 +108,12 @@ export function fakeOmni() {
     }
     const chatId = path.match(/^\/chats\/([^/]+)$/)?.[1]
     if (method === 'GET' && chatId !== undefined) {
-      if (child && caller.chatId !== chatId) return locked()
+      if (child && !(caller.chatIds ?? [caller.chatId]).includes(chatId)) return locked()
       return CHATS[chatId] ? json(200, { data: CHATS[chatId] }) : json(404, { error: { code: 'NOT_FOUND', message: 'Chat not found' } })
     }
     if (method === 'POST' && (path === '/messages/send' || path === '/messages/send/reaction')) {
       const body = JSON.parse(init.body)
-      if (child && (!caller.chatNames.includes(body.to) || body.to !== caller.recipient || body.instanceId !== caller.instanceId)) return locked()
+      if (child && !(caller.chats ?? [CHATS[caller.chatId]]).some(chat => chat.externalId === body.to && chat.instanceId === body.instanceId)) return locked()
       sent.push({ path, body, key: caller.text })
       return json(path === '/messages/send' ? 201 : 200, path === '/messages/send' ? { data: { messageId: randomUUID(), status: 'sent' } } : { success: true, data: { messageId: randomUUID() } })
     }
@@ -137,13 +137,19 @@ export function fakeOmni() {
     if (method === 'POST' && path === '/keys/children') {
       if (omni.mint === 'missing') return json(404, {})
       if (omni.mint === 'refused') return json(403, { error: { code: 'FORBIDDEN', message: 'this key cannot mint chat keys' } })
-      const chat = CHATS[JSON.parse(init.body).chatId]
+      const body = JSON.parse(init.body)
+      const members = (body.chatIds ?? [body.chatId]).map(id => CHATS[id])
+      if (members.some(chat => !chat)) return json(404, {})
+      const chat = members[0]
       const made = {
         id: randomUUID(), text: `omni_sk_child_${randomUUID().slice(0, 8)}`, kind: 'child', revoked: false, chatId: chat.id,
-        chatNames: [chat.id, chat.externalId], instanceId: chat.instanceId, recipient: chat.externalId,
+        chatIds: members.map(chat => chat.id), chats: members,
+        chatNames: members.flatMap(chat => [chat.id, chat.externalId]), instanceId: chat.instanceId, recipient: chat.externalId,
       }
       keys.set(made.text, made)
-      return json(201, { data: { id: made.id, plainTextKey: made.text, parentKeyId: link.id, chatId: chat.id, chatExternalId: chat.externalId, instanceId: chat.instanceId, scopes: ['messages:send', 'chats:read'], expiresAt: null } })
+      return json(201, { data: { id: made.id, plainTextKey: made.text, parentKeyId: link.id,
+        ...(body.chatIds ? { chats: members.map(({ id, externalId, instanceId }) => ({ id, externalId, instanceId })) } : { chatId: chat.id, chatExternalId: chat.externalId, instanceId: chat.instanceId }),
+        scopes: ['messages:send', 'chats:read'], expiresAt: null } })
     }
     if (method === 'GET' && path === `/instances/${INSTANCE}`) return json(200, { data: { id: INSTANCE, name: 'Pessoal', ownerIdentifier: `${OWNER}:12@s.whatsapp.net` } })
     const revoke = path.match(/^\/keys\/children\/([^/]+)\/revoke$/)?.[1]
@@ -186,8 +192,14 @@ export const record = (id, sessionId, extra = {}) => ({
 // the pass's (one a pass cannot be made to give on demand: `{ failed }`, `{ readOnly }`, a
 // `resent` Session). `archiveError`: every archive throws it from the start, before the
 // plugin's own start pass runs (`fake.archiveError` sets it later).
-export async function boot(t, home, { mask = false, services = {}, resumesDone, archiveError = null, renameError = null } = {}) {
+export async function boot(t, home, { mask = false, services = {}, resumesDone, archiveError = null, renameError = null, stops } = {}) {
   const ctx = fakeContext({ services })
+  let route
+  const registerFetch = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (options) => {
+    if (options.path === '/api/omni-ui') route = options
+    return registerFetch(options)
+  }
   const agents = new Map()
   const made = []
   const resolved = []
@@ -199,7 +211,8 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
   // Each DSH Session title set, [sessionId, title]: the team's when it makes a Session, and
   // this plugin's when it names a thread again.
   const titled = []
-  const fake = { archiveError, renameError, createError: null, restrictError: null }
+  // `preset`: the tools each Session's agent preset adds to what it can be restricted to.
+  const fake = { archiveError, renameError, createError: null, restrictError: null, preset: PRESET_TOOLS }
   const emit = (id, type, data, time) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) if (listener.length >= 2) listener({ id }, { type, data, ...(time === undefined ? {} : { time }) })
   }
@@ -213,13 +226,23 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
       options: { provider: 'deepseek', model: 'flash' },
       status: 'idle', calls, inbox: { nextStep: [], nextTurn: [], remove: () => false }, followup: keep, steer: keep, cancel() {},
     }
-    // Its own scope: effects it owns, its tool restrictions and its tool executor.
+    // Its own scope: effects it owns, its tool restrictions and its tool executor. As DSH's
+    // view(agent): what it can be restricted to is the global registry plus its preset,
+    // whatever restrictions say (another scope key sees the global registry only); what it
+    // sees (schemas) is that, narrowed by its last restriction. restrict() refuses any other name.
+    const restrictable = scope => new Set([...ctx.tools.schemas().map(schema => schema.name), ...(scope === agent ? fake.preset : [])])
+    let visible
     agent.ctx = {
       effect: () => {},
       tools: {
+        view: scope => ({ restrictableNames: restrictable(scope) }),
+        schemas: () => [...restrictable(agent)].filter(name => visible?.has(name) ?? true).map(name => ({ name })),
         restrict: (filter) => {
           if (fake.restrictError) throw fake.restrictError
+          const unknown = [...filter.allow ?? [], ...filter.deny ?? []].filter(name => !restrictable(agent).has(name))
+          if (unknown.length > 0) throw new Error(`tools.restrict() names unknown global tool ${unknown.map(name => `"${name}"`).join(', ')}`)
           restricts.push({ agent, sessionId, filter })
+          if (filter.allow) visible = new Set(filter.allow)
           return () => {}
         },
         setExecutor: (executor) => {
@@ -288,9 +311,21 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
   }
   const hidden = mask ? { resumable: { value: undefined }, resumesDone: { value: undefined } } : resumesDone === undefined ? {} : { resumesDone: { value: team.resumesDone.then(() => resumesDone) } }
   const base = Object.keys(hidden).length === 0 ? team : Object.create(team, hidden)
+  const owners = []
+  const notes = []
+  if (stops === 'record') {
+    team.hooks.sessionOwner = fn => { owners.push(fn); return () => { const at = owners.indexOf(fn); if (at !== -1) owners.splice(at, 1) } }
+    team.noteStop = (sessionId, detail, agent) => notes.push({ sessionId, detail, agent })
+  } else if (stops === 'none') {
+    delete team.noteStop
+    delete team.hooks.sessionOwner
+  }
   const channels = createRuntime(ctx, base)
   await channels.load()
   const call = (endpoint, body) => team.extended.endpointOf(endpoint).fn(body)
+  const http = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/omni-ui', {
+    method: 'POST', body: JSON.stringify({ endpoint, payload }),
+  }))).json()
   // What the team's state endpoint sends: its view fields, then the live ones.
   const view = () => ({ ...team.extended.view(), ...team.extended.live() })
   let stopped = false
@@ -302,7 +337,7 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
   // Stopped before its home goes (homeFor).
   if (stopsOf.has(home)) stopsOf.get(home).push(stop)
   else t.after(stop)
-  return { ctx, team, channels, call, view, emit, cut, agentOf, freshAgent, made, resolved, selected, archived, archiving, restricts, executors, registered, titled, fake, stop }
+  return { ctx, team, channels, call, http, view, emit, cut, agentOf, freshAgent, made, resolved, selected, archived, archiving, restricts, executors, registered, titled, fake, stop, stops: { owners, notes, ownerOf: id => owners.map(fn => fn(id)).find(Boolean) } }
 }
 
 // A fresh home linked to `omni`, with the team in it; removed once every start on it stopped.
@@ -321,7 +356,7 @@ export function homeFor(t, omni, state = teamState()) {
 }
 // A fake Omni (fakeOmni) that also lists its channel and every chat, as find_chats and
 // save_automation read them; the real fetch comes back after the test.
-export function watchedOmni(t) {
+export function watchedOmni(t, { instanceIds = [INSTANCE] } = {}) {
   const omni = fakeOmni()
   t.after(resetFetch)
   const inner = globalThis.fetch
@@ -329,8 +364,8 @@ export function watchedOmni(t) {
     const url = new URL(String(address))
     const path = url.pathname.replace(/^\/api\/v2/, '')
     const json = body => new Response(JSON.stringify(body), { status: 200 })
-    if ((init.method ?? 'GET') === 'GET' && path === '/instances') return json({ items: [{ id: INSTANCE, channel: 'whatsapp-baileys', name: 'Pessoal', isActive: true }] })
-    if ((init.method ?? 'GET') === 'GET' && path === `/instances/${INSTANCE}/status`) return json({ data: { state: 'connected' } })
+    if ((init.method ?? 'GET') === 'GET' && path === '/instances') return json({ items: instanceIds.map(id => ({ id, channel: 'whatsapp-baileys', name: id === INSTANCE ? 'Pessoal' : 'Second line', isActive: true })) })
+    if ((init.method ?? 'GET') === 'GET' && [INSTANCE, OTHER_INSTANCE].some(id => path === `/instances/${id}/status`)) return json({ data: { state: 'connected' } })
     if ((init.method ?? 'GET') === 'GET' && path === '/chats' && !url.searchParams.has('instanceId')) return json({ items: Object.values(CHATS) })
     return inner(address, init)
   }
@@ -390,9 +425,9 @@ export const guarded = (ctx, sessionId, name) => ctx.guards.map(guard => guard({
 // One tool's body in a Session, as DSH calls it once every gate let it through.
 export const use = (run, name, sessionId, args = {}) => run.ctx.registeredTools.get(name).execute(args, { agent: run.agentOf(sessionId) })
 // The tools/pre-execute waterfall for one call: every listener in order, then `last`.
-export const preExecute = (run, name, sessionId, args = {}, last = { kind: 'allow' }) => {
+export const preExecute = (run, name, sessionId, args = {}, last = { kind: 'allow' }, extra = {}) => {
   const chain = [...(run.ctx.listeners.get('tools/pre-execute') ?? [])]
-  const exec = { name, arguments: args, agent: run.agentOf(sessionId) }
+  const exec = { name, arguments: args, agent: run.agentOf(sessionId), ...extra }
   const step = index => (index < chain.length ? chain[index](exec, () => step(index + 1)) : Promise.resolve(last))
   return step(0)
 }
@@ -422,4 +457,50 @@ export async function dsh(run, name, sessionId, args = {}, answer = 'allowed-onc
   const refused = guarded(run.ctx, sessionId, name)
   if (refused !== undefined) return { card, result: `Error: ${refused}` }
   return { card, waiting, decision, result: await use(run, name, sessionId, args) }
+}
+
+// RFC-0001's explicit three-chat scenario: one group on two lines and Luiza on line 1.
+export function scopedChats(t) {
+  const before = Object.fromEntries([CHAT, GROUP, ELSEWHERE].map(id => [id, CHATS[id]]))
+  CHATS[CHAT] = { ...CHATS[CHAT], name: 'Luiza' }
+  CHATS[GROUP] = { ...CHATS[GROUP], name: 'Fin Ops' }
+  CHATS[ELSEWHERE] = { ...CHATS[ELSEWHERE], name: 'Fin Ops', chatType: 'group', externalId: CHATS[GROUP].externalId }
+  t.after(() => Object.assign(CHATS, before))
+  return [GROUP, ELSEWHERE, CHAT].map(chatId => ({ chatId, channelId: CHATS[chatId].instanceId }))
+}
+
+// Separate answer-mode bench; legacy one-bot input fixtures above stay unchanged.
+export const ANSWER_MASTER = 'answer-master'
+export const answerState = () => teamState({
+  bots: { ...teamState().bots, [ANSWER_MASTER]: { id: ANSWER_MASTER, kind: 'omni', name: 'Service', instructions: 'MASTER: help customers with orders.', model: 'deepseek/pro', createdAt: 2 } },
+  omniOwnership: { defaultBotId: 'm1', channels: { [INSTANCE]: ANSWER_MASTER } },
+})
+// The answer bot is the team's one Omni Bot and its default bot: it owns INSTANCE explicitly and
+// holds OTHER_INSTANCE only as the catch-all. `defaultBotId` may name a removed Bot.
+export const defaultAnswerState = (defaultBotId = ANSWER_MASTER) => teamState({
+  bots: { ...teamState().bots, [ANSWER_MASTER]: answerState().bots[ANSWER_MASTER] },
+  omniOwnership: { defaultBotId, channels: { [INSTANCE]: ANSWER_MASTER } },
+})
+// `clock`: a start time for a fake clock that also moves Date (staff take-over deadlines).
+export const ANSWER_CLOCK = Date.parse('2026-11-12T12:00:00.000Z')
+export function readOnlyPresets() {
+  const selected = new Map()
+  return {
+    available: true,
+    catalog() { return { options: this.available ? [{ value: 'read-only' }] : [], defaultPreset: 'workspace-write' } },
+    current: session => selected.get(session.id) ?? 'workspace-write',
+    set(session, preset) { if (!this.available) throw new Error('preset unavailable'); selected.set(session.id, preset) },
+  }
+}
+export async function answerBench(t, { visibility = 'isolated', allowedTools = [], presets: supplied, enabled = true, clock, state = answerState() } = {}) {
+  t.mock.timers.enable(clock === undefined ? { apis: ['setTimeout'] } : { apis: ['setTimeout', 'Date'], now: clock })
+  const omni = watchedOmni(t, { instanceIds: [INSTANCE, OTHER_INSTANCE] })
+  const home = homeFor(t, omni, state)
+  const presets = supplied ?? readOnlyPresets()
+  const run = await boot(t, home, { services: { permissionPresets: presets } })
+  const settings = { botId: ANSWER_MASTER, enabled, visibility, allowedTools, sharedNotes: 'SHARED: returns within 30 days.' }
+  await run.call('omni-answer-settings', settings)
+  const child = (chatId = CHAT) => run.channels.threads.answerFor({ ownerBotId: ANSWER_MASTER, channelId: INSTANCE, chatId })
+  const incoming = (chatId = CHAT, externalId = 'incoming-1') => ({ ...eventFor('Where is my order?', CHATS[chatId].name), externalId })
+  return { ...run, home, omni, presets, settings, child, incoming }
 }

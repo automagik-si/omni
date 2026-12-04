@@ -3,7 +3,7 @@
 
 .PHONY: help install dev dev-api dev-services dev-stop build clean version \
         test test-sweep test-watch test-api test-db test-pg-gate test-pg-gate-warm pg-gate-warm-stop \
-        typecheck lint lint-fix format check check-all dead-code verify-migrations verify-versions verify-rfcs marketplace-check skill-cli-check \
+        typecheck lint lint-fix format check check-all dead-code verify-migrations verify-versions verify-rfcs marketplace-check skill-cli-check plugin-smoke \
         db-push db-migrate db-studio db-reset \
         ensure-nats ensure-ffmpeg check-ffmpeg check-deps start stop restart logs status \
         restart-api restart-nats restart-pgserve logs-api \
@@ -305,15 +305,21 @@ verify-rfcs:
 # which package manager installs each plugin folder and each DSH profile, and that each plugin
 # works with the oldest Omni it declares (engines.omni, against that release's API), and the signed
 # plugin lane the desktop app updates Omni's plugins from (scripts/plugin-lane.ts).
+# The release lane (scripts/release-channels.ts) is the signed channel manifest Omni installs from.
 marketplace-check:
-	bun test scripts/marketplace.test.ts scripts/pack-market.test.ts scripts/plugin-lane.test.ts scripts/admin-ui-image.test.ts scripts/package-managers.test.ts scripts/plugin-compat.test.ts scripts/disposable-pg-cluster.test.ts
+	bun test scripts/marketplace.test.ts scripts/pack-market.test.ts scripts/plugin-lane.test.ts scripts/release-channels.test.ts scripts/admin-ui-image.test.ts scripts/package-managers.test.ts scripts/plugin-compat.test.ts scripts/disposable-pg-cluster.test.ts
 	bun scripts/marketplace.ts check
 	bun scripts/plugin-compat.ts
 
 # Static plugin command/flag drift gate. SDK dist is needed only to load CLI command metadata.
 skill-cli-check: _build-dist
-	bun test scripts/check-skill-cli.test.ts
+	bun test scripts/check-skill-cli.test.ts scripts/skills-lint.test.ts
+	bun run skills:lint
 	bun scripts/check-skill-cli.ts
+
+# Build from source every time; no installed CLI or auto-installer dependency (RFC-0005).
+plugin-smoke:
+	bun scripts/plugin-smoke.ts
 
 # Run all quality checks
 check: typecheck lint dead-code verify-migrations verify-versions verify-rfcs marketplace-check skill-cli-check test

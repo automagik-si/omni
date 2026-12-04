@@ -27,6 +27,31 @@ permissions:
   contents: read
 
 jobs:
+  plugin-gate:
+    name: Plugin skills lint + smoke (RFC-0005)
+    # Run on every PR, including plugins/omni/** and changes to its CLI dependencies.
+    # Merge queues must prove the same plugin contract on the combined tree.
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Skills lint
+        run: |
+          bun test scripts/skills-lint.test.ts
+          bun run skills:lint
+      - name: Build CLI and smoke plugin
+        run: |
+          bun run plugin:smoke
+          bun test scripts/check-skill-cli.test.ts
+
   secrets-scan:
     name: Secrets Scan (GitGuardian)
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -163,7 +188,7 @@ jobs:
           VERSION_BASE_BRANCH: ${{ github.base_ref || 'dev' }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          bun test scripts/verify-versions.test.ts scripts/plugin-versions.test.ts scripts/bun-version.test.ts scripts/bun-installers.test.ts
+          bun test scripts/verify-versions.test.ts scripts/plugin-versions.test.ts scripts/bun-version.test.ts scripts/bun-installers.test.ts scripts/install-release-lane.test.ts
           if [ "${EVENT_NAME}" = "push" ]; then
             bun scripts/verify-versions.ts
           else
@@ -242,6 +267,11 @@ jobs:
         # numbers, one-word status) and of every RFC/ADR number, .genie design path and wish slug
         # cited in apps/ packages/ scripts/ docs/: each must resolve to a row or a tracked file.
         run: make verify-rfcs
+
+      - name: Automagik brand copy gate
+        # The copy tool checks every recorded byte and warns (without failing) when Automagik's
+        # dev branch has moved ahead. The GitHub-hosted runner has network access for that lookup.
+        run: node scripts/brand-sync.mjs --check
 
       - name: Setup environment
         run: |
@@ -797,8 +827,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      packages: read
-      attestations: read
 
     # A promotion PR (base main) must carry a tree whose candidate was minted.
     # The read-only promotion verifier (image-publish.yml) only runs on push to
@@ -809,7 +837,7 @@ jobs:
     # stale candidate blocks the merge with the recovery command instead.
     #
     # Nothing is hand-pinned (#1057): the candidate is derived from the tree
-    # (package version → immutable v<version> tag → attested registry alias),
+    # (package version → immutable v<version> tag → software pin),
     # exactly as image-publish.yml derives it after the merge.
     #
     # github.base_ref is non-empty only on pull_request events (merge_group
@@ -831,10 +859,9 @@ jobs:
       - name: Bind the tree's minted candidate to the promotion merge commit
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/omni-api
         run: |
           set -euo pipefail
-          mint_hint="Mint a candidate for the current dev tip first: gh workflow run version.yml --ref dev -f candidate=true, then gh workflow run image-build.yml --ref refs/tags/v<version> -f version=<version>. The mint pins dev through pin-candidate.yml; nothing is pasted by hand. Then refresh the promotion PR."
+          mint_hint="Mint a candidate for the current dev tip first: gh workflow run version.yml --ref dev -f candidate=true, then gh workflow run release-stable.yml --ref refs/tags/v<version> -f version=<version>. The mint pins dev through pin-candidate.yml; nothing is pasted by hand. Then refresh the promotion PR."
 
           candidate_version=$(jq -r .version packages/cli/package.json)
           candidate_sha=$(git rev-parse "refs/tags/v${candidate_version}^{commit}" 2>/dev/null) || {
@@ -851,17 +878,6 @@ jobs:
             --final-sha "$(git rev-parse 'HEAD^{commit}')" \
             --version "${candidate_version}" || {
             echo "::error::the tree's candidate v${candidate_version} does not bind to this promotion tree (see the verifier output above). ${mint_hint}"
-            exit 1
-          }
-
-          # A tag alone is not a candidate: the registry alias for it must be
-          # attested from exactly that source by the minter, which is what
-          # image-publish.yml re-verifies by digest after the merge.
-          gh attestation verify "oci://${IMAGE}:v${candidate_version}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --source-digest "${candidate_sha}" \
-            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/image-build.yml" || {
-            echo "::error::${IMAGE}:v${candidate_version} is not attested from ${candidate_sha} by image-build.yml: the candidate was never minted (or its mint did not finish). ${mint_hint}"
             exit 1
           }
 

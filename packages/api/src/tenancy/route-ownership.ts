@@ -497,10 +497,24 @@ const PUBLIC_PRIVACY_CONTRACTS: readonly RouteOwnershipDeclaration[] = [
     justification:
       "ASC Brazil (ASCWhats GW) gateway callback. Auth-exempt for ASC's servers, which send no credential — " +
       'the ASC API documents no HMAC/signature mechanism. Authenticity rests on the per-instance path (an ' +
-      'unguessable instance UUID, the Gupshup precedent) plus an optional verify token (the `chave` registered ' +
-      'via ASC setWebhook) that the handler compares when configured on the instance. The tenant comes from the ' +
-      'server-side instance record addressed by the path, never from a body or header claim. Responses are ' +
-      'fixed 200 acks with no row data.',
+      'unguessable instance UUID, the Gupshup precedent) plus an optional verify token, registered in the URL as ' +
+      '`?token=` (ASC does not echo the setWebhook `chave` on deliveries). When the instance has one, a supplied ' +
+      'token is compared in constant time (401 on mismatch); a tokenless POST is accepted and counted in legacy ' +
+      'mode, or refused with 401 once the instance opts into strict mode. The tenant comes from the server-side ' +
+      'instance record addressed by the path, never from a body or header claim. Responses are fixed 200 acks ' +
+      'with no row data, or 401.',
+  },
+  {
+    route: 'POST /api/v2/channels/zenvia/:instanceId/webhook',
+    class: 'public-by-contract',
+    justification:
+      "Zenvia subscription callback. Auth-exempt for Zenvia's servers, which sign nothing — the Zenvia API " +
+      'offers no HMAC mechanism, only fixed headers on the subscription. Authenticity rests on the per-instance ' +
+      'path (an unguessable instance UUID, the Gupshup precedent) plus the webhook verify token the subscription ' +
+      'sends as `x-webhook-token`, which the plugin requires on every request (constant-time compare; an instance ' +
+      'cannot connect without it). The tenant comes from the server-side instance record addressed by the path, ' +
+      'never from a body or header claim. Responses carry no row data: 200 acks, 401 on a missing or wrong token, ' +
+      '503 while the instance is not connected so Zenvia can redeliver.',
   },
   {
     route: 'GET /api/v2/channels/asc/:instanceId/webhook',
@@ -722,8 +736,11 @@ const TENANT_SCOPED_ROUTES: readonly RouteKey[] = [
   'GET /api/v2/batch-jobs/:id/status',
   'GET /api/v2/channels/capabilities',
   'GET /api/v2/channels/harness/:instanceId/transcript',
+  'GET /api/v2/channels/whatsapp-business/kapso/numbers',
   'GET /api/v2/chats',
   'GET /api/v2/chats/:id',
+  'GET /api/v2/chats/:id/backfill/:jobId',
+  'GET /api/v2/chats/:id/coverage',
   'GET /api/v2/chats/:id/messages',
   'GET /api/v2/chats/:id/participants',
   'GET /api/v2/chats/by-external',
@@ -887,7 +904,10 @@ const TENANT_SCOPED_ROUTES: readonly RouteKey[] = [
   'POST /api/v2/batch-jobs/estimate',
   'POST /api/v2/channels/harness/:instanceId/say',
   'POST /api/v2/channels/harness/:instanceId/tap',
+  'POST /api/v2/channels/whatsapp-business/kapso/setup-link',
   'POST /api/v2/chats',
+  'POST /api/v2/chats/:id/backfill',
+  'POST /api/v2/chats/:id/backfill/:jobId/cancel',
   'POST /api/v2/chats/:id/archive',
   'POST /api/v2/chats/:id/disappearing',
   'POST /api/v2/chats/:id/hide',
@@ -914,6 +934,7 @@ const TENANT_SCOPED_ROUTES: readonly RouteKey[] = [
   'POST /api/v2/events/consumers',
   'POST /api/v2/events/consumers/:name/ack',
   'POST /api/v2/events/consumers/:name/pull',
+  'POST /api/v2/events/consumers/:name/seek',
   'POST /api/v2/events/schemas',
   'POST /api/v2/events/schemas/:eventType/validate',
   'POST /api/v2/events/search',
@@ -945,6 +966,7 @@ const TENANT_SCOPED_ROUTES: readonly RouteKey[] = [
   'POST /api/v2/instances/:id/sync/:jobId/cancel',
   'POST /api/v2/instances/:id/sync/profile',
   'POST /api/v2/instances/:id/whatsapp-business/connect',
+  'POST /api/v2/instances/:id/whatsapp-business/kapso/connect',
   'POST /api/v2/instances/:id/whatsapp-business/oauth/exchange',
   'POST /api/v2/instances/:id/whatsapp-business/profile/photo',
   'POST /api/v2/instances/:id/whatsapp-business/register',
@@ -1006,6 +1028,7 @@ const TENANT_SCOPED_ROUTES: readonly RouteKey[] = [
   'POST /api/v2/webhooks/:source/heartbeat',
   'PUT /api/v2/agent-state/:agentId/:chatId',
   'PUT /api/v2/agents/:id/manifest',
+  'PUT /api/v2/channels/whatsapp-business/kapso/key',
   'PUT /api/v2/follow-up/agents/:id',
   'PUT /api/v2/follow-up/chats/:id',
   'PUT /api/v2/follow-up/instances/:id',
@@ -1133,6 +1156,16 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnershipDeclaration[] = [
       'The deployment-wide paired-agent feature status, shared by the one serving binary across all tenants. ' +
       'Reads only effective process flags and no tenant row; authenticated system:read is required. ' +
       'Deployment-wide by nature, so platform-admin, like the system update status.',
+  },
+  {
+    route: 'GET /api/v2/system/two-responders',
+    class: 'platform-admin',
+    justification:
+      'Read-only doctor diagnosis of instances that an Omni agent and an attached app may both answer. It joins ' +
+      'instances and agents (read through the request tenant scope) with the global durable consumer and API key ' +
+      'registries, which have no tenant-row boundary, so the answer spans the deployment. Authenticated ' +
+      'system:read is required and the caller key instance restriction still filters the list. Platform-admin, ' +
+      'like the other system routes, so the tenant scope projection is unchanged.',
   },
   ...TENANT_SCOPED_ROUTES.map((route) => ({ route, class: 'tenant-scoped' as const })),
   ...PLATFORM_ADMIN_ROUTES.map((route) => ({

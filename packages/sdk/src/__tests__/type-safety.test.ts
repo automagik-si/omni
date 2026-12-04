@@ -8,6 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { MOCK_API_KEY, startMockApi, stopMockApi } from '../../../cli/src/__tests__/mock-api';
 import { createOmniClient } from '../index';
+import type { ConnectInstanceBody, CreateInstanceBody, UpdateInstanceBody } from '../index';
 
 // ── Compile-time type checks (always run, no API needed) ──
 describe('SDK Type Safety (compile-time)', () => {
@@ -41,6 +42,81 @@ describe('SDK Type Safety (compile-time)', () => {
     };
 
     expect(pathTypeCheck).toBeDefined();
+  });
+
+  test('instance create and connect bodies accept the Zenvia configuration', () => {
+    const create: CreateInstanceBody = {
+      name: 'zenvia-line',
+      channel: 'zenvia',
+      zenviaApiToken: 'api-token',
+      zenviaSenderId: '5511900000000',
+      webhookVerifyToken: 'verify-token',
+      zenviaSalesApiKey: 'sales-key',
+      zenviaHandoffGroupId: 'group-1',
+      zenviaHandoffUserId: 'agent-1',
+      zenviaHandoffSolution: 'zenvia_chat',
+      zenviaHandoffRouting: { field: 'queue', groups: { 'queue-a': 'group-1' } },
+    };
+    const connect: ConnectInstanceBody = {
+      zenviaApiToken: 'api-token',
+      zenviaSenderId: '5511900000000',
+      zenviaSalesApiKey: 'sales-key',
+      zenviaHandoffGroupId: 'group-1',
+      zenviaHandoffUserId: 'agent-1',
+      zenviaHandoffSolution: 'nlu',
+      zenviaHandoffRouting: { field: 'queue', groups: { 'queue-a': 'group-1' } },
+    };
+
+    expect(create.channel).toBe('zenvia');
+    expect(connect.zenviaHandoffSolution).toBe('nlu');
+  });
+
+  test('instance create, connect and update bodies accept the Zenvia live chat configuration', () => {
+    const create: CreateInstanceBody = {
+      name: 'zenvia-live-chat',
+      channel: 'zenvia',
+      zenviaConnectorSlug: 'tenant-slug',
+      zenviaConnectorIntegrationId: '42',
+      zenviaConnectorAccessToken: 'access-token',
+      zenviaConnectorAccessKey: 'access-key',
+      zenviaConnectorEnv: 'homol',
+      zenviaConnectorReopenExpirationMinutes: 1440,
+      zenviaHandoffRouting: { field: 'queue', groups: { 'queue-a': 'branch_a' } },
+    };
+    const connect: ConnectInstanceBody = { zenviaConnectorAccessKey: 'rotated-key', zenviaConnectorEnv: 'prod' };
+    const update: UpdateInstanceBody = {
+      zenviaConnectorSlug: null,
+      zenviaConnectorEnv: null,
+      zenviaConnectorReopenExpirationMinutes: null,
+    };
+
+    expect(create.zenviaConnectorEnv).toBe('homol');
+    expect(connect.zenviaConnectorEnv).toBe('prod');
+    expect(update.zenviaConnectorSlug).toBeNull();
+    expect(create.zenviaConnectorReopenExpirationMinutes).toBe(1440);
+  });
+
+  test('instance connect body accepts a webhook verify token to rotate it', () => {
+    const connect: ConnectInstanceBody = { webhookVerifyToken: 'rotated-token' };
+
+    expect(connect.webhookVerifyToken).toBe('rotated-token');
+  });
+
+  test('instance update body accepts the Zenvia configuration and null to clear it', () => {
+    const update: UpdateInstanceBody = {
+      name: 'zenvia-line',
+      zenviaApiToken: 'api-token',
+      zenviaSenderId: '5511900000000',
+      webhookVerifyToken: 'verify-token',
+      zenviaSalesApiKey: 'sales-key',
+      zenviaHandoffGroupId: 'group-1',
+      zenviaHandoffUserId: null,
+      zenviaHandoffSolution: 'conversion',
+      zenviaHandoffRouting: null,
+    };
+
+    expect(update.zenviaHandoffRouting).toBeNull();
+    expect(update.zenviaHandoffSolution).toBe('conversion');
   });
 
   test('raw client provides typed path params for /instances/{id}', () => {

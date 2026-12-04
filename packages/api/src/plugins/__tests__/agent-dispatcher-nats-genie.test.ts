@@ -21,7 +21,10 @@ import { beforeEach, describe, expect, it, mock } from 'bun:test';
 // Mocks — must be declared before importing agent-dispatcher.ts
 // ---------------------------------------------------------------------------
 
-const sendMessageSpy = mock(async (_instanceId: string, _msg: Record<string, unknown>) => {});
+const sendMessageSpy = mock(async (_instanceId: string, _msg: Record<string, unknown>) => ({
+  success: true,
+  timestamp: Date.now(),
+}));
 const getPluginSpy = mock(async (_channel: string) => ({
   sendMessage: sendMessageSpy,
 }));

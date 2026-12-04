@@ -7,10 +7,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { apply as applyTeam, createRuntime as createTeam } from '@automagik/bots-dsh'
-import { fakeContext } from '@automagik/bots-dsh/test/fake-ctx.js'
+import { fakeContext as coreFakeContext } from '@automagik/bots-dsh/test/fake-ctx.js'
 import { apply, createRuntime } from '../index.js'
 
-export { fakeContext }
+// The host as a DSH web host runs: its global registry (`ctx.tools.schemas`) holds what
+// plugins register globally, this plugin's tools among them, and not the file tools; each
+// Session gets those from its agent preset (PRESET_TOOLS; thread-fixture.js's Sessions model
+// it). Tests may replace `ctx.tools.schemas` to model a narrower host.
+export const PRESET_TOOLS = Object.freeze(['read', 'read_image', 'glob', 'grep'])
+export function fakeContext(options) {
+  const ctx = coreFakeContext(options)
+  ctx.tools.schemas = () => [...ctx.registeredTools.keys()].map(name => ({ name }))
+  return ctx
+}
 
 // A file of the team's checkout (harness-resolve.mjs finds it), such as a test fixture.
 export const teamFile = path => new URL(path, `${pathToFileURL(process.env.OMNI_DSH_CORE).href}/`)

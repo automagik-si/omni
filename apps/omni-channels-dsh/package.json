@@ -1,6 +1,6 @@
 {
   "name": "@automagik/omni-channels-dsh",
-  "version": "2.261108.1",
+  "version": "2.261201.14",
   "description": "Omni's channels for DeepSeek Harness: link an Omni, see its channels and chats, and let the Omni Bot operate it and run your automations",
   "keywords": [
     "dsh-plugin",
@@ -44,11 +44,10 @@
   },
   "engines": {
     "dsh": ">=0.2.2-rc.1 <0.2.3-0",
-    "omni": ">=2.261102.41"
+    "omni": ">=2.261121.1"
   },
   "peerDependencies": {
     "@automagik/bots-dsh": ">=3.87.0 <3.261000.0",
-    "@automagik/omni-dsh": ">=2.261019.10",
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-llm": "*",
     "@deepseek-ai/dsh-tool-executor-native": "*",
@@ -57,17 +56,13 @@
   "peerDependenciesMeta": {
     "@automagik/bots-dsh": {
       "optional": true
-    },
-    "@automagik/omni-dsh": {
-      "optional": true
     }
   },
   "dsh": {
     "client": {
       "platform": "web",
       "external": [
-        "@automagik/bots-dsh/client",
-        "@automagik/omni-dsh/client"
+        "@automagik/bots-dsh/client"
       ]
     },
     "bundle": {

@@ -24,6 +24,12 @@ const invalid = message => Object.assign(new Error(message), { code: 'bot/invali
 // no computer: a task would give it one by another door. Every other Bot, and every Bot while
 // no Omni is named, keeps the team's tool.
 export const START_TASK_REFUSAL = 'Omni has no computer: it works only through its own tools. Tell the user what the work needs, so they can give it to a Bot that has one.'
+export const EVENT_RUN_REFUSAL = 'This Session handles an automation event, so it only reads omni. Tell the user what you would change instead.'
+
+// bots-dsh rt.noteStop is optional on older teams; a failing note changes no answer.
+export function noteOmniStop(rt, sessionId, detail, agent) {
+  try { rt.noteStop?.(sessionId, detail, agent) } catch { /* only a note */ }
+}
 
 /**
  * Whether `botId` operates Omni: a Main Bot, or an Omni Bot (kind 'omni') whether it is a Main
@@ -45,7 +51,7 @@ export const operatesHere = (rt, sessionId) => (rt.omniNamed?.() ?? Boolean(rt.c
 export const isThreadSession = (rt, sessionId) => rt.threads?.bySession(sessionId) !== undefined
 
 /** The Bot a Session works on Omni as: its own Bot, or for a chat thread the Omni Bot. */
-export const omniActorOf = (rt, sessionId) => rt.selfOf(sessionId) ?? (isThreadSession(rt, sessionId) ? rt.eventsBotId?.() : undefined)
+export const omniActorOf = (rt, sessionId) => rt.selfOf(sessionId) ?? (isThreadSession(rt, sessionId) ? rt.threads.bySession(sessionId).ownerBotId ?? rt.eventsBotId?.() : undefined)
 
 /** Whether `grant` lets `botId` do `action` on `resource` at `now`. */
 export function covers(grant, { botId, resource, action, now = Date.now() }) {
@@ -118,9 +124,12 @@ export function install(rt) {
   rt.omniPermit = async (exec, { action, resource, call, preview = {}, force }) => {
     await rt.load()
     const sessionId = exec.agent?.id
+    if (rt.threads?.bySession(sessionId)?.answerChild === true) return 'Answer children use their own scoped chat tools; generic Omni grants cannot widen them.'
     const botId = omniActorOf(rt, sessionId)
     if (rt.botOf(botId) === undefined) return 'Only Bots on the team use Omni.'
     const main = operatesOmni(rt, botId)
+    const ownership = rt.omniOwnershipRefusal?.(botId, resource, action)
+    if (ownership) return ownership
     // A thread's acts were asked on DSH's card in the thread before they ran (thread-tools.js).
     if (main && isThreadSession(rt, sessionId)) return null
     // A run for an automation's event reads text other people wrote. A Bot's own chat is not
@@ -128,7 +137,8 @@ export function install(rt) {
     const eventRun = rt.chatOwners?.has(sessionId) !== true && (state.subscriptionRuns ?? []).some(run => run.sessionId === sessionId)
     const reads = action === 'read' || action === 'media'
     if (main && eventRun && !reads) {
-      return 'This Session handles an automation event, so it only reads omni. Tell the user what you would change instead.'
+      noteOmniStop(rt, sessionId, { why: 'rule', tool: call?.tool ?? exec.name, callId: exec.callId, text: EVENT_RUN_REFUSAL }, exec.agent)
+      return EVENT_RUN_REFUSAL
     }
     let verdict = force ?? decide({ main, grants: grants(), botId, resource, action })
     // Any other Bot's run asks before anything that is not a read, grant or not.
@@ -190,13 +200,15 @@ export function install(rt) {
     }
     const run = executors.get(entry.call?.tool)
     if (run === undefined) throw invalid('This request can no longer run')
+    const ownership = rt.omniOwnershipRefusal?.(botId, entry.resource, entry.action)
+    if (ownership) throw invalid(ownership)
     // Running first, so a second click finds it answered.
     entry.status = 'running'
     if (choice === 'always' || choice === 'channel') addGrant(botId, entry.resource, entry.action, choice === 'channel')
     await rt.save()
     let result
     try {
-      result = await run(entry.call.args ?? {})
+      result = await run(entry.call.args ?? {}, { botId, resource: entry.resource, action: entry.action })
     } catch (error) {
       result = JSON.stringify({ status: 0, error: error?.message ?? String(error) })
     }
@@ -264,6 +276,19 @@ export function install(rt) {
   // denied before any card asks for it (DSH's gates run before its guards), and
   // refused by the guard whatever a gate said.
   const refusesStartTask = exec => exec.name === 'start_task' && operatesHere(rt, exec.agent?.id ?? exec.agent?.session?.id)
-  ctx.on('tools/pre-execute', (exec, next) => (refusesStartTask(exec) ? { kind: 'deny', reason: START_TASK_REFUSAL } : next()), { prepend: true })
-  ctx.tools.guard(exec => (refusesStartTask(exec) ? START_TASK_REFUSAL : undefined))
+  const noteStartTask = exec => noteOmniStop(rt, exec.agent?.id ?? exec.agent?.session?.id,
+    { why: 'rule', tool: 'start_task', callId: exec.callId, text: START_TASK_REFUSAL }, exec.agent)
+  ctx.on('tools/pre-execute', (exec, next) => {
+    if (refusesStartTask(exec)) {
+      noteStartTask(exec)
+      return { kind: 'deny', reason: START_TASK_REFUSAL }
+    }
+    return next()
+  }, { prepend: true })
+  ctx.tools.guard(exec => {
+    if (refusesStartTask(exec)) {
+      noteStartTask(exec)
+      return START_TASK_REFUSAL
+    }
+  })
 }

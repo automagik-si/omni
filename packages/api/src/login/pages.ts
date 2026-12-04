@@ -169,7 +169,7 @@ export function claimPage(options: PageOptions = {}): string {
 <section id="code" hidden><h1>Check your WhatsApp</h1><p>I sent a 6-digit code to <strong id="sentTo"></strong>, in your chat with yourself.</p><input id="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" aria-label="Code"><button class="primary" id="verify">Claim this Omni</button></section>
 <section id="done" hidden><h1>This Omni is yours</h1><p id="doneLede">Make signing in a touch: use this device's fingerprint or face instead of a code.</p><button class="primary" id="passkey">Use my fingerprint or face</button>
 <div id="openHere" hidden style="margin-top:18px"><a class="btn primary" id="openApp">Open in Automagik</a><p>On a computer with Automagik, this connects it to this Omni with no other sign-in. It works once, for 10 minutes.</p></div>
-<p style="margin-top:18px">That's all on this page. Next, open Automagik on your computer and connect it to <strong id="host"></strong>: open this Omni's <a id="appPage" href="app">app page</a> there and tap <em>Open in Automagik</em>.</p><code class="cmd">npx @automagik/omni desktop</code></section>`,
+<p style="margin-top:18px">That's all on this page. Next, open Automagik on your computer and connect it to <strong id="host"></strong>: open this Omni's <a id="appPage" href="app">app page</a> there and tap <em>Open in Automagik</em>.</p><code class="cmd">curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli &amp;&amp; PATH="$HOME/.bun/bin:$PATH" omni desktop</code></section>`,
     `
 const token = new URLSearchParams(location.search).get('token') || '';
 const claim = (method, path, body) => call(method, '/api/v2/login/claim' + path, body, { 'x-omni-claim-token': token });
@@ -278,7 +278,7 @@ speak('That link is used up. Ask me for a new one.');`,
     'Open Automagik',
     `
 <section id="open"><h1>Open Automagik on this computer</h1><p id="lede">Automagik connects to <strong id="host"></strong>. It asks you first, then you sign in here with Face ID, Touch ID, your fingerprint or a code on WhatsApp.</p><a class="btn primary" id="openApp" href="#">Open in Automagik</a><button id="copy" hidden>Copy the app link</button>
-<p style="margin-top:18px" class="muted">No app yet? <a href="${GET_APP}">Download Automagik for Mac or Linux</a>, or run:</p><code class="cmd">npx @automagik/omni desktop</code></section>`,
+<p style="margin-top:18px" class="muted">No app yet? <a href="${GET_APP}">Download Automagik for Mac or Linux</a>, or run:</p><code class="cmd">curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli &amp;&amp; PATH="$HOME/.bun/bin:$PATH" omni desktop</code></section>`,
     `
 const grant = ${grant};
 const link = appLink() + (grant ? '&grant=' + encodeURIComponent(grant) : '');

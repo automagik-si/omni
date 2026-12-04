@@ -22,6 +22,7 @@ import slackPlugin from '@omni/channel-slack';
 import telegramPlugin from '@omni/channel-telegram';
 import whatsappPlugin from '@omni/channel-whatsapp';
 import whatsappBusinessPlugin from '@omni/channel-whatsapp-business';
+import zenviaPlugin from '@omni/channel-zenvia';
 
 // Pre-register all bundled channel plugins
 // Type assertion needed: channel plugins implement ChannelPlugin but
@@ -36,6 +37,7 @@ for (const plugin of [
   hermesPlugin,
   ascPlugin,
   ascFlowPlugin,
+  zenviaPlugin,
   harnessPlugin,
 ] as ChannelPlugin[]) {
   channelRegistry.register(plugin);
@@ -52,5 +54,7 @@ if (process.env.A2A_ENABLED === 'true') {
 }
 
 // Start the API server — must be a dynamic import to guarantee
-// registration happens before the server reads the registry
-await import('@omni/api');
+// registration happens before the server reads the registry. Importing
+// @omni/api has no startup side effect, so the boot is an explicit call.
+const { startApiServer } = await import('@omni/api');
+await startApiServer();

@@ -79,6 +79,24 @@ test('a token channel is created with its token; a missing token is refused befo
   await assert.rejects(run('omni-channel-create', { type: 'slack', name: 'Slack', token: 'xoxb-1234567890' }), { code: 'bot/invalid' })
 })
 
+test('create redacts every occurrence of the submitted token from API errors before returning to the page', async () => {
+  const token = `824600000:${'a'.repeat(35)}`
+  const { run } = host({ 'POST /instances': () => [500, { error: { message: `Refused ${token}; retry ${token}` } }] })
+  await assert.rejects(run('omni-channel-create', { type: 'telegram', name: 'Helper', token: ` ${token} ` }), error => {
+    assert.equal(error.code, 'bot/refused')
+    assert.equal(error.message, 'Refused [REDACTED]; retry [REDACTED]')
+    assert.equal(String(error.stack).includes(token), false)
+    assert.equal(error.cause, undefined)
+    return true
+  })
+})
+
+test('create never echoes the token even when Omni puts it in receipt text', async () => {
+  const token = `824600000:${'b'.repeat(35)}`
+  const { run } = host({ 'POST /instances': () => [201, { data: { id: CHANNEL, channel: 'telegram', name: token, token } }] })
+  assert.deepEqual(await run('omni-channel-create', { type: 'telegram', name: 'Helper', token }), { id: CHANNEL, type: 'telegram', name: '[REDACTED]' })
+})
+
 test('cancelling deletes only a channel this flow created and that has not connected', async () => {
   const { run, calls } = host({ 'POST /instances': created, [`DELETE /instances/${CHANNEL}`]: () => [200, { success: true }] })
   const other = '99999999-2222-4333-8444-555555555555'
@@ -135,7 +153,8 @@ test('a reply goes to the chat\'s own instance and address; refusals say why', a
     [`GET /chats/${CHAT}`]: () => [200, { data: { id: CHAT, instanceId: CHANNEL, externalId: '5511988887777@s.whatsapp.net' } }],
     'POST /messages/send': () => [200, { data: { messageId: 'x' } }],
   })
-  assert.deepEqual(await run('omni-send', { chatId: CHAT, text: 'Oi!' }), { sent: true })
+  // The channel's id for the message comes back: the chat page knows Omni's row for it by it (#1773).
+  assert.deepEqual(await run('omni-send', { chatId: CHAT, text: 'Oi!' }), { sent: true, messageId: 'x' })
   assert.deepEqual(calls[1].body, { instanceId: CHANNEL, to: '5511988887777@s.whatsapp.net', text: 'Oi!' })
   await assert.rejects(run('omni-send', { chatId: CHAT, text: '   ' }), { code: 'bot/invalid' })
 
@@ -150,18 +169,28 @@ test('a reply goes to the chat\'s own instance and address; refusals say why', a
 test('settings whitelist reads and PATCH only validated dirty fields on the same id', async () => {
   const { run, calls } = host({
     [`GET /instances/${CHANNEL}`]: () => [200, { data: { id: CHANNEL, name: 'Existing', channel: 'whatsapp-business', processAudio: false, metaAppId: '12345678', agentId: null, agentProviderId: null, metaAccessToken: 'must-not-return', unknown: 'ignored' } }],
+    // The channel's own agent is empty; a route assigns one of its chats an agent, so the
+    // page can say who answers instead of "No agent".
+    [`GET /instances/${CHANNEL}/routes`]: () => [200, { items: [{ id: CHAT, scope: 'chat', chatId: CHAT, agentId: CHAT, isActive: true }] }],
     [`PATCH /instances/${CHANNEL}`]: () => [200, { data: { metaAccessToken: 'must-not-return' } }],
     'GET /agents?limit=200': () => [200, { items: [{ id: CHAT, name: 'Helper', apiKey: 'must-not-return' }] }],
   })
-  assert.deepEqual(await run('omni-channel-settings', { id: CHANNEL }), { settings: { processAudio: false, metaAppId: '12345678', agentId: null, agentProviderId: null } })
+  assert.deepEqual(await run('omni-channel-settings', { id: CHANNEL }), {
+    settings: { processAudio: false, metaAppId: '12345678', agentId: null, agentProviderId: null },
+    answerers: { source: 'route', agents: [{ id: CHAT, name: 'Helper' }] },
+  })
   const patch = { processAudio: false, inboundMaxAgeMinutes: 0, triggerReactions: [], sessionReset: null, agentId: CHAT }
   assert.deepEqual(await run('omni-channel-settings-save', { id: CHANNEL, patch }), { ok: true })
-  assert.deepEqual(calls[1], { method: 'PATCH', path: `/instances/${CHANNEL}`, body: patch, key: KEY })
+  assert.deepEqual(calls.find(call => call.method === 'PATCH'), { method: 'PATCH', path: `/instances/${CHANNEL}`, body: patch, key: KEY })
   assert.deepEqual(await run('omni-channel-agents'), { items: [{ id: CHAT, name: 'Helper' }] })
   for (const patch of [{ surprise: 1 }, { agentProviderId: CHAT }, { metaAccessToken: 'secret' }, { processAudio: null }, { agentId: 'wrong' }]) {
     await assert.rejects(run('omni-channel-settings-save', { id: CHANNEL, patch }), { code: 'bot/invalid' })
   }
-  assert.equal(calls.length, 3)
+  // One read of each: the channel, its routes and the agents, then the patch and the agents again.
+  assert.deepEqual(calls.map(call => `${call.method} ${call.path}`), [
+    `GET /instances/${CHANNEL}`, `GET /instances/${CHANNEL}/routes`, 'GET /agents?limit=200',
+    `PATCH /instances/${CHANNEL}`, 'GET /agents?limit=200',
+  ])
 })
 
 test('Business repair uses the existing id without creating or deleting even on failure', async () => {
@@ -199,4 +228,67 @@ test('nothing the page gets back carries the key', async () => {
   ]
   assert.equal(JSON.stringify(replies).includes(KEY), false)
   assert.equal(JSON.stringify(replies).includes('omni_sk_'), false)
+})
+
+// -------------------------------------------------------------------------
+// Kapso (#1676): Omni makes the Kapso calls; the host only relays the page's clicks.
+
+const KAPSO_KEY = 'fixture-kapso-project-key'
+const PNID = '106540352242922'
+const KAPSO_NUMBERS = { data: { items: [{ phoneNumberId: PNID, wabaId: '102290129340398', displayPhoneNumber: '+1 555-000-0000', name: 'Fixture Store' }], webhookUrl: 'https://omni.example.com/api/v2/channels/whatsapp-business/webhook' } }
+
+test('Kapso numbers: the list, whether Omni has a public address, and when a key is still needed', async () => {
+  const listed = host({ 'GET /channels/whatsapp-business/kapso/numbers': () => [200, KAPSO_NUMBERS] })
+  assert.deepEqual(await listed.run('omni-kapso-numbers'), { configured: true, numbers: KAPSO_NUMBERS.data.items, publicAddress: true })
+  const noAddress = host({ 'GET /channels/whatsapp-business/kapso/numbers': () => [200, { data: { items: [], webhookUrl: null } }] })
+  assert.equal((await noAddress.run('omni-kapso-numbers')).publicAddress, false)
+  const noKey = host({ 'GET /channels/whatsapp-business/kapso/numbers': () => [409, { error: { code: 'KAPSO_NOT_CONFIGURED', message: 'no key' } }] })
+  assert.deepEqual(await noKey.run('omni-kapso-numbers'), { configured: false })
+  const badKey = host({ 'GET /channels/whatsapp-business/kapso/numbers': () => [502, { error: { code: 'KAPSO_KEY_REFUSED', message: 'Kapso refused to list its numbers: Invalid API key.' } }] })
+  assert.deepEqual(await badKey.run('omni-kapso-numbers'), { configured: false, message: 'Kapso refused to list its numbers: Invalid API key.' })
+  const multi = host({ 'GET /channels/whatsapp-business/kapso/numbers': () => [409, { error: { code: 'KAPSO_NOT_AVAILABLE', message: 'Connecting through Kapso is not available with multitenancy.' } }] })
+  await assert.rejects(multi.run('omni-kapso-numbers'), { message: 'Connecting through Kapso is not available with multitenancy.' })
+  await assert.rejects(host({}).run('omni-kapso-numbers'), { message: "This Omni can't connect through Kapso yet. Update Omni first." })
+})
+
+test('the Kapso key goes to Omni once and is never returned', async () => {
+  const { run, calls } = host({ 'PUT /channels/whatsapp-business/kapso/key': () => [200, { data: { saved: true } }] })
+  const reply = await run('omni-kapso-key', { apiKey: KAPSO_KEY })
+  assert.deepEqual(reply, { saved: true })
+  assert.deepEqual(calls, [{ method: 'PUT', path: '/channels/whatsapp-business/kapso/key', body: { apiKey: KAPSO_KEY }, key: KEY }])
+  const refusedKey = host({ 'PUT /channels/whatsapp-business/kapso/key': () => [502, { error: { code: 'KAPSO_KEY_REFUSED', message: 'Kapso refused to list its numbers: Invalid API key.' } }] })
+  await assert.rejects(refusedKey.run('omni-kapso-key', { apiKey: KAPSO_KEY }), error => error.message === 'Kapso refused to list its numbers: Invalid API key.' && !error.message.includes(KAPSO_KEY))
+  await assert.rejects(run('omni-kapso-key', { apiKey: 'short' }), { code: 'bot/invalid' })
+})
+
+test('a Kapso setup link is made by Omni and only an https link is opened', async () => {
+  const link = { url: 'https://app.kapso.ai/whatsapp/setup/abc', expiresAt: '2026-12-12T00:00:00Z' }
+  assert.deepEqual(await host({ 'POST /channels/whatsapp-business/kapso/setup-link': () => [200, { data: link }] }).run('omni-kapso-setup-link'), link)
+  const plain = host({ 'POST /channels/whatsapp-business/kapso/setup-link': () => [200, { data: { url: 'http://app.kapso.ai/x', expiresAt: null } }] })
+  await assert.rejects(plain.run('omni-kapso-setup-link'), { message: 'Omni sent a setup link that is not https' })
+})
+
+test('connecting a Kapso number creates the channel, connects it, and removes it again when Omni refuses', async () => {
+  const ok = host({
+    'POST /instances': created,
+    [`POST /instances/${CHANNEL}/whatsapp-business/kapso/connect`]: () => [200, { data: { instanceId: CHANNEL, status: 'connected', displayPhoneNumber: '+1 555-000-0000', qualityRating: 'GREEN', webhookUrl: 'https://omni.example.com/x' } }],
+  })
+  assert.deepEqual(await ok.run('omni-kapso-connect', { name: 'WhatsApp Business', phoneNumberId: PNID }), { id: CHANNEL, type: 'whatsapp-business', name: 'WhatsApp Business', detail: '+1 555-000-0000' })
+  assert.deepEqual(ok.calls.map(call => `${call.method} ${call.path}`), ['POST /instances', `POST /instances/${CHANNEL}/whatsapp-business/kapso/connect`])
+  assert.deepEqual(ok.calls[1].body, { phoneNumberId: PNID })
+
+  const refusedConnect = host({
+    'POST /instances': created,
+    [`POST /instances/${CHANNEL}/whatsapp-business/kapso/connect`]: () => [502, { error: { code: 'KAPSO_ERROR', message: 'Kapso refused to create the number webhook: Url is not reachable.' } }],
+    [`DELETE /instances/${CHANNEL}`]: () => [200, { success: true }],
+  })
+  await assert.rejects(refusedConnect.run('omni-kapso-connect', { name: 'WhatsApp Business', phoneNumberId: PNID }), { message: 'Kapso refused to create the number webhook: Url is not reachable.' })
+  assert.equal(refusedConnect.calls.at(-1).method, 'DELETE')
+})
+
+test('the Kapso test message goes only to the typed number, through Omni', async () => {
+  const { run, calls } = host({ 'POST /messages/send': () => [200, { data: { id: 'm1' } }] })
+  assert.deepEqual(await run('omni-kapso-test', { id: CHANNEL, phone: '+1 (555) 000-0001' }), { sent: true })
+  assert.deepEqual(calls[0].body, { instanceId: CHANNEL, to: '+15550000001', text: 'Omni test message: this WhatsApp Business number is connected.' })
+  await assert.rejects(run('omni-kapso-test', { id: CHANNEL, phone: '12' }), { code: 'bot/invalid' })
 })

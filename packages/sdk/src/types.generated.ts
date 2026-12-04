@@ -409,7 +409,7 @@ export interface paths {
         };
         /**
          * Internal health check
-         * @description Detailed health information for internal monitoring. Only accessible from localhost.
+         * @description Detailed process diagnostics for internal monitoring. Requires a direct loopback peer (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`, matched on the parsed address in any textual form, e.g. `::ffff:127.0.0.1`, `::ffff:7f00:1`, `0:0:0:0:0:ffff:7f00:1`) and rejects any request carrying proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`), even from a loopback peer.
          */
         get: operations["getInternalHealth"];
         put?: never;
@@ -1025,7 +1025,7 @@ export interface paths {
         };
         /**
          * List contacts
-         * @description List contacts for an instance. For Discord, requires guildId query parameter.
+         * @description List contacts for an instance. For Discord, requires guildId query parameter and pages the guild on the provider (ascending user id), so guilds larger than 1,000 members are fully reachable. Pass `meta.cursor` back unchanged to get the next page: a cursor is served from the source that issued it (plugin, Discord guild, or stored identities) and is bound to that source and guild. Keep `limit`, `search` and `excludeGroups` unchanged while following a cursor; changing them mid-walk can shift or repeat items.
          */
         get: operations["listInstanceContacts"];
         put?: never;
@@ -1110,7 +1110,7 @@ export interface paths {
                                 chatId: string;
                                 /** @description Platform-native message id */
                                 externalId: string;
-                                /** @description Where it came from (platform, api, agent, …) */
+                                /** @description Where it came from: realtime, api, or history (sync, import) */
                                 source: string;
                                 /** @description text, audio, image, video, document, sticker, … */
                                 messageType: string;
@@ -1410,6 +1410,257 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/chats/{id}/backfill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Queue a chat backfill */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** Format: date-time */
+                        from: string;
+                        /** Format: date-time */
+                        to: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Queued */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** Format: uuid */
+                            jobId: string;
+                        };
+                    };
+                };
+                /** @description Chat not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                /**
+                                 * @description Error code
+                                 * @example NOT_FOUND
+                                 */
+                                code: string;
+                                /** @description Human-readable error message */
+                                message: string;
+                                /** @description Additional error details */
+                                details?: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/chats/{id}/backfill/{jobId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read chat backfill progress */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    jobId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Job progress and coverage */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: {
+                                /** Format: uuid */
+                                id: string;
+                                /** Format: uuid */
+                                chatId: string;
+                                /** @enum {string} */
+                                state: "queued" | "fetching" | "done" | "phone-did-not-answer" | "cancelled" | "failed";
+                                fetched: number;
+                                stored: number;
+                                duplicates: number;
+                                mediaDownloaded: number;
+                                mediaMissing: number;
+                                reactionsApplied: number;
+                                editsApplied: number;
+                                deletionsApplied: number;
+                                unmatched: number;
+                                oldestReached: string | null;
+                                outcome?: string;
+                                coverage: {
+                                    oldest: string | null;
+                                    newest: string | null;
+                                    count: number;
+                                    countInWindow: number;
+                                    deletedCount: number;
+                                    mediaMissing: number;
+                                    lastInbound: string | null;
+                                    lastOutbound: string | null;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Chat not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                /**
+                                 * @description Error code
+                                 * @example NOT_FOUND
+                                 */
+                                code: string;
+                                /** @description Human-readable error message */
+                                message: string;
+                                /** @description Additional error details */
+                                details?: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/chats/{id}/backfill/{jobId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a chat backfill */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    jobId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Cancelled job */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: {
+                                /** Format: uuid */
+                                id: string;
+                                /** Format: uuid */
+                                chatId: string;
+                                /** @enum {string} */
+                                state: "queued" | "fetching" | "done" | "phone-did-not-answer" | "cancelled" | "failed";
+                                fetched: number;
+                                stored: number;
+                                duplicates: number;
+                                mediaDownloaded: number;
+                                mediaMissing: number;
+                                reactionsApplied: number;
+                                editsApplied: number;
+                                deletionsApplied: number;
+                                unmatched: number;
+                                oldestReached: string | null;
+                                outcome?: string;
+                                coverage: {
+                                    oldest: string | null;
+                                    newest: string | null;
+                                    count: number;
+                                    countInWindow: number;
+                                    deletedCount: number;
+                                    mediaMissing: number;
+                                    lastInbound: string | null;
+                                    lastOutbound: string | null;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Chat not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                /**
+                                 * @description Error code
+                                 * @example NOT_FOUND
+                                 */
+                                code: string;
+                                /** @description Human-readable error message */
+                                message: string;
+                                /** @description Additional error details */
+                                details?: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/chats": {
         parameters: {
             query?: never;
@@ -1528,7 +1779,7 @@ export interface paths {
                         /** @enum {string} */
                         chatType: "dm" | "group" | "channel" | "thread" | "forum" | "voice" | "broadcast" | "community" | "announcement" | "stage";
                         /** @enum {string} */
-                        channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+                        channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
                         name?: string;
                         description?: string;
                         /** Format: uri */
@@ -1909,7 +2160,7 @@ export interface paths {
         };
         /**
          * List the messages of a chat
-         * @description Newest first, up to limit; before/after bound the time window and mediaOnly keeps media messages.
+         * @description Newest first, up to limit; before/after bound the time window (both inclusive) and mediaOnly keeps media messages. Pass meta.cursor back as cursor for the next page: it continues after the last item, so messages sharing one time are never repeated or skipped. Deleted messages are left out unless includeDeleted=true.
          */
         get: {
             parameters: {
@@ -1918,6 +2169,10 @@ export interface paths {
                     before?: string;
                     after?: string;
                     mediaOnly?: string;
+                    /** @description true also lists deleted messages, with their deletedAt and status */
+                    includeDeleted?: string;
+                    /** @description meta.cursor from the previous page: continues after its last item */
+                    cursor?: string;
                 };
                 header?: never;
                 path: {
@@ -1927,16 +2182,208 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Messages */
+                /** @description A page of messages */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
                         "application/json": {
+                            /** @description Newest first */
                             items: {
-                                [key: string]: unknown;
+                                /**
+                                 * Format: uuid
+                                 * @description Message UUID
+                                 */
+                                id: string;
+                                /**
+                                 * Format: uuid
+                                 * @description Chat the message belongs to
+                                 */
+                                chatId: string;
+                                /** @description Platform-native message id */
+                                externalId: string;
+                                /** @description Where it came from: realtime, api, or history (sync, import) */
+                                source: string;
+                                /** @description text, audio, image, video, document, sticker, … */
+                                messageType: string;
+                                status: string | null;
+                                /** @description Sent by the instance owner */
+                                isFromMe: boolean;
+                                senderDisplayName: string | null;
+                                /** Format: uuid */
+                                senderPersonId: string | null;
+                                textContent: string | null;
+                                /** @description Transcript of a voice note */
+                                transcription: string | null;
+                                hasMedia: boolean;
+                                /** @description ISO time the platform reports */
+                                platformTimestamp: string | null;
+                                createdAt: string;
+                                senderPlatformUserId?: string | null;
+                                /**
+                                 * Format: uuid
+                                 * @description Set when an agent sent it
+                                 */
+                                senderAgentId?: string | null;
+                                mediaMimeType?: string | null;
+                                /** @description Description of an image */
+                                imageDescription?: string | null;
+                                /** @description Description of a video */
+                                videoDescription?: string | null;
+                                /** @description Text read from a document */
+                                documentExtraction?: string | null;
+                                reactions?: {
+                                    emoji: string;
+                                    platformUserId: string;
+                                    personId?: string;
+                                    displayName?: string;
+                                    /** @description ISO time of the reaction */
+                                    at: string;
+                                }[] | null;
+                                /** @description Reactions per emoji */
+                                reactionCounts?: {
+                                    [key: string]: number;
+                                } | null;
+                                editCount?: number;
+                                /** @description ISO time of the last edit */
+                                editedAt?: string | null;
+                                /** @description ISO time it was deleted; listed only with includeDeleted=true */
+                                deletedAt?: string | null;
                             }[];
+                            meta: {
+                                hasMore: boolean;
+                                /** @description Pass as cursor for the next page; null on the last page */
+                                cursor: string | null;
+                            };
+                        };
+                    };
+                };
+                /** @description Invalid query, or a cursor this route did not issue */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                /**
+                                 * @description Error code
+                                 * @example NOT_FOUND
+                                 */
+                                code: string;
+                                /** @description Human-readable error message */
+                                message: string;
+                                /** @description Additional error details */
+                                details?: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description Chat not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                /**
+                                 * @description Error code
+                                 * @example NOT_FOUND
+                                 */
+                                code: string;
+                                /** @description Human-readable error message */
+                                message: string;
+                                /** @description Additional error details */
+                                details?: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/chats/{id}/coverage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What Omni holds for a chat
+         * @description Oldest and newest platform times, counts, media still missing a stored file, and the newest message each way. Uses the same rows as GET /chats/{id}/messages, so count is what paging the whole chat returns. Read-only.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    from?: string;
+                    to?: string;
+                    /** @description true also lists deleted messages, with their deletedAt and status */
+                    includeDeleted?: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The coverage */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: {
+                                /** @description ISO platform time of the oldest stored message */
+                                oldest: string | null;
+                                /** @description ISO platform time of the newest stored message */
+                                newest: string | null;
+                                /** @description Stored messages, as paging the whole chat returns them */
+                                count: number;
+                                /** @description Those between from and to, both inclusive */
+                                countInWindow: number;
+                                /** @description Media messages with no stored file */
+                                mediaMissing: number;
+                                /** @description Deleted messages, counted whatever includeDeleted says */
+                                deletedCount: number;
+                                /** @description ISO platform time of the newest message not sent from the account */
+                                lastInbound: string | null;
+                                /** @description ISO platform time of the newest message sent from the account */
+                                lastOutbound: string | null;
+                            };
+                        };
+                    };
+                };
+                /** @description Invalid query */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: {
+                                /**
+                                 * @description Error code
+                                 * @example NOT_FOUND
+                                 */
+                                code: string;
+                                /** @description Human-readable error message */
+                                message: string;
+                                /** @description Additional error details */
+                                details?: unknown;
+                            };
                         };
                     };
                 };
@@ -2374,7 +2821,7 @@ export interface paths {
                                 chatId: string;
                                 /** @description Platform-native message id */
                                 externalId: string;
-                                /** @description Where it came from (platform, api, agent, …) */
+                                /** @description Where it came from: realtime, api, or history (sync, import) */
                                 source: string;
                                 /** @description text, audio, image, video, document, sticker, … */
                                 messageType: string;
@@ -2465,7 +2912,7 @@ export interface paths {
                                 chatId: string;
                                 /** @description Platform-native message id */
                                 externalId: string;
-                                /** @description Where it came from (platform, api, agent, …) */
+                                /** @description Where it came from: realtime, api, or history (sync, import) */
                                 source: string;
                                 /** @description text, audio, image, video, document, sticker, … */
                                 messageType: string;
@@ -3031,8 +3478,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Mint a chat key
-         * @description Mint a `cs` key locked to one chat (its UUID and JID), its instance and its recipient, with the caller's expiry. The caller must be a root key: no parent, no chat, instance or recipient lock, no tenant credential, holding chats:keys, chats:read and messages:send. A second mint for the same chat revokes the caller's previous key for it. A caller may hold 500 live chat keys.
+         * Mint a key for an explicit chat set
+         * @description Mint a `cs` key locked to one chat or an explicit set, retaining each instance/recipient pair, with the caller's expiry. The caller must be a root key: no parent, no chat, instance or recipient lock, no tenant credential, holding chats:keys, chats:read and messages:send. A second mint for the overlapping chat revokes the caller's previous key for it. A caller may hold 500 live chat keys.
          */
         post: operations["mintChildKey"];
         delete?: never;
@@ -3225,6 +3672,26 @@ export interface paths {
          * @description Effective paired-agent consumer flag and OFF reason. Needs system:read.
          */
         get: operations["getPairedAgentsStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/system/two-responders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Instances two responders may answer
+         * @description Read-only. Lists each instance the caller key may see where an active instance agent is set (so Omni answers its trigger messages) and at least one active durable consumer receives those messages and has a reader that may send on the instance, so an attached app may answer the same person again. Writes nothing. Needs system:read.
+         */
+        get: operations["getTwoResponders"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3713,6 +4180,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/channels/zenvia/{instanceId}/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Zenvia subscription webhook (public)
+         * @description Receives the events of a Zenvia subscription for one instance. Unauthenticated by contract: Zenvia signs nothing, so authenticity rests on the unguessable instance id in the path plus the instance webhookVerifyToken, which the subscription echoes as the fixed x-webhook-token header and the plugin requires on every request. Where Zenvia takes only a URL (the sandbox webhook), the token may come as the token query parameter instead; the header wins when both are present. MESSAGE events with direction IN become message.received and MESSAGE_STATUS events become delivered, read or failed. CONVERSATION_STATUS events of the instance sender become chat.human_takeover when a user is assigned (distributed, claimed or transferred to a user) and chat.human_released when the conversation is closed. Every other event is acknowledged with 200 and ignored.
+         */
+        post: operations["receiveZenviaWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/connectors": {
         parameters: {
             query?: never;
@@ -4058,6 +4545,26 @@ export interface paths {
         get: operations["streamEventConsumer"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/events/consumers/{name}/seek": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Seek a durable consumer cursor backward or forward (audited)
+         * @description Exactly one target is required. Sequence positions must be within the tenant journal oldest row and head. A time must be within the journal timestamp range and resolves to the lowest journal_seq whose receivedAt is at or after that time, positioning just before it so that row is delivered. Publisher timestamps can arrive out of order, so later journal rows stamped before the target may also replay; matching rows are never skipped. Uses the same authorization as ack, including full-access keys, and preserves all read filters. Refused while any shared lease is outstanding, even expired leases awaiting redelivery. Writes a config audit entry and publishes custom.consumer.sought with from, to, by and when. Pause followers and finish outstanding fan-out acks before seeking.
+         */
+        post: operations["seekEventConsumer"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4826,6 +5333,126 @@ export interface paths {
          * @description Generates a 2048-bit RSA keypair, registers the public key with Meta (whatsapp_business_encryption) and stores the private key sealed. Calling again rotates the key.
          */
         post: operations["registerWhatsappFlowKeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/channels/whatsapp-business/kapso/key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save this Omni's Kapso project key
+         * @description Checks the key against Kapso, then stores it as the sealed install-wide setting kapso.api_key. Write-only: no route returns it. Refused while multitenancy is on.
+         */
+        put: operations["saveKapsoKey"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/channels/whatsapp-business/kapso/setup-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a Kapso setup link
+         * @description A Kapso-hosted page where the person connects their WhatsApp Business number (coexistence: the Business app keeps working; no number is provisioned). Made for this Omni's Kapso customer, created and remembered on first use. Kapso revokes the previous link.
+         */
+        post: operations["createKapsoSetupLink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/channels/whatsapp-business/kapso/numbers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the Kapso project's WhatsApp numbers
+         * @description Numbers with a WhatsApp Business Account, most recent first, and the webhook address Omni would give Kapso (null when Omni has no public https address, so a connect would be refused).
+         */
+        get: operations["listKapsoNumbers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/instances/{id}/whatsapp-business/kapso/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Connect a WhatsApp Business number through Kapso
+         * @description Points the number's Kapso Meta-forwarding webhook at this Omni with a secret Omni generates (updating the number's existing one), then connects the instance through Kapso's Meta-compatible API with the project key (authMode x-api-key, signatureMode x-webhook-signature).
+         */
+        post: operations["connectWhatsAppBusinessKapso"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/instances/{id}/whatsapp-business/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Connect a WhatsApp Business number
+         * @description Stores the Meta details on the instance, probes the number and starts the channel. Optional provider fields connect through a Meta-compatible provider such as Kapso instead of Meta's Graph API.
+         */
+        post: operations["connectWhatsAppBusiness"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/instances/{id}/whatsapp-business/connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the WhatsApp Business connection
+         * @description The stored Meta and provider settings. Never returns the access token or the webhook secret.
+         */
+        get: operations["getWhatsAppBusinessConnection"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5895,7 +6522,7 @@ export interface components {
              * @description Channel type
              * @enum {string}
              */
-            channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+            channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
             /** @description Whether instance is active */
             isActive: boolean;
             /** @description Whether this is the default instance for channel */
@@ -5904,6 +6531,18 @@ export interface components {
             profileName: string | null;
             /** @description Profile picture URL */
             profilePicUrl: string | null;
+            /** @description WhatsApp Business: Meta-compatible provider API base; null for Meta direct */
+            metaApiBaseUrl?: string | null;
+            /**
+             * @description WhatsApp Business: how the access token is sent (null = bearer)
+             * @enum {string|null}
+             */
+            metaAuthMode?: "bearer" | "x-api-key" | null;
+            /**
+             * @description WhatsApp Business: webhook signature check (null = x-hub-signature-256)
+             * @enum {string|null}
+             */
+            metaSignatureMode?: "x-hub-signature-256" | "x-webhook-signature" | null;
             /** @description Owner identifier */
             ownerIdentifier: string | null;
             /**
@@ -5970,6 +6609,37 @@ export interface components {
                     from?: string;
                 }[];
             } | null;
+            /** @description Sender registered at Zenvia (the WhatsApp number). Read by the plugin at connect: restart the instance after changing it */
+            zenviaSenderId?: string | null;
+            /**
+             * @description Zenvia solution a handoff routes the conversation to (conversation.solution). Read by the plugin at connect: restart the instance after changing it
+             * @enum {string|null}
+             */
+            zenviaHandoffSolution?: "conversion" | "zenvia_chat" | "nlu" | null;
+            /** @description Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it */
+            zenviaHandoffGroupId?: string | null;
+            /** @description Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it */
+            zenviaHandoffUserId?: string | null;
+            /** @description Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it */
+            zenviaHandoffRouting?: {
+                /** @description Key of handoffFields whose value picks the handoff group */
+                field: string;
+                /** @description Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match */
+                groups: {
+                    [key: string]: string;
+                };
+            } | null;
+            /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
+            zenviaConnectorSlug?: string | null;
+            /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
+            zenviaConnectorIntegrationId?: string | null;
+            /**
+             * @description Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it
+             * @enum {string|null}
+             */
+            zenviaConnectorEnv?: "homol" | "prod" | null;
+            /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
+            zenviaConnectorReopenExpirationMinutes?: number | null;
             /**
              * Format: date-time
              * @description Creation timestamp
@@ -5988,7 +6658,7 @@ export interface components {
              * @description Channel type
              * @enum {string}
              */
-            channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+            channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
             /**
              * Format: uuid
              * @description Agent UUID (agents table)
@@ -6185,6 +6855,47 @@ export interface components {
                     escalationWindowMs?: number | null;
                 };
             } | null;
+            /** @description Zenvia API token (X-API-TOKEN header). Sealed at rest and write-only: never returned */
+            zenviaApiToken?: string | null;
+            /** @description Sender registered at Zenvia (the WhatsApp number). Read by the plugin at connect: restart the instance after changing it */
+            zenviaSenderId?: string | null;
+            /**
+             * @description Zenvia solution a handoff routes the conversation to (conversation.solution). Read by the plugin at connect: restart the instance after changing it
+             * @enum {string|null}
+             */
+            zenviaHandoffSolution?: "conversion" | "zenvia_chat" | "nlu" | null;
+            /** @description Zenvia Sales API key, not the same token as zenviaApiToken. With it a handoff transfers through the Sales API; without it, through the Conversations API with zenviaApiToken. Sealed at rest and write-only: never returned */
+            zenviaSalesApiKey?: string | null;
+            /** @description Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it */
+            zenviaHandoffGroupId?: string | null;
+            /** @description Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it */
+            zenviaHandoffUserId?: string | null;
+            /** @description Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it */
+            zenviaHandoffRouting?: {
+                /** @description Key of handoffFields whose value picks the handoff group */
+                field: string;
+                /** @description Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match */
+                groups: {
+                    [key: string]: string;
+                };
+            } | null;
+            /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
+            zenviaConnectorSlug?: string | null;
+            /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
+            zenviaConnectorIntegrationId?: string | null;
+            /** @description Access token of the Zenvia NLU live chat integration, carried as the access_token claim of every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+            zenviaConnectorAccessToken?: string | null;
+            /** @description Access key of the Zenvia NLU live chat integration, the HS256 key that signs and verifies every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+            zenviaConnectorAccessKey?: string | null;
+            /**
+             * @description Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it
+             * @enum {string|null}
+             */
+            zenviaConnectorEnv?: "homol" | "prod" | null;
+            /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
+            zenviaConnectorReopenExpirationMinutes?: number | null;
+            /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
+            webhookVerifyToken?: string | null;
         };
         InstanceStatus: {
             /**
@@ -6240,6 +6951,47 @@ export interface components {
             token?: string;
             /** @description Force new QR code for WhatsApp */
             forceNewQr?: boolean;
+            /** @description Zenvia API token (X-API-TOKEN header). Sealed at rest and write-only: never returned */
+            zenviaApiToken?: string;
+            /** @description Sender registered at Zenvia (the WhatsApp number). Read by the plugin at connect: restart the instance after changing it */
+            zenviaSenderId?: string;
+            /**
+             * @description Zenvia solution a handoff routes the conversation to (conversation.solution). Read by the plugin at connect: restart the instance after changing it
+             * @enum {string}
+             */
+            zenviaHandoffSolution?: "conversion" | "zenvia_chat" | "nlu";
+            /** @description Zenvia Sales API key, not the same token as zenviaApiToken. With it a handoff transfers through the Sales API; without it, through the Conversations API with zenviaApiToken. Sealed at rest and write-only: never returned */
+            zenviaSalesApiKey?: string;
+            /** @description Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it */
+            zenviaHandoffGroupId?: string;
+            /** @description Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it */
+            zenviaHandoffUserId?: string;
+            /** @description Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it */
+            zenviaHandoffRouting?: {
+                /** @description Key of handoffFields whose value picks the handoff group */
+                field: string;
+                /** @description Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match */
+                groups: {
+                    [key: string]: string;
+                };
+            };
+            /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
+            zenviaConnectorSlug?: string;
+            /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
+            zenviaConnectorIntegrationId?: string;
+            /** @description Access token of the Zenvia NLU live chat integration, carried as the access_token claim of every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+            zenviaConnectorAccessToken?: string;
+            /** @description Access key of the Zenvia NLU live chat integration, the HS256 key that signs and verifies every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+            zenviaConnectorAccessKey?: string;
+            /**
+             * @description Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it
+             * @enum {string}
+             */
+            zenviaConnectorEnv?: "homol" | "prod";
+            /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
+            zenviaConnectorReopenExpirationMinutes?: number;
+            /** @description Zenvia only. Replaces the stored webhook verify token and is persisted on a successful connect, so it can be rotated; omit it to keep the stored one. Sealed at rest and write-only: never returned. Ignored for other channels */
+            webhookVerifyToken?: string;
         };
         ConnectResponse: {
             /**
@@ -6257,7 +7009,7 @@ export interface components {
              * @description Channel type ID
              * @enum {string}
              */
-            id: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+            id: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
             /** @description Human-readable channel name */
             name: string;
             /** @description Plugin version */
@@ -6805,6 +7557,85 @@ export interface components {
             /** Format: uuid */
             personId: string | null;
         };
+        ChatMessage: {
+            /**
+             * Format: uuid
+             * @description Message UUID
+             */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Chat the message belongs to
+             */
+            chatId: string;
+            /** @description Platform-native message id */
+            externalId: string;
+            /** @description Where it came from: realtime, api, or history (sync, import) */
+            source: string;
+            /** @description text, audio, image, video, document, sticker, … */
+            messageType: string;
+            status: string | null;
+            /** @description Sent by the instance owner */
+            isFromMe: boolean;
+            senderDisplayName: string | null;
+            /** Format: uuid */
+            senderPersonId: string | null;
+            textContent: string | null;
+            /** @description Transcript of a voice note */
+            transcription: string | null;
+            hasMedia: boolean;
+            /** @description ISO time the platform reports */
+            platformTimestamp: string | null;
+            createdAt: string;
+            senderPlatformUserId?: string | null;
+            /**
+             * Format: uuid
+             * @description Set when an agent sent it
+             */
+            senderAgentId?: string | null;
+            mediaMimeType?: string | null;
+            /** @description Description of an image */
+            imageDescription?: string | null;
+            /** @description Description of a video */
+            videoDescription?: string | null;
+            /** @description Text read from a document */
+            documentExtraction?: string | null;
+            reactions?: {
+                emoji: string;
+                platformUserId: string;
+                personId?: string;
+                displayName?: string;
+                /** @description ISO time of the reaction */
+                at: string;
+            }[] | null;
+            /** @description Reactions per emoji */
+            reactionCounts?: {
+                [key: string]: number;
+            } | null;
+            editCount?: number;
+            /** @description ISO time of the last edit */
+            editedAt?: string | null;
+            /** @description ISO time it was deleted; listed only with includeDeleted=true */
+            deletedAt?: string | null;
+        };
+        ChatCoverage: {
+            /** @description ISO platform time of the oldest stored message */
+            oldest: string | null;
+            /** @description ISO platform time of the newest stored message */
+            newest: string | null;
+            /** @description Stored messages, as paging the whole chat returns them */
+            count: number;
+            /** @description Those between from and to, both inclusive */
+            countInWindow: number;
+            /** @description Media messages with no stored file */
+            mediaMissing: number;
+            /** @description Deleted messages, counted whatever includeDeleted says */
+            deletedCount: number;
+            /** @description ISO platform time of the newest message not sent from the account */
+            lastInbound: string | null;
+            /** @description ISO platform time of the newest message sent from the account */
+            lastOutbound: string | null;
+        };
         StoredMessage: {
             /**
              * Format: uuid
@@ -6818,7 +7649,7 @@ export interface components {
             chatId: string;
             /** @description Platform-native message id */
             externalId: string;
-            /** @description Where it came from (platform, api, agent, …) */
+            /** @description Where it came from: realtime, api, or history (sync, import) */
             source: string;
             /** @description text, audio, image, video, document, sticker, … */
             messageType: string;
@@ -7721,6 +8552,10 @@ export interface components {
             action: "block" | "allow" | "silent_block";
             /** @description Custom block message */
             blockMessage: string | null;
+            /** @description Free JSON object kept on the rule */
+            metadata: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Format: date-time
              * @description Creation timestamp
@@ -7777,6 +8612,10 @@ export interface components {
             action: "block" | "allow" | "silent_block";
             /** @description Custom block message */
             blockMessage?: string;
+            /** @description Free JSON object kept on the rule, at most 16 KB; on update it replaces the whole object */
+            metadata?: {
+                [key: string]: unknown;
+            };
         };
         CheckAccessRequest: {
             /**
@@ -7836,6 +8675,10 @@ export interface components {
                 action: "block" | "allow" | "silent_block";
                 /** @description Custom block message */
                 blockMessage: string | null;
+                /** @description Free JSON object kept on the rule */
+                metadata: {
+                    [key: string]: unknown;
+                } | null;
                 /**
                  * Format: date-time
                  * @description Creation timestamp
@@ -7851,11 +8694,10 @@ export interface components {
             reason: string | null;
         };
         MintChildKeyRequest: {
-            /**
-             * Format: uuid
-             * @description The chat row's UUID (not its JID)
-             */
+            /** Format: uuid */
             chatId: string;
+        } | {
+            chatIds: string[];
         };
         ChildKey: {
             /**
@@ -7872,16 +8714,23 @@ export interface components {
             parentKeyId: string;
             /**
              * Format: uuid
-             * @description The chat row's UUID
+             * @description The legacy single chat row UUID
              */
-            chatId: string;
+            chatId?: string;
             /** @description The chat's id on its channel (a WhatsApp JID) */
-            chatExternalId: string;
+            chatExternalId?: string;
             /**
              * Format: uuid
              * @description The chat's instance
              */
-            instanceId: string;
+            instanceId?: string;
+            chats?: {
+                /** Format: uuid */
+                id: string;
+                externalId: string;
+                /** Format: uuid */
+                instanceId: string;
+            }[];
             /** @description The cs scopes the caller holds: messages:send and chats:read, plus context:write and turns:close when held */
             scopes: string[];
             /**
@@ -8004,6 +8853,45 @@ export interface components {
                 /** @enum {string|null} */
                 reason: "flag_unset" | "multitenancy_enabled" | null;
             };
+        };
+        TwoResponders: {
+            /** @description A consumer counts only when its updated_at moved within this many days */
+            activeWindowDays: number;
+            instances: {
+                /** Format: uuid */
+                instanceId: string;
+                instanceName: string;
+                channel: string;
+                /** Format: uuid */
+                agentId: string;
+                agentName: string;
+                consumers: {
+                    /** Format: uuid */
+                    id: string;
+                    name: string;
+                    /** @description The consumer type filter (exact type or trailing-* glob) */
+                    eventType: string;
+                    /**
+                     * Format: date-time
+                     * @description When the consumer updated_at last moved: an ack, a skipped page, a shared lease, or the create
+                     */
+                    lastMovedAt: string;
+                    /**
+                     * @description owner-key: the stored owner key may send on the instance (active, unexpired, messages:send, instance allowed). owning-agent: an agent-owned consumer whose agent is active. unrecorded: no owner key is stored, so any instance-unrestricted key with events:write may pull it
+                     * @enum {string}
+                     */
+                    reader: "owner-key" | "owning-agent" | "unrecorded";
+                    /** Format: uuid */
+                    ownerKeyId: string | null;
+                    /**
+                     * Format: uuid
+                     * @description The agent that owns the consumer, if any
+                     */
+                    agentId: string | null;
+                    /** @description The consumer belongs to the instance's own agent: that agent gets each message on both paths */
+                    sameAgent: boolean;
+                }[];
+            }[];
         };
         Provider: {
             /**
@@ -8813,6 +9701,8 @@ export interface components {
             actions: {
                 key: string;
                 label: string;
+                /** @enum {string} */
+                access?: "read" | "write";
             }[];
         };
         ProviderDetail: {
@@ -8837,6 +9727,8 @@ export interface components {
                 key: string;
                 label: string;
                 description?: string;
+                /** @enum {string} */
+                access?: "read" | "write";
                 inputSchema: {
                     [key: string]: unknown;
                 };
@@ -12429,6 +13321,27 @@ export interface operations {
                     };
                 };
             };
+            /** @description FORBIDDEN — the socket peer is not loopback, or the request carries a forwarding header. Same error envelope as every other route: `{ error: { code, message } }`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
         };
     };
     listInstances: {
@@ -12480,7 +13393,7 @@ export interface operations {
                      * @description Channel type
                      * @enum {string}
                      */
-                    channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+                    channel: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
                     /**
                      * Format: uuid
                      * @description Agent UUID (agents table)
@@ -12677,6 +13590,47 @@ export interface operations {
                             escalationWindowMs?: number | null;
                         };
                     } | null;
+                    /** @description Zenvia API token (X-API-TOKEN header). Sealed at rest and write-only: never returned */
+                    zenviaApiToken?: string | null;
+                    /** @description Sender registered at Zenvia (the WhatsApp number). Read by the plugin at connect: restart the instance after changing it */
+                    zenviaSenderId?: string | null;
+                    /**
+                     * @description Zenvia solution a handoff routes the conversation to (conversation.solution). Read by the plugin at connect: restart the instance after changing it
+                     * @enum {string|null}
+                     */
+                    zenviaHandoffSolution?: "conversion" | "zenvia_chat" | "nlu" | null;
+                    /** @description Zenvia Sales API key, not the same token as zenviaApiToken. With it a handoff transfers through the Sales API; without it, through the Conversations API with zenviaApiToken. Sealed at rest and write-only: never returned */
+                    zenviaSalesApiKey?: string | null;
+                    /** @description Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaHandoffGroupId?: string | null;
+                    /** @description Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaHandoffUserId?: string | null;
+                    /** @description Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it */
+                    zenviaHandoffRouting?: {
+                        /** @description Key of handoffFields whose value picks the handoff group */
+                        field: string;
+                        /** @description Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match */
+                        groups: {
+                            [key: string]: string;
+                        };
+                    } | null;
+                    /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaConnectorSlug?: string | null;
+                    /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaConnectorIntegrationId?: string | null;
+                    /** @description Access token of the Zenvia NLU live chat integration, carried as the access_token claim of every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+                    zenviaConnectorAccessToken?: string | null;
+                    /** @description Access key of the Zenvia NLU live chat integration, the HS256 key that signs and verifies every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+                    zenviaConnectorAccessKey?: string | null;
+                    /**
+                     * @description Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it
+                     * @enum {string|null}
+                     */
+                    zenviaConnectorEnv?: "homol" | "prod" | null;
+                    /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
+                    zenviaConnectorReopenExpirationMinutes?: number | null;
+                    /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
+                    webhookVerifyToken?: string | null;
                 };
             };
         };
@@ -12757,7 +13711,7 @@ export interface operations {
                              * @description Channel type ID
                              * @enum {string}
                              */
-                            id: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+                            id: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
                             /** @description Human-readable channel name */
                             name: string;
                             /** @description Plugin version */
@@ -12887,7 +13841,7 @@ export interface operations {
                      * @description Channel type
                      * @enum {string}
                      */
-                    channel?: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "internal" | "harness" | "webchat";
+                    channel?: "whatsapp-baileys" | "whatsapp-business" | "discord" | "slack" | "telegram" | "a2a" | "gupshup" | "hermes" | "asc" | "asc-flow" | "twilio-whatsapp" | "zenvia" | "internal" | "harness" | "webchat";
                     /** Format: uuid */
                     agentId?: string | null;
                     /**
@@ -13049,6 +14003,47 @@ export interface operations {
                             escalationWindowMs?: number | null;
                         };
                     } | null;
+                    /** @description Zenvia API token (X-API-TOKEN header). Sealed at rest and write-only: never returned */
+                    zenviaApiToken?: string | null;
+                    /** @description Sender registered at Zenvia (the WhatsApp number). Read by the plugin at connect: restart the instance after changing it */
+                    zenviaSenderId?: string | null;
+                    /**
+                     * @description Zenvia solution a handoff routes the conversation to (conversation.solution). Read by the plugin at connect: restart the instance after changing it
+                     * @enum {string|null}
+                     */
+                    zenviaHandoffSolution?: "conversion" | "zenvia_chat" | "nlu" | null;
+                    /** @description Zenvia Sales API key, not the same token as zenviaApiToken. With it a handoff transfers through the Sales API; without it, through the Conversations API with zenviaApiToken. Sealed at rest and write-only: never returned */
+                    zenviaSalesApiKey?: string | null;
+                    /** @description Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaHandoffGroupId?: string | null;
+                    /** @description Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaHandoffUserId?: string | null;
+                    /** @description Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it */
+                    zenviaHandoffRouting?: {
+                        /** @description Key of handoffFields whose value picks the handoff group */
+                        field: string;
+                        /** @description Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match */
+                        groups: {
+                            [key: string]: string;
+                        };
+                    } | null;
+                    /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaConnectorSlug?: string | null;
+                    /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaConnectorIntegrationId?: string | null;
+                    /** @description Access token of the Zenvia NLU live chat integration, carried as the access_token claim of every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+                    zenviaConnectorAccessToken?: string | null;
+                    /** @description Access key of the Zenvia NLU live chat integration, the HS256 key that signs and verifies every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+                    zenviaConnectorAccessKey?: string | null;
+                    /**
+                     * @description Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it
+                     * @enum {string|null}
+                     */
+                    zenviaConnectorEnv?: "homol" | "prod" | null;
+                    /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
+                    zenviaConnectorReopenExpirationMinutes?: number | null;
+                    /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
+                    webhookVerifyToken?: string | null;
                     agentReplyFilter?: {
                         /** @enum {string} */
                         mode: "all" | "filtered";
@@ -13565,6 +14560,47 @@ export interface operations {
                     token?: string;
                     /** @description Force new QR code for WhatsApp */
                     forceNewQr?: boolean;
+                    /** @description Zenvia API token (X-API-TOKEN header). Sealed at rest and write-only: never returned */
+                    zenviaApiToken?: string;
+                    /** @description Sender registered at Zenvia (the WhatsApp number). Read by the plugin at connect: restart the instance after changing it */
+                    zenviaSenderId?: string;
+                    /**
+                     * @description Zenvia solution a handoff routes the conversation to (conversation.solution). Read by the plugin at connect: restart the instance after changing it
+                     * @enum {string}
+                     */
+                    zenviaHandoffSolution?: "conversion" | "zenvia_chat" | "nlu";
+                    /** @description Zenvia Sales API key, not the same token as zenviaApiToken. With it a handoff transfers through the Sales API; without it, through the Conversations API with zenviaApiToken. Sealed at rest and write-only: never returned */
+                    zenviaSalesApiKey?: string;
+                    /** @description Zenvia group dedicated to the chatbot; handoffs transfer the conversation to it (through the Sales API with zenviaSalesApiKey, the Conversations API otherwise). In live chat mode (zenviaConnectorSlug) it is the default queue sent as the CLOSE_CONVERSATION reason instead. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaHandoffGroupId?: string;
+                    /** @description Optional agent inside the handoff group the conversation is transferred to. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaHandoffUserId?: string;
+                    /** @description Routes a handoff to a Zenvia group by the value of one handoffFields key: { field, groups: { <value>: <groupId> } }. zenviaHandoffGroupId is the fallback for an unmapped or missing value; without it such a handoff is refused (422). In live chat mode (zenviaConnectorSlug) each mapped value is the queue sent as the CLOSE_CONVERSATION reason, the string the Zenvia NLU bot branches on. Read by the plugin at connect: restart the instance after changing it. null clears it */
+                    zenviaHandoffRouting?: {
+                        /** @description Key of handoffFields whose value picks the handoff group */
+                        field: string;
+                        /** @description Maps a value of the field to a Zenvia group id. Values compare trimmed, with inner whitespace collapsed and ignoring case; two keys that become equal are rejected. Only string values match */
+                        groups: {
+                            [key: string]: string;
+                        };
+                    };
+                    /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaConnectorSlug?: string;
+                    /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
+                    zenviaConnectorIntegrationId?: string;
+                    /** @description Access token of the Zenvia NLU live chat integration, carried as the access_token claim of every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+                    zenviaConnectorAccessToken?: string;
+                    /** @description Access key of the Zenvia NLU live chat integration, the HS256 key that signs and verifies every JWT. Required in live chat mode. Sealed at rest and write-only: never returned */
+                    zenviaConnectorAccessKey?: string;
+                    /**
+                     * @description Which webhook of the integration Zenvia NLU answers on, sent as ?env= on every call: homol or prod (its default). Read by the plugin at connect: restart the instance after changing it
+                     * @enum {string}
+                     */
+                    zenviaConnectorEnv?: "homol" | "prod";
+                    /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
+                    zenviaConnectorReopenExpirationMinutes?: number;
+                    /** @description Zenvia only. Replaces the stored webhook verify token and is persisted on a successful connect, so it can be rotated; omit it to keep the stored one. Sealed at rest and write-only: never returned. Ignored for other channels */
+                    webhookVerifyToken?: string;
                 };
             };
         };
@@ -13992,6 +15028,8 @@ export interface operations {
                 limit?: number;
                 cursor?: string;
                 guildId?: string;
+                search?: string;
+                excludeGroups?: "true" | "false";
             };
             header?: never;
             path: {
@@ -14028,13 +15066,16 @@ export interface operations {
                         }[];
                         meta: {
                             totalFetched: number;
+                            /** @description Items matching the filters across all pages (plugin-listed sources only) */
+                            totalMatched?: number;
                             hasMore: boolean;
+                            /** @description Next-page cursor; absent on the last page */
                             cursor?: string;
                         };
                     };
                 };
             };
-            /** @description Not supported or missing guildId */
+            /** @description Not supported, missing guildId (VALIDATION_ERROR), or INVALID_CURSOR: the cursor is malformed, carries a non-UUID identity id, or was issued for another source or guild */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -14104,6 +15145,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 cursor?: string;
+                search?: string;
             };
             header?: never;
             path: {
@@ -14145,13 +15187,16 @@ export interface operations {
                         }[];
                         meta: {
                             totalFetched: number;
+                            /** @description Items matching the filters across all pages (plugin-listed sources only) */
+                            totalMatched?: number;
                             hasMore: boolean;
+                            /** @description Next-page cursor; absent on the last page */
                             cursor?: string;
                         };
                     };
                 };
             };
-            /** @description Not supported */
+            /** @description Not supported, or INVALID_CURSOR: the cursor is malformed or was not issued by this endpoint */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -15649,6 +16694,27 @@ export interface operations {
             };
             /** @description Instance or chat not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description CHANNEL_SEND_REJECTED: the channel refused the handoff for good (retrying the same request cannot succeed). The chat is NOT paused and nothing else changed, so the agent can keep the conversation. Transient channel failures stay 502 CHANNEL_SEND_FAILED. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -18442,6 +19508,10 @@ export interface operations {
                             action: "block" | "allow" | "silent_block";
                             /** @description Custom block message */
                             blockMessage: string | null;
+                            /** @description Free JSON object kept on the rule */
+                            metadata: {
+                                [key: string]: unknown;
+                            } | null;
                             /**
                              * Format: date-time
                              * @description Creation timestamp
@@ -18512,6 +19582,10 @@ export interface operations {
                     action?: "block" | "allow" | "silent_block";
                     /** @description Custom block message */
                     blockMessage?: string;
+                    /** @description Free JSON object kept on the rule, at most 16 KB; on update it replaces the whole object */
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -18566,6 +19640,10 @@ export interface operations {
                             action: "block" | "allow" | "silent_block";
                             /** @description Custom block message */
                             blockMessage: string | null;
+                            /** @description Free JSON object kept on the rule */
+                            metadata: {
+                                [key: string]: unknown;
+                            } | null;
                             /**
                              * Format: date-time
                              * @description Creation timestamp
@@ -18664,6 +19742,10 @@ export interface operations {
                             action: "block" | "allow" | "silent_block";
                             /** @description Custom block message */
                             blockMessage: string | null;
+                            /** @description Free JSON object kept on the rule */
+                            metadata: {
+                                [key: string]: unknown;
+                            } | null;
                             /**
                              * Format: date-time
                              * @description Creation timestamp
@@ -18805,6 +19887,10 @@ export interface operations {
                     action?: "block" | "allow" | "silent_block";
                     /** @description Custom block message */
                     blockMessage?: string;
+                    /** @description Free JSON object kept on the rule, at most 16 KB; on update it replaces the whole object */
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -18859,6 +19945,10 @@ export interface operations {
                             action: "block" | "allow" | "silent_block";
                             /** @description Custom block message */
                             blockMessage: string | null;
+                            /** @description Free JSON object kept on the rule */
+                            metadata: {
+                                [key: string]: unknown;
+                            } | null;
                             /**
                              * Format: date-time
                              * @description Creation timestamp
@@ -18973,6 +20063,10 @@ export interface operations {
                                 action: "block" | "allow" | "silent_block";
                                 /** @description Custom block message */
                                 blockMessage: string | null;
+                                /** @description Free JSON object kept on the rule */
+                                metadata: {
+                                    [key: string]: unknown;
+                                } | null;
                                 /**
                                  * Format: date-time
                                  * @description Creation timestamp
@@ -19002,11 +20096,10 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /**
-                     * Format: uuid
-                     * @description The chat row's UUID (not its JID)
-                     */
+                    /** Format: uuid */
                     chatId: string;
+                } | {
+                    chatIds: string[];
                 };
             };
         };
@@ -19033,16 +20126,23 @@ export interface operations {
                             parentKeyId: string;
                             /**
                              * Format: uuid
-                             * @description The chat row's UUID
+                             * @description The legacy single chat row UUID
                              */
-                            chatId: string;
+                            chatId?: string;
                             /** @description The chat's id on its channel (a WhatsApp JID) */
-                            chatExternalId: string;
+                            chatExternalId?: string;
                             /**
                              * Format: uuid
                              * @description The chat's instance
                              */
-                            instanceId: string;
+                            instanceId?: string;
+                            chats?: {
+                                /** Format: uuid */
+                                id: string;
+                                externalId: string;
+                                /** Format: uuid */
+                                instanceId: string;
+                            }[];
                             /** @description The cs scopes the caller holds: messages:send and chats:read, plus context:write and turns:close when held */
                             scopes: string[];
                             /**
@@ -19059,7 +20159,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid body (any field besides chatId) */
+            /** @description Invalid body (exactly chatId or a nonempty unique chatIds set) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -19857,6 +20957,49 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["PairedAgentsStatus"];
+                    };
+                };
+            };
+            /** @description Needs system:read */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    getTwoResponders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Flagged instances */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["TwoResponders"];
                     };
                 };
             };
@@ -22907,6 +24050,48 @@ export interface operations {
             };
         };
     };
+    receiveZenviaWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                instanceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Event acknowledged */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Neither the x-webhook-token header nor the token query parameter is present, or the one used does not match the instance webhookVerifyToken */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No connected Zenvia instance with this id yet (Zenvia may redeliver), or the Zenvia plugin is not loaded */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     listConnectors: {
         parameters: {
             query?: {
@@ -24887,6 +26072,196 @@ export interface operations {
             };
             /** @description Too many open streams on this server or for this key (EVENT_STREAM_MAX_PER_PROCESS / _PER_KEY) */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    seekEventConsumer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Set the cursor to this journal_seq; the next pull starts strictly after it */
+                    toSequence?: number;
+                    /**
+                     * Format: date-time
+                     * @description Resolve to the first journal row at or after this RFC 3339 timestamp and set the cursor just before it
+                     */
+                    toTime?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Cursor positioned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /**
+                             * Format: uuid
+                             * @description Owning agent, or null for a legacy consumer. Only its proven keys and admin-tier keys can access it.
+                             */
+                            agentId: string | null;
+                            /**
+                             * Format: uuid
+                             * @description Consumer UUID
+                             */
+                            id: string;
+                            /**
+                             * Format: uuid
+                             * @description Authenticated creator tenant. Tenant keys see only their own stamped consumers; unstamped legacy rows are hidden from tenant keys.
+                             */
+                            tenantId: string | null;
+                            /** @description Unique consumer name (the follow/ack handle) */
+                            name: string;
+                            /** @description Type filter: exact event type or trailing-* prefix glob */
+                            eventType: string;
+                            /** @description Type globs dropped from the stream (exclusion wins over eventType), or null */
+                            excludeTypes: string[] | null;
+                            /** @description Payload conditions (AND), or null */
+                            filters: {
+                                /** @description Dot-notation path into the event's rawPayload (e.g. user.id) */
+                                field: string;
+                                /**
+                                 * @description Comparison operator (same matcher as automation trigger conditions)
+                                 * @enum {string}
+                                 */
+                                operator: "eq" | "neq" | "gt" | "lt" | "gte" | "lte" | "contains" | "not_contains" | "exists" | "not_exists" | "regex";
+                                /** @description Comparison value. Ignored for 'exists'/'not_exists' */
+                                value?: unknown;
+                            }[] | null;
+                            /** @description Last acked journal_seq; delivery resumes strictly after it */
+                            cursor: number;
+                            /** @description true = competing consumers (pullers on this name split the stream); false = own cursor (fan-out) */
+                            shared: boolean;
+                            /**
+                             * @description Access filter over the ingest access verdict: 'all' (default, every row) or only rows whose access_decision is 'allowed' / 'denied'
+                             * @enum {string}
+                             */
+                            accessFilter: "all" | "allowed" | "denied";
+                            /** @description true = opt-in journal readiness gate: claimed-but-unfilled rows are held (not delivered, cursor not moved past them) until filled or older than the settle window; false = today's behaviour */
+                            waitForReady: boolean;
+                            /** @description true = instance-scoped consumer: pulls only its instanceIds, visible only to its owner key and to instance-unrestricted keys within its tenant. Restricted keys always create scoped consumers; false = no instance restriction for unrestricted keys; tenant ownership still applies */
+                            scoped: boolean;
+                            /** @description Scoped consumers: the instances whose journal rows it pages; null when unscoped */
+                            instanceIds: string[] | null;
+                            /**
+                             * Format: uuid
+                             * @description Id of the API key that owns it: set for scoped consumers and for every consumer created by a key with events:consume but not events:write; null otherwise
+                             */
+                            ownerKeyId: string | null;
+                            /** @description Highest journal_seq currently in the journal */
+                            head: number;
+                            /** @description head - cursor (all journal rows past the cursor, not only matches) */
+                            lag: number;
+                            /** @description No type-matching journal row past the cursor (lag may still count other types) */
+                            caughtUp: boolean;
+                            /**
+                             * Format: date-time
+                             * @description Creation timestamp
+                             */
+                            createdAt: string;
+                            /**
+                             * Format: date-time
+                             * @description Last cursor/registry update timestamp
+                             */
+                            updatedAt: string;
+                        };
+                    };
+                };
+            };
+            /** @description Invalid target, outside the journal bound, or empty journal */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Restricted key cannot mutate an unscoped consumer */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description No visible consumer */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Outstanding shared leases must be acked first */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -29876,6 +31251,564 @@ export interface operations {
                 };
             };
             /** @description Channel guard failed */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    saveKapsoKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Kapso project API key. Write-only: never returned. */
+                    apiKey: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Saved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {boolean} */
+                            saved: true;
+                        };
+                    };
+                };
+            };
+            /** @description Invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description KAPSO_NOT_AVAILABLE (multitenancy is on: the key is install-wide), KAPSO_NOT_CONFIGURED (no Kapso key saved), or PUBLIC_URL_MISSING (connect only: Omni has no public https address; nothing was created) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Kapso refused or could not be reached: KAPSO_KEY_REFUSED (Kapso's 401) or KAPSO_ERROR, with Kapso's words */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    createKapsoSetupLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The link */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uri */
+                            url: string;
+                            expiresAt: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description KAPSO_NOT_AVAILABLE (multitenancy is on: the key is install-wide), KAPSO_NOT_CONFIGURED (no Kapso key saved), or PUBLIC_URL_MISSING (connect only: Omni has no public https address; nothing was created) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Kapso refused or could not be reached: KAPSO_KEY_REFUSED (Kapso's 401) or KAPSO_ERROR, with Kapso's words */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    listKapsoNumbers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Numbers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            items: {
+                                /** @description Meta phone_number_id */
+                                phoneNumberId: string;
+                                /** @description WhatsApp Business Account id */
+                                wabaId: string;
+                                displayPhoneNumber: string | null;
+                                /** @description Verified or display name */
+                                name: string | null;
+                            }[];
+                            /** Format: uri */
+                            webhookUrl: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description KAPSO_NOT_AVAILABLE (multitenancy is on: the key is install-wide), KAPSO_NOT_CONFIGURED (no Kapso key saved), or PUBLIC_URL_MISSING (connect only: Omni has no public https address; nothing was created) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Kapso refused or could not be reached: KAPSO_KEY_REFUSED (Kapso's 401) or KAPSO_ERROR, with Kapso's words */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    connectWhatsAppBusinessKapso: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description A phone_number_id from the list */
+                    phoneNumberId: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Connected */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            instanceId: string;
+                            /** @enum {string} */
+                            status: "connected";
+                            displayPhoneNumber: string | null;
+                            qualityRating: string | null;
+                            /** Format: uri */
+                            webhookUrl: string;
+                        };
+                    };
+                };
+            };
+            /** @description Not a whatsapp-business instance, or invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description KAPSO_NUMBER_NOT_FOUND: the number is not in the Kapso project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description KAPSO_NOT_AVAILABLE (multitenancy is on: the key is install-wide), KAPSO_NOT_CONFIGURED (no Kapso key saved), or PUBLIC_URL_MISSING (connect only: Omni has no public https address; nothing was created) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description The channel failed to start */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Kapso refused or could not be reached: KAPSO_KEY_REFUSED (Kapso's 401) or KAPSO_ERROR, with Kapso's words */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    connectWhatsAppBusiness: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Meta access token, or the provider key. Exactly one of accessToken or exchangeHandle. */
+                    accessToken?: string;
+                    /** @description Single-use handle from oauth/exchange */
+                    exchangeHandle?: string;
+                    /** @description Meta phone_number_id */
+                    phoneNumberId: string;
+                    /** @description WhatsApp Business Account id */
+                    wabaId: string;
+                    appId?: string;
+                    businessId?: string;
+                    /**
+                     * Format: uri
+                     * @description Meta-compatible provider API base with its version (https), e.g. Kapso's https://api.kapso.ai/meta/whatsapp/v24.0. Omitted keeps the stored value; null returns to Meta's Graph API.
+                     */
+                    apiBaseUrl?: string | null;
+                    /**
+                     * @description How the access token is sent: 'bearer' (Meta) or 'x-api-key' (provider key; needs a non-Meta apiBaseUrl). On connect, omitted keeps the stored value and null resets to bearer.
+                     * @enum {string|null}
+                     */
+                    authMode?: "bearer" | "x-api-key" | null;
+                    /** @description This instance's webhook signing secret: the provider's secret, or with x-hub-signature-256 the instance's own Meta app secret. Omitted keeps the stored value; null clears it. */
+                    webhookSecret?: string | null;
+                    /**
+                     * @description Webhook signature: 'x-hub-signature-256' (the instance's webhookSecret when set, else META_APP_SECRET) or 'x-webhook-signature' (provider; needs webhookSecret). On connect, omitted keeps the stored value and null resets to x-hub-signature-256.
+                     * @enum {string|null}
+                     */
+                    signatureMode?: "x-hub-signature-256" | "x-webhook-signature" | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Connected */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            instanceId: string;
+                            /** @enum {string} */
+                            status: "connected";
+                            displayPhoneNumber: string | null;
+                            qualityRating: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description Not a whatsapp-business instance, invalid body or provider settings, or expired exchange handle */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description The channel failed to start */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    getWhatsAppBusinessConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stored connection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            phoneNumberId: string | null;
+                            wabaId: string | null;
+                            appId: string | null;
+                            businessId: string | null;
+                            apiVersion: string | null;
+                            displayPhoneNumber: string | null;
+                            connectionMethod: string | null;
+                            connectedAt: string | null;
+                            connected: boolean;
+                            /** @description Provider API base; null for Meta direct */
+                            apiBaseUrl: string | null;
+                            /**
+                             * @description How the access token is sent: 'bearer' (Meta) or 'x-api-key' (provider key; needs a non-Meta apiBaseUrl). On connect, omitted keeps the stored value and null resets to bearer.
+                             * @enum {string}
+                             */
+                            authMode: "bearer" | "x-api-key";
+                            /**
+                             * @description Webhook signature: 'x-hub-signature-256' (the instance's webhookSecret when set, else META_APP_SECRET) or 'x-webhook-signature' (provider; needs webhookSecret). On connect, omitted keeps the stored value and null resets to x-hub-signature-256.
+                             * @enum {string}
+                             */
+                            signatureMode: "x-hub-signature-256" | "x-webhook-signature";
+                            /** @description Whether a provider webhook secret is stored; never returned */
+                            hasWebhookSecret: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description Not a whatsapp-business instance */
             400: {
                 headers: {
                     [name: string]: unknown;

@@ -920,13 +920,15 @@ test('the plugin has no resume pass of its own: no copy of the team\'s, no resum
   for (const sentence of sentences) assert.deepEqual(Object.keys(files).filter(name => files[name].includes(sentence)), [], sentence)
   assert.deepEqual(count(/resumed\s*:\s*true/), {})
   // Timers only where nothing restarts: the event stream's backoff and its 30 s sync, the local
-  // CLI's kill, the pairing poll, and the key file's lock wait, heartbeat and drain.
-  assert.deepEqual(count(/\bset(Timeout|Interval)\(/), { 'omni-events.js': 2, 'omni-link.js': 1, 'omni-local.js': 1, 'thread-keys.js': 4 })
+  // CLI's kill and its at-login probe's kill, the pairing poll, the key file's lock wait, heartbeat and drain, a paused
+  // answer child's staff-silence resume deadline (a wake-up for its stored time, rebuilt at start),
+  // and a kept answer message's re-check, for its stored time, re-armed at start (#1706).
+  assert.deepEqual(count(/\bset(Timeout|Interval)\(/), { 'answer-kept.js': 1, 'answer-outside-check.js': 1, 'omni-events.js': 2, 'omni-link.js': 1, 'omni-local.js': 2, 'thread-keys.js': 4, 'threads.js': 1 })
   // Every delivery and follow-up: an ask, a permission note, an automation's task; a
   // handed-over event, an ask's answer; the wake. None carries the marker or the team's resume
   // roles.
   const delivered = Object.entries(files).flatMap(([name, source]) => codeOf(source).filter(line => line.includes('rt.deliver(')).map(line => [name, /role: '([^']+)'/.exec(line)?.[1]]))
-  assert.deepEqual(delivered, [['asks.js', 'task'], ['grants.js', 'permission'], ['subscriptions.js', 'task']])
+  assert.deepEqual(delivered, [['asks.js', 'task'], ['grants.js', 'permission'], ['needs-staff.js', 'permission'], ['subscriptions.js', 'task']])
   assert.deepEqual(count(/\.(followup|steer)\(/), { 'asks.js': 1, 'standing-runs.js': 1 })
   assert.deepEqual(count(/createUserMessage\(/), { 'asks.js': 1 })
   assert.deepEqual(count(/await followupAndFlush\(rt,/), { 'asks.js': 1, 'standing-runs.js': 1 })
@@ -963,10 +965,10 @@ test('the plugin has no resume pass of its own: no copy of the team\'s, no resum
   // included, is counted per file, so a new one fails here until it is reviewed.
   const raw = pattern => Object.fromEntries(Object.entries(files)
     .map(([name, source]) => [name, source.split('\n').filter(line => pattern.test(line)).length]).filter(([, n]) => n > 0))
-  assert.deepEqual(raw(/\bdeliver\b/), { 'asks.js': 3, 'grants.js': 1, 'standing-recovery.js': 1, 'subscriptions.js': 1 })
+  assert.deepEqual(raw(/\bdeliver\b/), { 'asks.js': 3, 'grants.js': 1, 'needs-staff.js': 1, 'standing-recovery.js': 1, 'subscriptions.js': 1 })
   assert.deepEqual(raw(/\bfollowup(AndFlush)?\b|\bsteer\b/), { 'asks.js': 3, 'standing-runs.js': 3 })
   assert.deepEqual(raw(/cutByRestart/), { 'asks.js': 1, 'standing-recovery.js': 7, 'standing-runs.js': 1, 'subscriptions.js': 1, 'threads.js': 1 })
-  assert.deepEqual(raw(/\bset(Timeout|Interval|Immediate)\b|timers\/promises|queueMicrotask|\bsleep\b/), { 'omni-events.js': 2, 'omni-link.js': 1, 'omni-local.js': 1, 'thread-keys.js': 4 })
+  assert.deepEqual(raw(/\bset(Timeout|Interval|Immediate)\b|timers\/promises|queueMicrotask|\bsleep\b/), { 'answer-kept.js': 1, 'answer-outside-check.js': 1, 'omni-events.js': 2, 'omni-link.js': 1, 'omni-local.js': 2, 'thread-keys.js': 4, 'threads.js': 1 })
   assert.deepEqual(raw(/\bresumed\b/), { 'asks.js': 1, 'resume-hook.js': 15, 'standing-recovery.js': 7 })
   assert.deepEqual(raw(/\brequeue\b|\bwakeOnce\b/), { 'standing-recovery.js': 4, 'standing-runs.js': 2 })
 })

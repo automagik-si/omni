@@ -9,7 +9,7 @@
  * Features:
  * - Multi-event subscription based on instance triggerEvents config
  * - Trigger type classification (dm, mention, reply, name_match, reaction)
- * - Per-user-per-channel rate limiting
+ * - Debounced burst collapsing (#384)
  * - Reaction dedup (LRU cache)
  * - traceId generation and propagation
  * - Dispatch to any IAgentProvider (Agno, Webhook, etc.)
@@ -553,6 +553,49 @@ async function sendTypingPresence(
   }
 }
 
+/**
+ * Raised when outbound channel delivery fails after an agent has already
+ * generated its reply.
+ *
+ * Partial-delivery policy (explicit):
+ *   - **Fail-fast, no replay**: once outbound delivery fails on chunk `i`,
+ *     stop immediately without sending later chunks, do NOT fall back to
+ *     `dispatchViaLegacy()`, and do NOT retry the entire agent turn via
+ *     `runWithTransientDispatchRetry`. Earlier chunks (`0..i-1`) remain
+ *     delivered and are never re-sent; the failure surfaces with delivery
+ *     progress metadata (`deliveredCount`, `failedPartIndex`, `totalParts`).
+ */
+export class OutboundDeliveryError extends Error {
+  readonly channel: ChannelType;
+  readonly instanceId: string;
+  readonly chatId: string;
+  readonly deliveredCount: number;
+  readonly failedPartIndex: number;
+  readonly totalParts: number;
+
+  constructor(
+    message: string,
+    details: {
+      channel: ChannelType;
+      instanceId: string;
+      chatId: string;
+      deliveredCount?: number;
+      failedPartIndex?: number;
+      totalParts?: number;
+      cause?: unknown;
+    },
+  ) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = 'OutboundDeliveryError';
+    this.channel = details.channel;
+    this.instanceId = details.instanceId;
+    this.chatId = details.chatId;
+    this.deliveredCount = details.deliveredCount ?? 0;
+    this.failedPartIndex = details.failedPartIndex ?? 0;
+    this.totalParts = details.totalParts ?? 1;
+  }
+}
+
 async function sendTextMessage(
   channel: ChannelType,
   instanceId: string,
@@ -567,13 +610,22 @@ async function sendTextMessage(
   outboundPacing?: 'humanized' | 'immediate' | null,
 ): Promise<void> {
   const plugin = await getPlugin(channel);
-  if (!plugin) throw new Error(`Channel plugin not found: ${channel}`);
+  if (!plugin) {
+    throw new OutboundDeliveryError(`Channel plugin not found: ${channel}`, {
+      channel,
+      instanceId,
+      chatId,
+      deliveredCount: part?.index ?? 0,
+      failedPartIndex: part?.index ?? 0,
+      totalParts: part?.count ?? 1,
+    });
+  }
 
   // Strip internal routing headers and agent directives (GH #300)
   const sanitized = sanitizeOutboundText(text);
   if (!sanitized) return; // Entire message was internal metadata — nothing to send
 
-  await plugin.sendMessage(instanceId, {
+  const sendResult = await plugin.sendMessage(instanceId, {
     to: chatId,
     content: { type: 'text', text: sanitized },
     replyTo,
@@ -587,6 +639,16 @@ async function sendTextMessage(
       ...(outboundPacing === 'immediate' ? { outboundPacing } : {}),
     },
   });
+  if (!sendResult?.success) {
+    throw new OutboundDeliveryError(sendResult?.error ?? 'Channel sendMessage failed', {
+      channel,
+      instanceId,
+      chatId,
+      deliveredCount: part?.index ?? 0,
+      failedPartIndex: part?.index ?? 0,
+      totalParts: part?.count ?? 1,
+    });
+  }
 }
 
 /**
@@ -836,6 +898,21 @@ async function handleDispatchFailure(
   error: unknown,
   trustedTenantId?: string,
 ): Promise<void> {
+  // Partial outbound delivery: earlier chunks were already delivered to the
+  // user. Do not trigger handoff or send a generic "please resend" apology on
+  // top of an already-partial reply.
+  if (error instanceof OutboundDeliveryError && error.deliveredCount > 0) {
+    log.warn('partial_outbound_delivery_skip_error_feedback', {
+      instanceId: instance.id,
+      chatId,
+      channel: error.channel,
+      deliveredCount: error.deliveredCount,
+      failedPartIndex: error.failedPartIndex,
+      totalParts: error.totalParts,
+      error: error.message,
+    });
+    return;
+  }
   const handedOff = await triggerErrorHandoff(
     services,
     db,
@@ -899,6 +976,9 @@ function extractErrorFields(error: unknown): { msg: string; code?: string; statu
 }
 
 export function isTransientDispatchError(error: unknown): boolean {
+  // Never retry the entire agent turn once outbound delivery has started/failed:
+  // retrying would re-execute the agent and re-send already delivered chunks.
+  if (error instanceof OutboundDeliveryError) return false;
   const { msg, code, status } = extractErrorFields(error);
   // 5xx via numeric status (HTTP clients that surface it as a property).
   if (typeof status === 'number' && status >= 500 && status < 600) return true;
@@ -1637,22 +1717,37 @@ async function sendResponseParts(
 
   for (const [index, chunk] of allChunks.entries()) {
     const chunkReplyTo = isSlack || index === 0 ? replyTo : undefined;
-    await sendTextMessage(
-      channel,
-      instanceId,
-      chatId,
-      chunk,
-      messageFormatMode,
-      chunkReplyTo,
-      correlationId,
-      senderAgentId,
-      undefined,
-      // ONE agent reply, many sends. Every channel but one wants exactly that;
-      // asc-flow needs to know where the reply ENDS, because its transport
-      // carries a single answer per polled turn.
-      { index, count: allChunks.length },
-      outboundPacing,
-    );
+    try {
+      await sendTextMessage(
+        channel,
+        instanceId,
+        chatId,
+        chunk,
+        messageFormatMode,
+        chunkReplyTo,
+        correlationId,
+        senderAgentId,
+        undefined,
+        // ONE agent reply, many sends. Every channel but one wants exactly that;
+        // asc-flow needs to know where the reply ENDS, because its transport
+        // carries a single answer per polled turn.
+        { index, count: allChunks.length },
+        outboundPacing,
+      );
+    } catch (sendError) {
+      if (sendError instanceof OutboundDeliveryError) {
+        throw sendError;
+      }
+      throw new OutboundDeliveryError(sendError instanceof Error ? sendError.message : String(sendError), {
+        channel,
+        instanceId,
+        chatId,
+        deliveredCount: index,
+        failedPartIndex: index,
+        totalParts: allChunks.length,
+        cause: sendError,
+      });
+    }
     const isLastChunk = index === allChunks.length - 1;
     if (!isLastChunk) {
       const delay = calculateSplitDelay(splitConfig);
@@ -2524,6 +2619,7 @@ function buildMessageTrigger(
       chatId,
       messageId: messages[0]?.payload.externalId ?? '',
       threadId,
+      ...(messages.some((m) => m.payload.sessionStart === true) ? { sessionStart: true as const } : {}),
     },
     sender: {
       platformUserId: senderId,
@@ -2896,13 +2992,36 @@ async function forwardToChainedInstance(
   // Propagate hop count carried in rawPayload (0 for external triggers)
   const hopCount = (messages[0]?.payload.rawPayload?.hopCount as number | undefined) ?? 0;
   for (const part of parts) {
-    await internalPlugin.sendMessage(instance.agentChainToInstanceId, {
+    const sendResult = await internalPlugin.sendMessage(instance.agentChainToInstanceId, {
       to: instance.agentChainToInstanceId,
       content: { type: 'text', text: part },
       metadata: { sourceInstanceId: instance.id, chainMode: instance.chainMode, hopCount },
     });
+    if (!sendResult?.success) {
+      throw new Error(sendResult?.error ?? `Internal chain sendMessage failed (hopCount=${hopCount})`);
+    }
   }
   if (correlationId) recordJourneyCheckpoint(correlationId, 'T10', 'internal_chain_forwarded');
+}
+
+/** Isolate chain-forward failures from dispatchToAgent's provider fallback once T9 has been delivered. */
+async function forwardToChainedInstanceSafely(
+  instance: Instance,
+  parts: string[],
+  correlationId: string | undefined,
+  messages: BufferedMessage[],
+  traceId: string,
+): Promise<void> {
+  try {
+    await forwardToChainedInstance(instance, parts, correlationId, messages);
+  } catch (chainError) {
+    log.error('Internal chain forward failed', {
+      instanceId: instance.id,
+      targetInstanceId: instance.agentChainToInstanceId,
+      error: chainError instanceof Error ? chainError.message : String(chainError),
+      traceId,
+    });
+  }
 }
 
 /**
@@ -3379,8 +3498,9 @@ async function dispatchViaProvider(
         // T9: Outbound sent via plugin
         recordJourneyCheckpoint(correlationId, 'T9', JOURNEY_STAGES.T9);
 
-        // T10: Agent chaining — forward response to chained instance if configured
-        await forwardToChainedInstance(instance, parts, correlationId, messages);
+        // T10: Agent chaining — forward response to chained instance if configured.
+        // Isolated from dispatchToAgent's provider fallback because primary reply (T9) was already delivered.
+        await forwardToChainedInstanceSafely(instance, parts, correlationId, messages, traceId);
       } else if (suppressReason) {
         log.info('Agent response suppressed', {
           reason: suppressReason,
@@ -4198,6 +4318,23 @@ async function dispatchToAgent(
       );
     }
   } catch (providerError) {
+    // Outbound delivery failed AFTER the provider already produced a reply
+    // (and possibly delivered earlier chunks). Surface the delivery failure
+    // directly without falling back to legacy, which would re-run the agent
+    // and replay already-delivered chunks.
+    if (providerError instanceof OutboundDeliveryError) {
+      log.error('Outbound delivery failed after provider response; skipping legacy fallback', {
+        instanceId: instance.id,
+        chatId,
+        channel: providerError.channel,
+        deliveredCount: providerError.deliveredCount,
+        failedPartIndex: providerError.failedPartIndex,
+        totalParts: providerError.totalParts,
+        error: providerError.message,
+        traceId,
+      });
+      throw providerError;
+    }
     log.error('Provider dispatch failed, falling back to legacy', {
       instanceId: instance.id,
       chatId,
@@ -4323,6 +4460,106 @@ async function applyCloseContactGate(
   }
 }
 
+async function applySessionStartGate(
+  services: Services,
+  chatRecordId: string | null,
+  instanceId: string,
+  chatId: string,
+  chatSettings: ChatSettingsForGate | null,
+  messages: readonly BufferedMessage[],
+  msgTimestamp: number,
+  trustedTenantId?: string,
+): Promise<'skip' | 'pass' | { resumedAt: string }> {
+  const starter = messages.find((m) => m.payload.sessionStart === true);
+  if (!starter || chatSettings?.agentPaused !== true || !chatRecordId) return 'pass';
+  const currentResumedAt = chatSettings.agentResumedAt ? new Date(chatSettings.agentResumedAt).getTime() : Number.NaN;
+  if (Number.isFinite(currentResumedAt) && msgTimestamp < currentResumedAt) return 'pass';
+  const resumedAt = new Date(msgTimestamp - 1).toISOString();
+  try {
+    await runDispatchDb(services.db, trustedTenantId, () =>
+      services.chats.update(chatRecordId, {
+        settings: {
+          ...(chatSettings as Record<string, unknown>),
+          agentPaused: false,
+          agentResumedAt: resumedAt,
+        } as Record<string, unknown>,
+      }),
+    );
+  } catch (err) {
+    log.warn('Failed to resume the agent on a new channel session, deferring dispatch', {
+      instanceId,
+      chatId,
+      error: String(err),
+    });
+    return 'skip';
+  }
+  log.info('New channel session resumed a paused agent', {
+    instanceId,
+    chatId,
+    externalId: starter.payload.externalId,
+    resumedAt,
+  });
+  return { resumedAt };
+}
+
+async function passesChatStateGates(
+  services: Services,
+  db: Database,
+  instanceId: string,
+  chatId: string,
+  messages: readonly BufferedMessage[],
+  trustedTenantId?: string,
+): Promise<boolean> {
+  const firstMessage = messages[0];
+  if (!firstMessage) return false;
+  const chatRecord = await runDispatchDb(db, trustedTenantId, () =>
+    services.chats.findByExternalIdSmart(instanceId, chatId),
+  );
+  const chatSettings = chatRecord?.settings as ChatSettingsForGate | null;
+
+  const closeGate = await applyCloseContactGate(
+    services,
+    chatRecord?.id ?? null,
+    instanceId,
+    chatId,
+    chatSettings,
+    trustedTenantId,
+  );
+  if (closeGate === 'skip') return false;
+
+  const msgTimestamp = (extractPlatformTimestamp(firstMessage.payload.rawPayload, Date.now()) ?? new Date()).getTime();
+  const sessionGate =
+    closeGate === 'reopened'
+      ? 'pass'
+      : await applySessionStartGate(
+          services,
+          chatRecord?.id ?? null,
+          instanceId,
+          chatId,
+          chatSettings,
+          messages,
+          msgTimestamp,
+          trustedTenantId,
+        );
+  if (sessionGate === 'skip') return false;
+  const resumedBySession = sessionGate !== 'pass';
+
+  if (chatSettings?.agentPaused === true && closeGate !== 'reopened' && !resumedBySession) {
+    logDrop('agent paused (handoff active)', firstMessage.payload, instanceId);
+    return false;
+  }
+
+  const resumedAtSetting = resumedBySession ? sessionGate.resumedAt : chatSettings?.agentResumedAt;
+  if (resumedAtSetting && msgTimestamp < new Date(resumedAtSetting).getTime()) {
+    logDrop('pre-resume message (arrived during handoff window)', firstMessage.payload, instanceId, {
+      msgTimestamp: new Date(msgTimestamp).toISOString(),
+      resumedAt: resumedAtSetting,
+    });
+    return false;
+  }
+  return true;
+}
+
 function sendAgentAckMessage(channel: ChannelType, instanceId: string, chatId: string, message: string | null): void {
   if (!message) return;
   // The ack precedes the reply and must not count as an answered turn (#912).
@@ -4391,52 +4628,9 @@ async function processAgentResponse(
     return;
   }
 
-  // ── Close-contact gate — runs BEFORE the handoff/agentPaused gate ──
-  // See applyCloseContactGate() for the full semantics.
-  const chatRecord = await runDispatchDb(db, dispatchTenantId, () =>
-    services.chats.findByExternalIdSmart(instance.id, chatId),
-  );
-  const chatSettings = chatRecord?.settings as ChatSettingsForGate | null;
-
-  const gateResult = await applyCloseContactGate(
-    services,
-    chatRecord?.id ?? null,
-    instance.id,
-    chatId,
-    chatSettings,
-    dispatchTenantId,
-  );
-  if (gateResult === 'skip') {
+  if (!(await passesChatStateGates(services, db, instance.id, chatId, messages, dispatchTenantId))) {
     ackHandle.remove();
     return;
-  }
-
-  // ── Handoff gate — skip dispatch if agent is paused (human takeover active) ──
-  // Also drop messages received before the agent was last resumed (NATS redelivery
-  // of pre-handoff messages that queue up while agentPaused=true).
-  // After the close-contact gate above, a residual `agentPaused: true` here is a
-  // genuine handoff pause (not a close-contact terminal/cooldown).
-  const isAgentPaused = chatSettings?.agentPaused === true && gateResult !== 'reopened';
-  if (isAgentPaused) {
-    logDrop('agent paused (handoff active)', firstMessage.payload, instance.id);
-    ackHandle.remove();
-    return;
-  }
-  // Drop messages older than agentResumedAt — these are NATS redeliveries of
-  // messages that arrived during the handoff window and should not be processed.
-  if (chatSettings?.agentResumedAt) {
-    const resumedAt = new Date(chatSettings.agentResumedAt).getTime();
-    const msgTimestamp = (
-      extractPlatformTimestamp(firstMessage.payload.rawPayload, Date.now()) ?? new Date()
-    ).getTime();
-    if (msgTimestamp < resumedAt) {
-      logDrop('pre-resume message (arrived during handoff window)', firstMessage.payload, instance.id, {
-        msgTimestamp: new Date(msgTimestamp).toISOString(),
-        resumedAt: chatSettings.agentResumedAt,
-      });
-      ackHandle.remove();
-      return;
-    }
   }
 
   // ── Session Reset Check + Activity Recording (post-personId guard) ──
@@ -5666,6 +5860,20 @@ async function isAgentOutboundEcho(
   return true;
 }
 
+/** Drops decided from the event alone, before any DB read. */
+function earlyDropReason(
+  payload: MessageReceivedPayload,
+  metadata: { platformIdentityId?: string },
+): string | undefined {
+  if (payload.from === metadata.platformIdentityId) return 'message from self';
+  // A channel marks a message it records but must never hand to an agent with
+  // `rawPayload.noAgentDispatch = true`: today WhatsApp Business coexistence
+  // echoes (sent from the Business app) and shared history. rawPayload is
+  // persisted, so the marker also holds on agent-replay.
+  if (payload.rawPayload?.noAgentDispatch === true) return 'channel marked the message never dispatchable';
+  return undefined;
+}
+
 async function shouldProcessMessage(
   agentRunner: Services['agentRunner'],
   accessService: Services['access'],
@@ -5681,8 +5889,9 @@ async function shouldProcessMessage(
     logDrop('no instanceId in metadata', payload, undefined);
     return null;
   }
-  if (payload.from === metadata.platformIdentityId) {
-    logDrop('message from self', payload, metadata.instanceId);
+  const earlyDrop = earlyDropReason(payload, metadata);
+  if (earlyDrop) {
+    logDrop(earlyDrop, payload, metadata.instanceId);
     return null;
   }
 
@@ -6692,6 +6901,8 @@ export const __test__ = {
   fetchSenderMetadata,
   fetchChatMetadata,
   applyCloseContactGate,
+  passesChatStateGates,
+  buildMessageTrigger,
   downloadToTempFile,
   mediaCompletions,
   mediaResultCache,

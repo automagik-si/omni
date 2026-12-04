@@ -13,6 +13,15 @@ export const KEY = 'OMNI_API_KEY'
 const TIMEOUT_MS = 10_000
 const CHATS_LIMIT = 100
 const MESSAGES_LIMIT = 80
+// The routes of a channel, kept a minute: the page asks for the overview every 15 s.
+const ROUTES_TTL_MS = 60_000
+const ROUTES_CACHE_MAX = 500
+// The photos of the people who wrote in a chat (#1775), from their person's identities in
+// Omni, kept ten minutes; at most PHOTO_READS new people read per messages read.
+const PHOTO_TTL_MS = 10 * 60_000
+const PHOTO_CACHE_MAX = 500
+const PHOTO_READS = 8
+const PHOTO_URL = /^https?:\/\//i
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 // The media endpoint's cache: the files the chat view showed last, so its 15 s poll asks
 // Omni nothing for a file it has.
@@ -31,6 +40,9 @@ const DRAWN = new Set(['image', 'audio', 'video', 'document', 'sticker'])
 // picture or video. A document's extracted text stays out: the whole file's text would ride
 // every poll.
 const OMNI_TEXT = ['transcription', 'imageDescription', 'videoDescription']
+// Omni's delivery status of a message (its deliveryStatus), as the chat view draws it on the
+// messages staff and Omni sent; any other value draws nothing.
+const STATUSES = new Set(['pending', 'sent', 'delivered', 'read', 'failed'])
 const MediaPayload = z.object({ messageId: z.string().min(1) })
 const MediaMessage = z.object({ data: z.object({
   hasMedia: z.boolean(),
@@ -58,8 +70,38 @@ export function statusOf(instance, live) {
 // A WhatsApp owner is a JID; the view shows the number.
 const ownerText = owner => (typeof owner === 'string' ? owner.replace(/[:@].*$/, '').replace(/^(\d{6,})$/, '+$1') : '')
 
-export function channelOf(instance, live) {
+// Who answers on a channel, and where the assignment was made. Omni routes a message to the
+// agent of a route on the chat (agentRoutes, GET /instances/{id}/routes, scope "chat"), else
+// to the channel's own agent (instance.agentId). A route for a person needs the sender, which
+// a chat row does not carry, so it is not resolved here. `names` maps an agent id to its name
+// (GET /agents).
+export function answerersOf(instance, routes = [], names = new Map()) {
+  const named = id => ({ id, name: names.get(id) ?? null })
+  if (instance?.agentId) return { source: 'instance', agents: [named(instance.agentId)] }
+  const seen = new Set()
+  const agents = []
+  for (const route of routes) {
+    if (route?.isActive === false || route?.agentId === null || route?.agentId === undefined) continue
+    if (seen.has(route.agentId)) continue
+    seen.add(route.agentId)
+    agents.push(named(route.agentId))
+  }
+  return agents.length > 0 ? { source: 'route', agents } : { source: 'none', agents: [] }
+}
+
+// The agent of one chat: a route on the chat itself ("chat"), else the channel's agent
+// ("instance"), else nobody.
+export function agentOfChat(chat, { routes = [], instanceAgentId = null, names = new Map() } = {}) {
+  const route = routes.find(item => item?.isActive !== false && item?.scope === 'chat'
+    && item?.chatId === chat.id && item?.agentId !== null && item?.agentId !== undefined)
+  const id = route?.agentId ?? instanceAgentId ?? null
+  if (id === null) return null
+  return { id, name: names.get(id) ?? null, source: route === undefined ? 'instance' : 'chat' }
+}
+
+export function channelOf(instance, live, { routes = [], names = new Map() } = {}) {
   const status = statusOf(instance, live)
+  const answerers = answerersOf(instance, routes, names)
   return {
     id: instance.id,
     type: instance.channel,
@@ -67,7 +109,9 @@ export function channelOf(instance, live) {
     detail: instance.profileName || ownerText(instance.ownerIdentifier) || instance.channel,
     status,
     ...(status === 'attention' ? { problemCode: 'not_connected', problem: live?.message || 'omni does not report this channel as connected.' } : {}),
-    answeredBy: instance.agentId ? 'Omni' : 'You',
+    answeredBy: answerers.source === 'none' ? 'You' : 'Omni',
+    // The agents behind that answer, with where each assignment was made.
+    ...(answerers.source === 'none' ? {} : { answerers }),
     avatarUrl: instance.profilePicUrl ?? null,
     health: { lastEventAt: time(instance.lastMessageAt), lastSeenAt: time(instance.lastSeenAt), messagesToday: null, replyMedianSec: null, uptime: null, week: null },
   }
@@ -80,15 +124,20 @@ export function initialsOf(name) {
   return (words.length > 1 ? words[0][0] + words.at(-1)[0] : (words[0] ?? '?').slice(0, 2)).toUpperCase()
 }
 
-export function chatOf(chat) {
+// A chat row. Its last message, when the person did not send it, is the agent's: `agent`
+// (agentOfChat) names the one that answered, and its name opens the preview instead of "You".
+export function chatOf(chat, agent = null) {
   const name = chat.name || ownerText(chat.externalId) || 'Chat'
+  // An agent Omni did not name still did not write as the person.
+  const who = chat.lastMessageFromMe ? `${agent === null ? 'You' : (agent.name ?? 'Agent')}: ` : ''
   return {
     id: chat.id,
     channelId: chat.instanceId,
     name,
     initials: initialsOf(name),
     kind: chat.chatType === 'dm' ? 'direct' : 'group',
-    preview: `${chat.lastMessageFromMe ? 'You: ' : ''}${chat.lastMessagePreview ?? ''}`.replace(/\s+/g, ' ').trim(),
+    preview: `${who}${chat.lastMessagePreview ?? ''}`.replace(/\s+/g, ' ').trim(),
+    ...(agent === null ? {} : { agent }),
     at: time(chat.lastMessageAt) ?? time(chat.updatedAt) ?? 0,
     unread: chat.unreadCount ?? 0,
     avatarUrl: chat.avatarUrl ?? null,
@@ -104,11 +153,21 @@ const omniTextOf = (message) => {
   return null
 }
 
+// The photo of who wrote a message, from `photos` (a person's id: the photos of their
+// identities, { user, url }): the identity the message came from first, else any of theirs.
+function authorPhotoOf(message, photos) {
+  const kept = photos.get(message.senderPersonId) ?? []
+  return (kept.find(photo => photo.user === message.senderPlatformUserId) ?? kept[0])?.url ?? null
+}
+
 // From-me messages sent through the API are Omni's (an agent or an integration); the rest
 // of the from-me ones were typed on the phone. A drawn media message's text is its caption
-// alone: the view draws the file, and Omni's text for it apart.
-export function messageOf(message) {
+// alone: the view draws the file, and Omni's text for it apart. `photos` gives the photo of
+// who wrote a message from the other side (#1775).
+export function messageOf(message, photos = new Map()) {
   const mine = message.isFromMe === true
+  // A plain `.map(messageOf)` hands it an index here: only a Map is photos.
+  const photo = mine || !(photos instanceof Map) ? null : authorPhotoOf(message, photos)
   const hasMedia = message.hasMedia === true
   const type = typeof message.messageType === 'string' && message.messageType !== '' ? message.messageType : 'text'
   const drawn = hasMedia && DRAWN.has(type)
@@ -118,6 +177,7 @@ export function messageOf(message) {
     from: mine ? (message.source === 'api' ? 'omni' : 'you') : 'them',
     fromMe: mine,
     ...(mine || !message.senderDisplayName ? {} : { author: message.senderDisplayName }),
+    ...(photo === null ? {} : { authorPhoto: photo }),
     text: drawn ? message.textContent || '' : message.textContent || message.transcription || (hasMedia ? `[${message.messageType || 'media'}]` : ''),
     caption: hasMedia && message.textContent ? message.textContent : null,
     type,
@@ -126,6 +186,9 @@ export function messageOf(message) {
     mediaText: hasMedia ? omniTextOf(message) : null,
     fileName: hasMedia && typeof fileName === 'string' && fileName !== '' ? fileName : null,
     at: time(message.platformTimestamp) ?? time(message.createdAt) ?? 0,
+    ...(STATUSES.has(message.deliveryStatus) ? { status: message.deliveryStatus } : {}),
+    // The channel's id for it: a chat view knows its own sent message's row by it (#1773).
+    ...(typeof message.externalId === 'string' && message.externalId !== '' ? { externalId: message.externalId } : {}),
   }
 }
 
@@ -212,28 +275,104 @@ export function install(rt) {
     return { ok: true, response, path, stored: ready.data.data }
   }
 
+  // A channel's agent routes (GET /instances/{id}/routes), read through a minute's cache: the
+  // page asks for the overview every 15 s, and a route changes by hand. A route read that
+  // fails is no route, never a page without its channels.
+  const routesFor = async (url, apiKey, instanceId) => {
+    const cacheKey = `${createHash('sha256').update(`${url}\n${apiKey}`).digest('hex')}|${instanceId}`
+    const kept = routesFor.cache.get(cacheKey)
+    if (kept !== undefined && Date.now() - kept.at < ROUTES_TTL_MS) return kept.items
+    const items = await get(url, apiKey, `/instances/${encodeURIComponent(instanceId)}/routes`)
+      .then(reply => (Array.isArray(reply?.items) ? reply.items : []), () => [])
+    routesFor.cache.set(cacheKey, { at: Date.now(), items })
+    if (routesFor.cache.size > ROUTES_CACHE_MAX) routesFor.cache.delete(routesFor.cache.keys().next().value)
+    return items
+  }
+  routesFor.cache = new Map()
+
+  // #1775: the photos of the people who wrote these messages, by person: each person's
+  // identities from GET /persons/{id}/presence, through a ten-minute cache, so the 15 s poll
+  // asks Omni nothing new for people it read. A read that fails is no photo, never a chat
+  // without its messages.
+  const photosFor = async (url, apiKey, messages) => photosOfPeople(url, apiKey, messages.filter(message => message.isFromMe !== true).map(message => message.senderPersonId))
+  // The same photos for any people, by their person ids (the left bar's chats, bot-channels.js).
+  const photosOfPeople = async (url, apiKey, ids) => {
+    const owner = createHash('sha256').update(`${url}\n${apiKey}`).digest('hex')
+    const people = [...new Set(ids.filter(person => typeof person === 'string' && ID.test(person)))]
+    const fresh = person => { const kept = photosFor.cache.get(`${owner}|${person}`); return kept !== undefined && Date.now() - kept.at < PHOTO_TTL_MS ? kept : undefined }
+    await Promise.all(people.filter(person => fresh(person) === undefined).slice(0, PHOTO_READS).map(async (person) => {
+      const photos = await get(url, apiKey, `/persons/${person}/presence`).then(reply => (Array.isArray(reply?.data?.identities) ? reply.data.identities : [])
+        .filter(identity => typeof identity?.profilePicUrl === 'string' && PHOTO_URL.test(identity.profilePicUrl))
+        .map(identity => ({ user: identity.platformUserId, url: identity.profilePicUrl })), () => [])
+      photosFor.cache.delete(`${owner}|${person}`)
+      photosFor.cache.set(`${owner}|${person}`, { at: Date.now(), photos })
+      if (photosFor.cache.size > PHOTO_CACHE_MAX) photosFor.cache.delete(photosFor.cache.keys().next().value)
+    }))
+    return new Map(people.map(person => [person, fresh(person)?.photos ?? []]))
+  }
+  photosFor.cache = new Map()
+  rt.omniPeoplePhotos = async (ids) => {
+    const url = base()
+    const apiKey = await key()
+    return url === null || !apiKey ? new Map() : photosOfPeople(url, apiKey, ids)
+  }
+
+  // The channels and how each one is now: GET /instances, then each one's status (null when
+  // that read failed), with the Omni they were read on. The overview reads them so, and so does
+  // the left bar's channel list (bot-channels.js), which hears every read (omniInstancesSeen).
+  const statusesOf = (url, apiKey, items) => Promise.all(items.map(instance => get(url, apiKey, `/instances/${instance.id}/status`).then(reply => reply.data, () => null)))
+  const seenRead = (url, items, statuses) => {
+    const read = { url, at: Date.now(), instances: items, statuses }
+    rt.omniInstancesSeen?.(read)
+    return read
+  }
+  const instancesOn = async (url, apiKey) => {
+    const instances = await get(url, apiKey, '/instances?limit=100')
+    return seenRead(url, instances.items, await statusesOf(url, apiKey, instances.items))
+  }
+  rt.omniBaseUrl = () => base()
+  rt.omniInstances = async () => {
+    const url = base()
+    const apiKey = await key()
+    return url === null || !apiKey ? null : instancesOn(url, apiKey)
+  }
+
   rt.omniEndpoint = async (endpoint, body) => {
     const url = base()
     const apiKey = await key()
     if (url === null || !apiKey) return { configured: false, missing: [url === null ? 'omni.url' : null, apiKey ? null : KEY].filter(Boolean), ...(rt.omniLinkEndpoint ? { link: await rt.omniLinkEndpoint('omni-link') } : {}) }
     if (endpoint === 'omni-overview') {
-      const [instances, chats] = await Promise.all([
+      const [instances, chats, agents] = await Promise.all([
         get(url, apiKey, '/instances?limit=100'),
         get(url, apiKey, `/chats?limit=${CHATS_LIMIT}&sort=activity`),
+        // An Omni that cannot list its agents still shows the channels and chats.
+        get(url, apiKey, '/agents?limit=200').then(reply => (Array.isArray(reply?.items) ? reply.items : []), () => []),
       ])
+      const names = new Map(agents.filter(agent => typeof agent?.id === 'string' && typeof agent?.name === 'string').map(agent => [agent.id, agent.name]))
       // A failed status read leaves that one channel in "needs attention", not the page empty.
-      const statuses = await Promise.all(instances.items.map(instance => get(url, apiKey, `/instances/${instance.id}/status`).then(reply => reply.data, () => null)))
+      const { statuses } = seenRead(url, instances.items, await statusesOf(url, apiKey, instances.items))
+      // The chat open in the chat view stays listed while it is open, though the newest chats
+      // do not hold it (one opened from a channel's own chats in the left bar, bot-channels.js).
+      const open = typeof body?.chatId === 'string' && ID.test(body.chatId) && !chats.items.some(chat => chat.id === body.chatId)
+        ? await get(url, apiKey, `/chats/${body.chatId}`).then(reply => reply?.data ?? null, () => null)
+        : null
+      const listed = open !== null && instances.items.some(instance => instance.id === open.instanceId) ? [...chats.items, open] : chats.items
+      // Routes say which chats answer through an agent of their own; the rest inherit the
+      // channel's agent.
+      const routes = await Promise.all(instances.items.map(instance => routesFor(url, apiKey, instance.id)))
+      const channelOfChat = new Map(instances.items.map((instance, index) => [instance.id, { instanceAgentId: instance.agentId ?? null, routes: routes[index], names }]))
       return {
         configured: true,
         origin: new URL(url).host,
-        channels: instances.items.map((instance, index) => channelOf(instance, statuses[index])),
-        chats: chats.items.map(chatOf),
+        channels: instances.items.map((instance, index) => channelOf(instance, statuses[index], { routes: routes[index], names })),
+        chats: listed.map(chat => chatOf(chat, agentOfChat(chat, channelOfChat.get(chat.instanceId) ?? { names }))),
       }
     }
     if (endpoint === 'omni-messages') {
       if (typeof body?.chatId !== 'string' || !ID.test(body.chatId)) throw invalid('Unknown chat')
       const reply = await get(url, apiKey, `/chats/${body.chatId}/messages?limit=${MESSAGES_LIMIT}`)
-      return { messages: reply.items.map(messageOf).sort((a, b) => a.at - b.at) }
+      const photos = await photosFor(url, apiKey, reply.items)
+      return { messages: reply.items.map(message => messageOf(message, photos)).sort((a, b) => a.at - b.at) }
     }
     throw invalid(`Unknown omni endpoint ${endpoint}`)
   }

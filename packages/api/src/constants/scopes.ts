@@ -152,7 +152,11 @@ export const SCOPE_MAP: Record<string, string> = {
   'GET /chats/:id/participants': 'chats:read',
   'POST /chats/:id/participants': 'chats:write',
   'DELETE /chats/:id/participants/:platformUserId': 'chats:write',
+  'POST /chats/:id/backfill': 'chats:write',
+  'GET /chats/:id/backfill/:jobId': 'chats:read',
+  'POST /chats/:id/backfill/:jobId/cancel': 'chats:write',
   'GET /chats/:id/messages': 'chats:read',
+  'GET /chats/:id/coverage': 'chats:read',
   'GET /chats/by-external': 'chats:read',
   'POST /chats/:id/read': 'chats:write',
   'POST /chats/:id/disappearing': 'chats:write',
@@ -207,6 +211,7 @@ export const SCOPE_MAP: Record<string, string> = {
   'DELETE /events/consumers/:name': 'events:consume',
   'POST /events/consumers/:name/pull': 'events:consume',
   'POST /events/consumers/:name/ack': 'events:consume',
+  'POST /events/consumers/:name/seek': 'events:consume',
   'GET /events/consumers/:name/stream': 'events:consume', // same as pull
 
   // --- events ---
@@ -239,6 +244,10 @@ export const SCOPE_MAP: Record<string, string> = {
   'GET /instances/supported-channels': 'instances:read',
   'GET /channels/capabilities': 'instances:read',
   'GET /channels/whatsapp-business/webhook-setup': 'settings:write',
+  // Kapso (#1676): a channel credential and its numbers, like a connect; refused with multitenancy.
+  'PUT /channels/whatsapp-business/kapso/key': 'instances:write',
+  'POST /channels/whatsapp-business/kapso/setup-link': 'instances:write',
+  'GET /channels/whatsapp-business/kapso/numbers': 'instances:read',
   'GET /instances/:id': 'instances:read',
   'POST /instances': 'instances:write',
   'PATCH /instances/:id': 'instances:write',
@@ -423,6 +432,7 @@ export const SCOPE_MAP: Record<string, string> = {
 
   // --- system: this Omni's version and the updates its owner confirms ---
   'GET /system/paired-agents': 'system:read',
+  'GET /system/two-responders': 'system:read',
   'GET /system/update': 'system:read',
   'POST /system/update': 'system:update',
 
@@ -458,6 +468,7 @@ export const SCOPE_MAP: Record<string, string> = {
   // --- whatsapp-business (Meta Cloud API): mounted at /instances/:id/whatsapp-business/* ---
   'POST /instances/:id/whatsapp-business/oauth/exchange': 'instances:write',
   'POST /instances/:id/whatsapp-business/connect': 'instances:write',
+  'POST /instances/:id/whatsapp-business/kapso/connect': 'instances:write',
   'POST /instances/:id/whatsapp-business/register': 'instances:write',
   'POST /instances/:id/whatsapp-business/subscribe-app': 'instances:write',
   'GET /instances/:id/whatsapp-business/connection': 'instances:read',

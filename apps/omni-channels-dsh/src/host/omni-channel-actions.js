@@ -1,7 +1,7 @@
 // Changing Omni's channels from the Channels page, on the linked Omni: add one (WhatsApp by
 // its QR code or a phone-number code, Telegram and Discord by a bot token, Slack through
-// Slack's own sign-in as a bot or as the person, WhatsApp Business with its Meta details),
-// reconnect, pause and resume it, and reply in a chat. Every call goes through this host with
+// Slack's own sign-in as a bot or as the person, WhatsApp Business with its Meta details or
+// through Kapso), reconnect, pause and resume it, and reply in a chat. Every call goes through this host with
 // the linked key (rt.omniRequest, omni.js), so the key never reaches the page: the page gets
 // the channel, the code to scan, the connection state and Omni's own words when it refuses.
 // A token or access token the person types goes from the page to here once and is not
@@ -12,7 +12,9 @@
 // stays read-only for channels, without messages:send for replies. An Omni from before that
 // route is tried, and a 403 says the key cannot.
 import { z } from 'zod'
+import { answerSettingsOf } from './threads.js'
 import { settingsSchemas } from './channel-settings.js'
+import { answerersOf } from './omni.js'
 const Settings = settingsSchemas(z)
 
 // The channel types the page adds here, with how each pairs. Slack's sign-in creates its
@@ -49,6 +51,18 @@ const PENDING_TTL_MS = 30 * 60_000
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
 
+const redactToken = (value, submitted) => typeof value === 'string' && submitted ? value.replaceAll(submitted, '[REDACTED]') : value
+// These operations return flat receipts. Keep only sanitized words and a fresh error;
+// retaining a provider's error/cause/stack could retain the credential too.
+async function tokenSafe(body, run) {
+  const submitted = typeof body?.token === 'string' ? body.token.trim() : ''
+  try {
+    return Object.fromEntries(Object.entries(await run()).map(([key, value]) => [key, redactToken(value, submitted)]))
+  } catch (error) {
+    throw Object.assign(new Error(redactToken(error?.message ?? 'Could not reach your Omni. Try again in a moment.', submitted)), { code: error?.code ?? 'bot/refused' })
+  }
+}
+
 const id = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
 const token = z.string().trim().min(8).max(4096).regex(/^\S+$/)
 const CreatePayload = z.object({
@@ -56,6 +70,13 @@ const CreatePayload = z.object({
   name: z.string().trim().min(1).max(80),
   token: token.optional(),
 })
+const TelegramAttach = z.object({
+  name: CreatePayload.shape.name,
+  token: token.regex(/^\d{6,12}:[A-Za-z0-9_-]{30,}$/),
+  source: z.string().trim().max(200).optional(),
+  answerBot: z.string().min(1).max(200).optional(),
+}).strict()
+const TelegramBotId = z.union([z.number().int().positive(), z.string().regex(/^\d+$/)])
 const ChannelPayload = z.object({ id })
 const PhonePayload = z.object({ id, phone: z.string().trim().regex(/^\+?[\d\s().-]{8,24}$/) })
 const ActPayload = z.object({ id, action: z.enum(['reconnect', 'pause', 'resume', 'token', 'delete']), token: token.optional() })
@@ -68,7 +89,25 @@ const WabPayload = z.object({
   accessToken: token,
   phoneNumberId: metaId,
   wabaId: metaId,
+  // A Meta-compatible provider such as Kapso; all absent means Meta direct.
+  apiBaseUrl: z.string().trim().max(500).regex(/^https:\/\/\S+$/).optional(),
+  authMode: z.enum(['bearer', 'x-api-key']).optional(),
+  webhookSecret: token.optional(),
+  signatureMode: z.enum(['x-hub-signature-256', 'x-webhook-signature']).optional(),
 })
+
+// Kapso: the Omni keeps one Kapso project key; the page picks one of the project's numbers.
+const KapsoKeyPayload = z.object({ apiKey: token })
+const KapsoConnectPayload = z.object({ name: z.string().trim().min(1).max(80), phoneNumberId: metaId })
+const KapsoTestPayload = z.object({ id, phone: z.string().trim().regex(/^\+?[\d\s().-]{8,24}$/) })
+const KapsoNumbers = z.object({ data: z.object({
+  items: z.array(z.object({ phoneNumberId: z.string().max(40), wabaId: z.string().max(40), displayPhoneNumber: z.string().max(64).nullable(), name: z.string().max(200).nullable() })).max(500),
+  webhookUrl: z.string().url().max(2048).nullable(),
+}) })
+const KapsoLink = z.object({ data: z.object({ url: z.string().url().max(4096), expiresAt: z.string().max(64).nullable() }) })
+const KapsoConnected = z.object({ data: z.object({ displayPhoneNumber: z.string().max(64).nullable() }).passthrough() })
+export const KAPSO_TEST_TEXT = 'Omni test message: this WhatsApp Business number is connected.'
+export const KAPSO_OUTDATED = 'This Omni can\'t connect through Kapso yet. Update Omni first.'
 
 const Deleted = z.object({ success: z.literal(true) })
 const Instance = z.object({ data: z.object({ id, name: z.string(), channel: z.string() }).passthrough() })
@@ -145,6 +184,10 @@ export function install(rt) {
   }
 
   async function create(body) {
+    return tokenSafe(body, () => createChannel(body))
+  }
+
+  async function createChannel(body) {
     const payload = parse(CreatePayload, body, 'Name the channel, and paste its token when it takes one')
     const kind = LIVE_TYPES[payload.type]
     if (kind === 'token' && !payload.token) throw invalid('Paste the bot token')
@@ -155,6 +198,40 @@ export function install(rt) {
     const invite = payload.type === 'discord' ? discordInviteUrl(payload.token) : null
     return { id: created.data.id, type: created.data.channel, name: created.data.name, ...(invite ? { inviteUrl: invite } : {}) }
   }
+
+  // RFC-0001: trusted wizard host only, after confirmation and the old listener's
+  // off receipt. Deliberately absent from ENDPOINTS, tools and the page.
+  rt.omniTelegramAttach = body => tokenSafe(body, async () => {
+    const input = parse(TelegramAttach, body, 'Paste the bot token')
+    if (rt.readOnly?.() !== undefined) throw refused(rt.readOnly())
+    if (input.answerBot !== undefined) {
+      await rt.load()
+      if (rt.botOf(input.answerBot)?.kind !== 'omni') throw refused('Answer mode needs a channel bot.')
+    }
+    const made = await createChannel({ type: 'telegram', name: input.name, token: input.token })
+    const status = parse(Status, await must('GET', `/instances/${made.id}/status`), 'Omni did not say how the channel is').data
+    const reportedBot = TelegramBotId.safeParse(status.botId)
+    const receipt = {
+      channelId: made.id, channelName: made.name,
+      connected: status.isConnected === true || status.state === 'connected', detail: status.profileName || null,
+      ...(reportedBot.success ? { botId: reportedBot.data } : {}),
+    }
+    if (input.answerBot !== undefined) {
+      const action = (name, value) => rt.extended.endpointOf(name).fn(value)
+      const bot = rt.botOf(input.answerBot)
+      if (bot?.kind !== 'omni') throw refused('Answer mode needs a channel bot.')
+      const proposal = await action('propose_answer_bot', { name: bot.name, channelIds: [made.id] })
+      await action('confirm_answer_bot', proposal)
+      await rt.load()
+      const settings = answerSettingsOf(rt.botOf(input.answerBot))
+      const otherChannels = Object.entries(rt.state.omniOwnership?.channels ?? {}).some(([id, owner]) => id !== made.id && owner === input.answerBot)
+      const answering = settings.enabled || !otherChannels
+      if (answering && !settings.enabled) await action('omni-answer-settings', { ...settings, botId: input.answerBot, enabled: true })
+      Object.assign(receipt, { answerBot: input.answerBot, answering, ...(!answering ? { reason: 'other-channels' } : {}) })
+    }
+    if (input.source !== undefined) rt.ctx.logger?.info?.('omni-channels: Telegram attached %s (source: %s)', made.id, redactToken(input.source.replace(/\s+/g, ' '), input.token))
+    return receipt
+  })
 
   // The channel types this Omni has loaded, of the ones the page can add; null when the Omni
   // cannot say, and the page then offers them all.
@@ -201,16 +278,70 @@ export function install(rt) {
   // WhatsApp Business with the details from Meta's WhatsApp Manager: the channel is created
   // and connected here in one go, and removed again when Meta refuses the details.
   async function wabConnect(body) {
-    const payload = parse(WabPayload, body, 'Fill in the access token, the phone number ID and the WhatsApp Business Account ID')
-    const created = parse(Instance, await must('POST', '/instances', { name: payload.name, channel: 'whatsapp-business' }), 'Omni did not return the new channel')
+    const { name, ...connect } = parse(WabPayload, body, 'Fill in the access token, the phone number ID and the WhatsApp Business Account ID')
+    const created = parse(Instance, await must('POST', '/instances', { name, channel: 'whatsapp-business' }), 'Omni did not return the new channel')
     const channelId = created.data.id
     try {
-      await must('POST', `/instances/${channelId}/whatsapp-business/connect`, { accessToken: payload.accessToken, phoneNumberId: payload.phoneNumberId, wabaId: payload.wabaId })
+      await must('POST', `/instances/${channelId}/whatsapp-business/connect`, connect)
     } catch (error) {
       await request('DELETE', `/instances/${channelId}`).catch(() => {})
       throw error
     }
     return { id: channelId, type: 'whatsapp-business', name: created.data.name }
+  }
+
+  // Kapso: Omni makes every Kapso call itself (its /channels/whatsapp-business/kapso routes);
+  // the key goes from the page to Omni once and is never read back. A channel is created only
+  // for a picked number, and removed again when the connect fails.
+  async function kapsoReply(method, path, body) {
+    const reply = await request(method, path, body)
+    if (reply.status === 401 || reply.status === 403) throw refused(FORBIDDEN_CHANGE)
+    // An Omni from before these routes answers 404; the only 404 they give is an unknown number.
+    if (reply.status === 404 && reply.json?.error?.code !== 'KAPSO_NUMBER_NOT_FOUND') throw refused(KAPSO_OUTDATED)
+    return reply
+  }
+  async function kapsoNumbers() {
+    const reply = await kapsoReply('GET', '/channels/whatsapp-business/kapso/numbers')
+    const code = reply.json?.error?.code
+    if (code === 'KAPSO_NOT_CONFIGURED') return { configured: false }
+    if (code === 'KAPSO_KEY_REFUSED') return { configured: false, message: reply.message }
+    if (!reply.ok) throw refused(reply.message ?? `Omni answered ${reply.status}`)
+    const { items, webhookUrl } = parse(KapsoNumbers, reply.json, 'Omni did not return the Kapso numbers').data
+    return { configured: true, numbers: items, publicAddress: webhookUrl !== null }
+  }
+  async function kapsoKey(body) {
+    const { apiKey } = parse(KapsoKeyPayload, body, 'Paste the Kapso project API key')
+    const reply = await kapsoReply('PUT', '/channels/whatsapp-business/kapso/key', { apiKey })
+    if (!reply.ok) throw refused(reply.message ?? `Omni answered ${reply.status}`)
+    return { saved: true }
+  }
+  async function kapsoSetupLink() {
+    const reply = await kapsoReply('POST', '/channels/whatsapp-business/kapso/setup-link')
+    if (!reply.ok) throw refused(reply.message ?? `Omni answered ${reply.status}`)
+    const { url, expiresAt } = parse(KapsoLink, reply.json, 'Omni did not return a setup link').data
+    if (new URL(url).protocol !== 'https:') throw refused('Omni sent a setup link that is not https')
+    return { url, expiresAt }
+  }
+  async function kapsoConnect(body) {
+    const { name, phoneNumberId } = parse(KapsoConnectPayload, body, 'Pick one of your Kapso numbers')
+    const created = parse(Instance, await must('POST', '/instances', { name, channel: 'whatsapp-business' }), 'Omni did not return the new channel')
+    const channelId = created.data.id
+    let connected
+    try {
+      const reply = await kapsoReply('POST', `/instances/${channelId}/whatsapp-business/kapso/connect`, { phoneNumberId })
+      if (!reply.ok) throw refused(reply.message ?? `Omni answered ${reply.status}`)
+      connected = parse(KapsoConnected, reply.json, 'Omni did not confirm the connection')
+    } catch (error) {
+      await request('DELETE', `/instances/${channelId}`).catch(() => {})
+      throw error
+    }
+    return { id: channelId, type: 'whatsapp-business', name: created.data.name, detail: connected.data.displayPhoneNumber }
+  }
+  // Sent only when the person presses the button, to the number they typed.
+  async function kapsoTest(body) {
+    const { id: channelId, phone } = parse(KapsoTestPayload, body, 'Type the phone number with its country code')
+    await must('POST', '/messages/send', { instanceId: channelId, to: `+${phone.replace(/\D/g, '')}`, text: KAPSO_TEST_TEXT }, FORBIDDEN_SEND)
+    return { sent: true }
   }
 
   // Where pairing stands: the connection state and, while WhatsApp waits for a scan, the code.
@@ -269,8 +400,18 @@ export function install(rt) {
 
   async function settings(body) {
     const { id: channelId } = parse(ChannelPayload.strict(), body, 'Unknown channel')
-    const instance = parse(Instance, await must('GET', `/instances/${channelId}`), 'Omni did not return the channel')
-    return { settings: parse(Settings.read, instance.data, 'Omni returned invalid settings') }
+    const [channel, routes, listed] = await Promise.all([
+      must('GET', `/instances/${channelId}`),
+      // The channel's routes say which chats answer through an agent of their own; a route
+      // read that fails is no route, never a settings page without its settings.
+      request('GET', `/instances/${channelId}/routes`).then(reply => (reply.ok && Array.isArray(reply.json?.items) ? reply.json.items : []), () => []),
+      agents().catch(() => ({ items: [] })),
+    ])
+    const instance = parse(Instance, channel, 'Omni did not return the channel')
+    const names = new Map(listed.items.map(agent => [agent.id, agent.name]))
+    // The channel's own assignment is the page's "Assigned agent" select; answerers says who
+    // answers in fact, and where that was decided, so an inherited or routed agent is named.
+    return { settings: parse(Settings.read, instance.data, 'Omni returned invalid settings'), answerers: answerersOf(instance.data, routes, names) }
   }
   async function saveSettings(body) {
     const payload = parse(z.object({ id, patch: Settings.patch }).strict(), body, 'Check the channel settings')
@@ -302,19 +443,22 @@ export function install(rt) {
   async function send(body) {
     const payload = parse(SendPayload, body, 'Type a message')
     const chat = parse(Chat, await must('GET', `/chats/${payload.chatId}`, undefined, FORBIDDEN_SEND), 'Omni does not know that chat')
-    await must('POST', '/messages/send', { instanceId: chat.data.instanceId, to: chat.data.externalId, text: payload.text }, FORBIDDEN_SEND)
-    return { sent: true }
+    const reply = await must('POST', '/messages/send', { instanceId: chat.data.instanceId, to: chat.data.externalId, text: payload.text }, FORBIDDEN_SEND)
+    // The channel's id for the message: the chat page knows Omni's row for it by it (#1773).
+    const messageId = reply?.data?.messageId
+    return { sent: true, ...(typeof messageId === 'string' && messageId !== '' ? { messageId } : {}) }
   }
 
   const ENDPOINTS = {
     'omni-channel-create': create, 'omni-channel-phone-code': phoneCode, 'omni-channel-cancel': cancel, 'omni-channel-act': act, 'omni-send': send,
     'omni-slack-start': slackStart, 'omni-slack-result': slackResult, 'omni-wab-connect': wabConnect,
     'omni-channel-settings-save': saveSettings, 'omni-wab-repair': wabRepair,
+    'omni-kapso-key': kapsoKey, 'omni-kapso-setup-link': kapsoSetupLink, 'omni-kapso-connect': kapsoConnect, 'omni-kapso-test': kapsoTest,
     // Secret retrieval requires the team's writable-host gate as well as API authorization.
     'omni-wab-webhook-setup': webhookSetup,
   }
   const READS = { 'omni-channel-abilities': readAbilities, 'omni-channel-pairing': pairing, 'omni-channel-types': types, 'omni-slack-app': slackApp,
-    'omni-channel-settings': settings, 'omni-channel-agents': agents }
+    'omni-channel-settings': settings, 'omni-channel-agents': agents, 'omni-kapso-numbers': kapsoNumbers }
   rt.omniChannelEndpoint = (endpoint, body) => {
     const run = READS[endpoint] ?? ENDPOINTS[endpoint]
     if (!run) throw invalid(`Unknown endpoint ${endpoint}`)

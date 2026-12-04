@@ -30,7 +30,7 @@ export interface ProcessingResult {
   inputTokens?: number;
   /** Output tokens used (for LLM-based) */
   outputTokens?: number;
-  /** Total cost in cents (integer for simplicity) */
+  /** Total cost in fractional cents (not rounded). USD columns take formatCostUsdFromCents. */
   costCents: number;
   /** Error message if failed */
   errorMessage?: string;

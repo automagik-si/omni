@@ -255,7 +255,7 @@ describe.each(WORLDS.map((flag) => [flag === 'true' ? 'tenant mode on' : 'legacy
     });
 
     test('GET /_internal/health exposes no tenant-derived value', async () => {
-      const res = await publicApp().request('/api/v2/_internal/health');
+      const res = await publicApp().request('/api/v2/_internal/health', {}, { remoteAddr: '127.0.0.1' });
       const body = (await res.json()) as Record<string, unknown>;
       expect(res.status).toBe(200);
       expect(body.instances).toBeUndefined();

@@ -28,7 +28,7 @@ import {
   tenantMemberships,
   tenants,
 } from '@omni/db';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { PlatformAuthContext, TenantAuthContext } from '../tenancy/auth-context';
 import {
   type DelegationRequest,
@@ -39,6 +39,8 @@ import {
 } from '../tenancy/delegation';
 import { generateSecret, hashSecret, secretPrefix } from '../tenancy/hash';
 import { getRolePolicy, isPlatformOrWildcardScope, isTenantRole } from '../tenancy/role-policies';
+import { currentTenantScope } from '../tenancy/tenant-scope';
+import { TenantContextError, resolveTransactionTenantId, withTenantTransaction } from '../tenancy/tenant-transaction';
 import { type PlatformMutationActor, platformActorFreshnessFailure } from '../tenancy/transactional-auth';
 
 const log = createLogger('tenant-keys');
@@ -89,6 +91,12 @@ export type RevokeTenantKeyResult =
   | { status: 'revoked'; lineageId: string; tenantId: string }
   | { status: 'not_found' }
   | { status: 'already_revoked' };
+
+export interface BudgetReservationResult {
+  readonly allowed: boolean;
+  readonly used: number;
+  readonly limit: number;
+}
 
 export class TenantKeyService {
   constructor(private db: Database) {}
@@ -200,7 +208,7 @@ export class TenantKeyService {
     const keyHash = await hashSecret(plainTextKey);
     const keyPrefix = secretPrefix(plainTextKey);
 
-    return this.db.transaction(async (tx): Promise<CreateChildKeyResult> => {
+    return this.runInScopedOrNewTx(options.actor, async (tx): Promise<CreateChildKeyResult> => {
       const [parent] = await tx
         .select()
         .from(tenantKeyLineage)
@@ -339,7 +347,7 @@ export class TenantKeyService {
     const reason = options.reason.trim();
     if (reason.length < 3) throw new Error('tenant key revocation reason is required');
 
-    return this.db.transaction(async (tx): Promise<RevokeTenantKeyResult> => {
+    return this.runInScopedOrNewTx(options.actor, async (tx): Promise<RevokeTenantKeyResult> => {
       const [lineage] = await tx
         .select()
         .from(tenantKeyLineage)
@@ -420,6 +428,104 @@ export class TenantKeyService {
       log.info('tenant key revoked', { tenantId: lineage.tenantId, lineageId: lineage.id });
       return { status: 'revoked', lineageId: lineage.id, tenantId: lineage.tenantId };
     });
+  }
+
+  /**
+   * Atomically reserve 1 mutating/action budget unit for a tenant key lineage.
+   *
+   * - In the production HTTP chain (`tenancyAuthMiddleware` → `budgetMiddleware`
+   *   → `tenancyScopeMiddleware`), no request scope is open yet, so this runs
+   *   in its own short RLS-stamped `withTenantTransaction` that commits and
+   *   releases BOTH its pooled connection and the `tenant_key_lineage` row lock
+   *   in <1ms BEFORE the route handler's request transaction begins. Concurrent
+   *   mutations on the same key therefore enter their handlers simultaneously
+   *   while each request still holds strictly <= 1 pooled connection at any
+   *   instant.
+   * - When invoked directly inside an already-open request tenant scope on the
+   *   same pool, reuses the active scoped transaction so a direct caller cannot
+   *   check out a second pooled connection (and fails closed on cross-tenant
+   *   mismatch).
+   */
+  async reserveBudgetUnit(actor: TenantAuthContext, budgetLimit: number): Promise<BudgetReservationResult> {
+    const limit = Number.isFinite(budgetLimit) ? Math.max(0, Math.floor(budgetLimit)) : 0;
+    if (limit <= 0) {
+      return { allowed: false, used: 0, limit: 0 };
+    }
+    return this.runInBudgetTx(actor, async (tx, tenantId) => {
+      const [updated] = await tx
+        .update(tenantKeyLineage)
+        .set({
+          budgetUsed: sql`${tenantKeyLineage.budgetUsed} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(tenantKeyLineage.id, actor.tenantKeyLineageId),
+            eq(tenantKeyLineage.tenantId, tenantId),
+            sql`${tenantKeyLineage.budgetUsed} < ${limit}`,
+          ),
+        )
+        .returning({ budgetUsed: tenantKeyLineage.budgetUsed });
+
+      if (updated) {
+        return { allowed: true, used: updated.budgetUsed, limit };
+      }
+
+      const [existing] = await tx
+        .select({ budgetUsed: tenantKeyLineage.budgetUsed })
+        .from(tenantKeyLineage)
+        .where(and(eq(tenantKeyLineage.id, actor.tenantKeyLineageId), eq(tenantKeyLineage.tenantId, tenantId)))
+        .limit(1);
+
+      return {
+        allowed: false,
+        used: existing?.budgetUsed ?? limit,
+        limit,
+      };
+    });
+  }
+
+  /**
+   * Read the latest `budget_used` count for a tenant key lineage so post-handler
+   * `X-Budget-Remaining` headers reflect reservations without checking out a
+   * second pooled connection when running inside an active tenant scope.
+   */
+  async getBudgetUsed(actor: TenantAuthContext): Promise<number | null> {
+    return this.runInBudgetTx(actor, async (tx, tenantId) => {
+      const [row] = await tx
+        .select({ budgetUsed: tenantKeyLineage.budgetUsed })
+        .from(tenantKeyLineage)
+        .where(and(eq(tenantKeyLineage.id, actor.tenantKeyLineageId), eq(tenantKeyLineage.tenantId, tenantId)))
+        .limit(1);
+      return row?.budgetUsed ?? null;
+    });
+  }
+
+  private async runInBudgetTx<T>(actor: TenantAuthContext, fn: (tx: Tx, tenantId: string) => Promise<T>): Promise<T> {
+    const tenantId = resolveTransactionTenantId(actor);
+    const scope = currentTenantScope();
+    if (scope) {
+      if (scope.tenantId !== tenantId) {
+        throw new TenantContextError('invalid_tenant');
+      }
+      if (scope.pool === this.db) {
+        return fn(scope.tx, tenantId);
+      }
+    }
+    return withTenantTransaction(this.db, actor, fn);
+  }
+
+  private async runInScopedOrNewTx<T>(actor: TenantAuthContext, fn: (tx: Tx) => Promise<T>): Promise<T> {
+    const scope = currentTenantScope();
+    if (scope) {
+      if (scope.tenantId !== actor.tenantId) {
+        throw new TenantContextError('invalid_tenant');
+      }
+      if (scope.pool === this.db) {
+        return scope.tx.transaction(fn);
+      }
+    }
+    return this.db.transaction(fn);
   }
 
   private async subjectBindingFailure(

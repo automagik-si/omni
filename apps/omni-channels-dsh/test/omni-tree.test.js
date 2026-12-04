@@ -8,6 +8,7 @@ import { build } from 'esbuild'
 import { isOmniBot } from '../src/client/omni-store.js'
 import { STRINGS } from '../src/client/strings.js'
 import { NEEDS_NEWER_TEAM, TEAM_CONTRACT } from '../src/host/resume-hook.js'
+import { KNOWLEDGE_FOLDER_REFUSAL, SHARED_NOTES_MAX } from '../src/host/threads.js'
 import { BEING_CUT, NOT_LINKED, OTHER_OMNI, WAITING } from '../src/host/thread-keys.js'
 import { WORKER_MOVED } from '../src/host/subscriptions.js'
 import { all, bundleClient, byLabel, classOf, mount, nodes, one, plain, react, settle, text } from './client-stand-in.js'
@@ -36,11 +37,11 @@ const storage = new Map()
 const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) }
 
 const loadTree = () => bundleClient([
-  'export { OmniTree, ThreadRow, ThreadPicker, ThreadDock, plusOf, teamReady, threadsOf, rowPropsOf, isThreadSession, freeMarkOf, permissionMenuOf, OMNI_OUTDATED, OFFER_UNKNOWN, OMNI_TREE_CSS } from \'./omni-tree.js\'',
+  'export { OmniTree, AnswerSettings, RepairTools, ChannelBotForm, ThreadRow, ThreadPicker, ThreadDock, plusOf, teamReady, threadsOf, rowPropsOf, isThreadSession, freeMarkOf, permissionMenuOf, answerModeOf, pauseOf, OMNI_OUTDATED, OFFER_UNKNOWN, OMNI_TREE_CSS } from \'./omni-tree.js\'',
   'export { openConnectWizard } from \'./wizard.js\'',
   'export { omniStore, startLive, loadLink, refreshLive } from \'./omni-store.js\'',
   'export { relativeShort } from \'./core.js\'',
-], { globals: { console: { ...console, warn: (...args) => logged.push(args) }, URL, URLSearchParams, setTimeout, clearTimeout, document, localStorage }, team: { omni: { ...omni, call: fakeCall } } })
+], { globals: { console: { ...console, warn: (...args) => logged.push(args) }, URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, document, localStorage }, team: { omni: { ...omni, call: fakeCall } } })
 const ui = await loadTree()
 
 test('only the Bot of kind omni carries the channel tree', () => {
@@ -144,6 +145,14 @@ test('a thread row remounts when the team starts or stops passing the status hoo
   for (const [index, key] of bare.entries()) assert.notEqual(key, full[index])
 })
 
+// Selection does not create a session until the owner saves the complete set.
+function submitPicked(view) {
+  const chat = one(view.draw(), 'ot-picker-chat')
+  if (chat?.props['aria-pressed'] !== true) chat.props.onClick()
+  byLabel(view.draw(), 'Thread title').props.onChange({ target: { value: 'Selected chats' } })
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Create thread').props.onClick()
+}
+
 test('the + gets the focus back when its picker closes, and folding a channel closes its picker', async (t) => {
   linked()
   const { view } = tree(t, { roster: hooked() })
@@ -160,7 +169,7 @@ test('the + gets the focus back when its picker closes, and folding a channel cl
   assert.equal(focused, 1)
   open()
   await settle()
-  one(view.draw(), 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   await settle()
   assert.equal(all(view.draw(), 'ot-picker').length, 0)
@@ -183,14 +192,14 @@ test('picking a chat opens its new thread once its row comes, the owner\'s own c
     byLabel(channelOf(view.draw(), CHANNEL_A), 'Add a chat').props.onClick()
     view.draw()
     await settle()
-    one(view.draw(), 'ot-picker-chat').props.onClick()
+    submitPicked(view)
     await settle()
     await settle()
   }
   await pick()
   assert.deepEqual(opened, [])
   added = { ok: true, threadId: 't2', sessionId: 's2' }
-  one(view.draw(), 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   await settle()
   assert.equal(all(view.draw(), 'ot-picker').length, 0)
@@ -207,7 +216,7 @@ test('picking a chat opens its new thread once its row comes, the owner\'s own c
   byLabel(channelOf(view.draw(), CHANNEL_A), 'Add a chat').props.onClick()
   view.draw()
   await settle()
-  one(view.draw(), 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   props.roster = hooked({ omniThreads: [THREAD(2), THREAD(3), THREAD(4)] })
   view.draw()
@@ -345,11 +354,11 @@ test('picking a chat adds it on the host and closes the picker; a failed mint sh
   view.draw()
   await settle()
   let root = view.draw()
-  one(root, 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   await settle()
   root = view.draw()
-  assert.deepEqual(calls.find(([endpoint]) => endpoint === 'omni-thread-add'), ['omni-thread-add', { channelId: CHANNEL_A.id, chatId: 'c2' }])
+  assert.deepEqual(calls.find(([endpoint]) => endpoint === 'omni-thread-add'), ['omni-thread-add', { chats: [{ channelId: CHANNEL_A.id, chatId: 'c2' }], title: 'Selected chats', notes: '' }])
   const problem = one(root, 'ot-picker-problem')
   assert.deepEqual([problem.props.role, text(problem)], ['alert', 'Omni cannot make chat keys; update it.'])
   assert.equal(text(root).includes(reason), false)
@@ -361,7 +370,7 @@ test('picking a chat adds it on the host and closes the picker; a failed mint sh
   logged.length = 0
   const failure = new Error('Could not reach Omni. Try again in a moment.')
   answer = endpoint => (endpoint === 'omni-thread-add' ? failure : {})
-  one(root, 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   await settle()
   assert.equal(text(one(view.draw(), 'ot-picker-problem')), 'The chat was not added.')
@@ -370,7 +379,7 @@ test('picking a chat adds it on the host and closes the picker; a failed mint sh
   // Added: the picker closes; the row comes with the team's next roster.
   added = { ok: true, threadId: 't2' }
   answer = endpoint => (endpoint === 'omni-thread-add' ? added : {})
-  one(view.draw(), 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   await settle()
   assert.equal(all(view.draw(), 'ot-picker').length, 0)
@@ -855,7 +864,7 @@ for (const [label, failure] of [['Error', new Error('PRIVATE-CHAT-LIST-ERROR')],
     t.after(() => view.unmount())
     view.draw()
     await settle()
-    one(view.draw(), 'ot-picker-chat').props.onClick()
+    submitPicked(view)
     await settle()
     const root = view.draw()
     assert.equal(text(one(root, 'ot-picker-problem')), 'The chat was not added.')
@@ -887,7 +896,7 @@ test('the picker translates known add reason codes without rendering their diagn
   for (const [reasonCode, message] of ADD_REASONS) {
     logged.length = 0
     result = { ok: false, reasonCode, reason }
-    one(view.draw(), 'ot-picker-chat').props.onClick()
+    submitPicked(view)
     await settle()
     const root = view.draw()
     assert.equal(text(one(root, 'ot-picker-problem')), message, reasonCode)
@@ -908,7 +917,7 @@ test('an unknown add reason stays generic, even if its text resembles a known me
   for (const reasonCode of [undefined, 'unknown', '__proto__', 'constructor', {}, 42]) {
     logged.length = 0
     result = { ok: false, reasonCode, reason }
-    one(view.draw(), 'ot-picker-chat').props.onClick()
+    submitPicked(view)
     await settle()
     const root = view.draw()
     assert.equal(text(one(root, 'ot-picker-problem')), 'The chat was not added.')
@@ -925,10 +934,590 @@ test('a read-only add error shows the fixed guidance and logs its raw diagnostic
   t.after(() => view.unmount())
   view.draw()
   await settle()
-  one(view.draw(), 'ot-picker-chat').props.onClick()
+  submitPicked(view)
   await settle()
   const root = view.draw()
   assert.equal(text(one(root, 'ot-picker-problem')), ADD_REASONS.find(([code]) => code === 'read_only')[1])
   assert.equal(text(root).includes(failure.message), false)
   assert.deepEqual(logged, [['Could not add the chat:', failure]])
+})
+
+test('SC9 picker retains selections across channels and submits one set only on save', async t => {
+  linked()
+  const { view } = tree(t, { roster: hooked() })
+  answer = (endpoint, body) => endpoint === 'omni-thread-chats'
+    ? { chats: [{ id: body.channelId === CHANNEL_A.id ? 'fin-1' : 'fin-2', name: 'Fin Ops', added: false }] }
+    : endpoint === 'omni-thread-add' ? { ok: true, threadId: 'fin-thread' } : {}
+  byLabel(channelOf(view.draw(), CHANNEL_A), 'Add a chat').props.onClick()
+  view.draw()
+  await settle()
+  one(view.draw(), 'ot-picker-chat').props.onClick()
+  byLabel(view.draw(), 'Channel').props.onChange({ target: { value: CHANNEL_B.id } })
+  view.draw()
+  await settle()
+  one(view.draw(), 'ot-picker-chat').props.onClick()
+  assert.equal(calls.filter(([name]) => name === 'omni-thread-add').length, 0)
+  byLabel(view.draw(), 'Thread title').props.onChange({ target: { value: 'Finance' } })
+  byLabel(view.draw(), 'Thread notes').props.onChange({ target: { value: 'Track invoices' } })
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Create thread').props.onClick()
+  await settle()
+  assert.deepEqual(calls.filter(([name]) => name === 'omni-thread-add'), [['omni-thread-add', {
+    chats: [{ channelId: CHANNEL_A.id, chatId: 'fin-1' }, { channelId: CHANNEL_B.id, chatId: 'fin-2' }], title: 'Finance', notes: 'Track invoices',
+  }]])
+})
+
+test('sidebar lists a set once, shows its automations and cancellation of its deletion question sends nothing', async t => {
+  linked()
+  const automations = [{ id: 'a1', name: 'Invoice follow-up' }]
+  const { view } = tree(t, { roster: hooked({ omniThreads: [THREAD(1, CHANNEL_A, { chatIds: ['c1', 'c3'], automations })] }) })
+  assert.equal(all(view.draw(), 'bt-thread').length, 1)
+  assert.match(text(one(view.draw(), 'ot-thread-automations')), /Invoice follow-up/)
+  answer = () => ({ ok: false, needsChoice: true, automations })
+  one(view.draw(), 'ot-thread-remove').props.onClick()
+  one(view.draw(), 'ot-thread-remove').props.onClick()
+  await settle()
+  assert.match(text(view.draw()), /What should happen to: Invoice follow-up/)
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Cancel').props.onClick()
+  assert.equal(calls.filter(([name]) => name === 'omni-thread-remove').length, 1)
+  assert.doesNotMatch(text(view.draw()), /What should happen to:/)
+})
+
+
+test('SC1 sidebar rows and threads follow each channel owner; unassigned channels stay with the default', t => {
+  linked()
+  const ownership = { defaultBotId: BOT.id, channels: { [CHANNEL_B.id]: 'dedicated' } }
+  const roster = hooked({ omniOwnership: ownership, omniThreads: [THREAD(1, CHANNEL_A, { ownerBotId: BOT.id }), THREAD(3, CHANNEL_B, { ownerBotId: 'dedicated' })] })
+  const main = tree(t, { roster }).view.draw()
+  assert.ok(channelOf(main, CHANNEL_A))
+  assert.equal(channelOf(main, CHANNEL_B), undefined)
+  const dedicated = tree(t, { roster, bot: { id: 'dedicated', name: 'Service', kind: 'omni' } }).view.draw()
+  assert.equal(channelOf(dedicated, CHANNEL_A), undefined)
+  assert.ok(channelOf(dedicated, CHANNEL_B))
+  assert.deepEqual(all(dedicated, 'bt-thread').map(node => node.props['data-thread-id']), ['t3'])
+})
+
+// #1694: the default bot shows the same Answer mode row as a dedicated bot, beside its own rows.
+const answerRow = root => nodes(root).find(node => node.type === 'button' && text(node) === 'Answer mode')
+const addBotRow = root => nodes(root).find(node => node.type === 'button' && text(node) === 'Add channel bot')
+
+test('#1694 the default bot\'s sidebar shows the Answer mode row with its saved settings, and still offers Add channel bot', async t => {
+  linked()
+  const roster = hooked({ omniOwnership: { defaultBotId: BOT.id, channels: { [CHANNEL_B.id]: BOT.id } }, omniAnswers: { [BOT.id]: { enabled: true, visibility: 'collective' } } })
+  const { view } = tree(t, { roster })
+  const root = view.draw()
+  assert.ok(addBotRow(root))
+  assert.ok(channelOf(root, CHANNEL_A))
+  assert.ok(channelOf(root, CHANNEL_B))
+  answerRow(root).props.onClick()
+  await settle()
+  assert.equal(nodes(view.draw()).find(node => node.type === 'select').props.value, 'collective')
+})
+
+// #1706: a message kept because its sender is known only by a lid Omni has no phone for yet.
+test('#1706 the bot with kept messages shows how many wait, as a status line; other bots and none show nothing', t => {
+  linked()
+  const dedicated = { id: 'dedicated', name: 'Service', kind: 'omni' }
+  const marker = root => all(root, 'ot-waiting')[0]
+  const roster = hooked({ eventsBotId: BOT.id, byId: { [BOT.id]: BOT, dedicated }, omniOwnership: { defaultBotId: BOT.id, channels: { [CHANNEL_B.id]: 'dedicated' } }, omniAnswerWaiting: { dedicated: 1 } })
+  const one = marker(tree(t, { roster, bot: dedicated }).view.draw())
+  assert.equal(one.props.role, 'status')
+  assert.equal(one.props['aria-label'], '1 message waiting: sender not matched yet')
+  assert.equal(text(one), '1message waiting: sender not matched yet')
+  assert.match(one.props.title, /does not know this sender's phone yet/)
+  assert.equal(marker(tree(t, { roster }).view.draw()), undefined, 'the default bot has none waiting')
+  const two = hooked({ ...roster, omniAnswerWaiting: { dedicated: 2 } })
+  assert.equal(marker(tree(t, { roster: two, bot: dedicated }).view.draw()).props['aria-label'], '2 messages waiting: sender not matched yet')
+  for (const count of [0, -1, 1.5, '3', null]) assert.equal(marker(tree(t, { roster: hooked({ ...roster, omniAnswerWaiting: { dedicated: count } }), bot: dedicated }).view.draw()), undefined, String(count))
+})
+
+test('#1694 a saved default bot that was removed is ignored in the sidebar: the default falls back as when unset', t => {
+  linked()
+  const dedicated = { id: 'dedicated', name: 'Service', kind: 'omni' }
+  const roster = hooked({ eventsBotId: BOT.id, byId: { [BOT.id]: BOT, dedicated }, omniOwnership: { defaultBotId: 'removed-bot', channels: { [CHANNEL_B.id]: 'dedicated' } } })
+  const main = tree(t, { roster }).view.draw()
+  assert.ok(channelOf(main, CHANNEL_A), 'the unassigned channel is the fallback default\'s')
+  assert.equal(channelOf(main, CHANNEL_B), undefined)
+  assert.ok(addBotRow(main))
+  const other = tree(t, { roster, bot: dedicated }).view.draw()
+  assert.equal(channelOf(other, CHANNEL_A), undefined)
+  assert.ok(channelOf(other, CHANNEL_B))
+  assert.equal(addBotRow(other), undefined)
+})
+
+test('SC2 sidebar creation proposes first; only the separate confirmation button commits', async t => {
+  calls.length = 0
+  const view = mount(() => react.createElement(ui.ChannelBotForm, { channels: [CHANNEL_A], roster: {}, onClose: () => {} }))
+  t.after(() => view.unmount())
+  answer = endpoint => endpoint === 'propose_answer_bot' ? { proposalId: 'proposal-1' } : { botId: 'dedicated' }
+  let root = view.draw()
+  byLabel(root, 'Bot name').props.onChange({ target: { value: 'Service' } })
+  root = view.draw()
+  nodes(root).find(node => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked: true } })
+  root = view.draw()
+  await nodes(root).find(node => node.type === 'button' && text(node) === 'Review hand-over').props.onClick()
+  assert.deepEqual(calls, [['propose_answer_bot', { name: 'Service', channelIds: [CHANNEL_A.id] }]])
+  root = view.draw()
+  await nodes(root).find(node => node.type === 'button' && text(node) === 'Confirm hand-over').props.onClick()
+  assert.deepEqual(calls.at(-1), ['confirm_answer_bot', { proposalId: 'proposal-1' }])
+})
+
+
+test('answer settings start isolated and save one owner setting with read-only additions and shared notes', async t => {
+  calls.length = 0
+  answer = () => ({})
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: {} }))
+  t.after(() => view.unmount())
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  const select = nodes(view.draw()).find(node => node.type === 'select')
+  assert.equal(select.props.value, 'isolated')
+  select.props.onChange({ target: { value: 'collective' } })
+  const enabled = () => byLabel(view.draw(), 'Answer new messages')
+  assert.deepEqual([enabled().type, enabled().props.role, enabled().props['aria-checked']], ['button', 'switch', false])
+  enabled().props.onClick()
+  await settle()
+  assert.equal(enabled().props['aria-checked'], true)
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings').props.onClick()
+  await settle()
+  // New children train and graduation stays off unless staff change them (RFC-0001).
+  assert.deepEqual(calls.at(-1), ['omni-answer-settings', { botId: 'dedicated', enabled: true, visibility: 'collective', allowedTools: [], sharedNotes: '', newChildMode: 'training', graduateAfter: null, resumeAfterMs: 1_800_000, knowledgeFolder: null }])
+  assert.deepEqual(plain(ui.permissionMenuOf({ answerChild: true })).map(group => group.items.map(item => [item.value, item.checked])), [[['training', true], ['sending', false]]])
+})
+
+// An Omni bot whose every turn fails on its tool list (#1699) is repaired from its own place in
+// the sidebar: one staff action, one host call. The default bot has the row too: it can be a
+// channel bot Omni made on its own Session, with no new conversation to move to.
+test('every Omni bot offers Repair tools, the default one included, which asks the host once and says what follows or why not', async t => {
+  linked()
+  const roster = hooked({ omniOwnership: { defaultBotId: 'omni-bot', channels: {} } })
+  const { view } = tree(t, { roster, bot: { id: 'dedicated', kind: 'omni', name: 'Service' } })
+  const repair = () => nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Repair tools')
+  answer = endpoint => (endpoint === 'repair_tool_series' ? { botId: 'dedicated', next: 'fresh-tools' } : {})
+  repair().props.onClick()
+  await settle()
+  assert.deepEqual(calls.filter(([endpoint]) => endpoint === 'repair_tool_series'), [['repair_tool_series', { botId: 'dedicated' }]])
+  const said = role => nodes(view.draw()).find(node => node.props?.role === role)
+  assert.equal(text(said('status')), 'Done. Its next turn starts with all its tools: send it a message.')
+  answer = endpoint => (endpoint === 'repair_tool_series' ? Object.assign(new Error('Only a Bot that operates Omni has its tools repaired here.'), { code: 'bot/refused' }) : {})
+  repair().props.onClick()
+  await settle()
+  assert.equal(said('status'), undefined)
+  assert.match(text(said('alert')), /operates Omni/)
+  const main = tree(t, { roster, bot: { id: 'omni-bot', kind: 'omni', name: 'Omni' } }).view
+  const mainRepair = nodes(main.draw()).find(node => node.type === 'button' && text(node) === 'Repair tools')
+  assert.ok(mainRepair, 'the default bot has the row')
+  calls.length = 0
+  answer = endpoint => (endpoint === 'repair_tool_series' ? { botId: 'omni-bot', next: 'fresh-tools' } : {})
+  mainRepair.props.onClick()
+  await settle()
+  assert.deepEqual(calls.filter(([endpoint]) => endpoint === 'repair_tool_series'), [['repair_tool_series', { botId: 'omni-bot' }]])
+})
+
+test('an answer child\'s row names its sending mode at a glance, and its menu switches it through the staff action', async () => {
+  calls.length = 0
+  answer = () => ({})
+  const roster = hooked()
+  const rowProps = ui.rowPropsOf({ roster }, roster.omniRowProps)
+  const child = extra => THREAD(1, CHANNEL_A, { answerChild: true, permissions: { sends: 'ask', reactions: 'list' }, ownPermissions: {}, defaultPermissions: { sends: 'allow', reactions: 'any' }, ...extra })
+  const training = mount(() => react.createElement(ui.ThreadRow, { thread: child({ sendingMode: 'training', approvedStreak: 2, graduateAfter: 5 }), actions: {}, rowProps }))
+  let root = training.draw()
+  assert.equal(text(one(root, 'ot-mode')), 'Training')
+  assert.equal(one(root, 'ot-mode').props['data-mode'], 'training')
+  assert.match(one(root, 'bt-thread').props['aria-label'], /^Chat 1, Training: Asks you before each send$/)
+  // Marked for the narrow layout, where the mode drops under the name.
+  assert.equal(one(root, 'ot-thread').props['data-answer'], true)
+  assert.equal(one(root, 'ot-thread-free'), undefined)
+  const more = () => one(training.draw(), 'ot-thread-more')
+  assert.equal(more().props['aria-label'], 'Sending mode in Chat 1')
+  more().props.onClick()
+  root = training.draw()
+  const items = all(one(root, 'ot-thread-menu'), 'ot-thread-menu-item')
+  assert.deepEqual(items.map(item => [item.props['data-value'], item.props['aria-checked'], text(item)]), [['training', true, 'Training: ask before each send'], ['sending', false, 'Sending: send without asking']])
+  assert.equal(text(one(root, 'ot-thread-menu-note')), '2 of 5 approved drafts in a row. At 5 it switches to sending.')
+  items[1].props.onClick()
+  await settle()
+  assert.deepEqual(calls, [['set_child_sending', { threadId: 't1', mode: 'sending' }]])
+  training.unmount()
+  // Sending: named so, and no progress line; with graduation off a training child shows none either.
+  const sending = mount(() => react.createElement(ui.ThreadRow, { thread: child({ sendingMode: 'sending', approvedStreak: 5, graduateAfter: 5, permissions: { sends: 'allow', reactions: 'list' } }), actions: {}, rowProps }))
+  assert.equal(text(one(sending.draw(), 'ot-mode')), 'Sending')
+  assert.equal(ui.freeMarkOf(child({ sendingMode: 'sending', permissions: { sends: 'allow' } })), null)
+  one(sending.draw(), 'ot-thread-more').props.onClick()
+  assert.equal(one(sending.draw(), 'ot-thread-menu-note'), undefined)
+  sending.unmount()
+  assert.equal(ui.answerModeOf(child({ sendingMode: 'training', graduateAfter: null })).progress, null)
+  assert.equal(ui.answerModeOf(THREAD(2)), null)
+  // An ordinary thread keeps its own row: no mode, its own menu.
+  assert.deepEqual(plain(ui.permissionMenuOf(THREAD(2)).map(group => group.field)), ['sends', 'reactions'])
+})
+
+test('answer settings choose the new-child default and optional graduation, off until staff turn it on', async t => {
+  calls.length = 0
+  answer = () => ({})
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: { enabled: true, visibility: 'isolated', allowedTools: [], sharedNotes: '', newChildMode: 'training', graduateAfter: null } }))
+  t.after(() => view.unmount())
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  const field = label => nodes(view.draw()).find(node => node.type === 'label' && text(node).startsWith(label))
+  const note = label => text(one(nodes(view.draw()).find(node => classOf(node).includes('bt-field') && text(node).startsWith(label)), 'bt-note'))
+  assert.equal(field('Approved drafts in a row'), undefined, 'no count while graduation is off')
+  // Short choice names on the team's select, so a narrow sidebar never cuts them; the note says what each does.
+  const mode = nodes(field('New children start in')).find(node => node.type === 'select')
+  assert.deepEqual([classOf(mode), mode.props.value, ...nodes(mode).filter(node => node.type === 'option').map(text)], [['bt-select'], 'training', 'Training', 'Sending'])
+  assert.equal(note('New children start in'), 'A new child asks you before each send.')
+  assert.equal(note('Visibility'), 'Each child sees only its own chat.')
+  mode.props.onChange({ target: { value: 'sending' } })
+  await settle()
+  assert.equal(note('New children start in'), 'A new child sends without asking.')
+  const graduation = () => byLabel(view.draw(), 'Switch a training child to sending by itself')
+  assert.deepEqual([graduation().props.role, graduation().props['aria-checked'], classOf(graduation())], ['switch', false, ['bt-switch']])
+  graduation().props.onClick()
+  await settle()
+  const count = () => nodes(field('Approved drafts in a row')).find(node => node.type === 'input')
+  assert.deepEqual([count().props.value, count().props.min, count().props.max, classOf(count())], ['5', 1, 100, ['bt-input', 'ot-answer-count']])
+  const save = () => nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings')
+  count().props.onChange({ target: { value: '0' } })
+  await settle()
+  assert.equal(save().props.disabled, true)
+  assert.equal(count().props['aria-invalid'], true)
+  count().props.onChange({ target: { value: '4' } })
+  await settle()
+  // The read-only tools are named in plain words on the team's switches; the tool's name is only the tooltip.
+  const tools = all(byLabel(view.draw(), 'Children may also'), 'ot-answer-switch')
+  assert.deepEqual(tools.map(row => [text(row), row.props.title]), [['Read files', 'read'], ['Read images', 'read_image'], ['Find files by name', 'glob'], ['Search inside files', 'grep']])
+  byLabel(view.draw(), 'Search inside files').props.onClick()
+  await settle()
+  assert.deepEqual([classOf(save()), classOf(nodes(field('Shared notes')).find(node => node.type === 'textarea'))], [['bt-soft', 'bt-soft-sm'], ['bt-input', 'bt-input-area']])
+  save().props.onClick()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['omni-answer-settings', { botId: 'dedicated', enabled: true, visibility: 'isolated', allowedTools: ['grep'], sharedNotes: '', newChildMode: 'sending', graduateAfter: 4, resumeAfterMs: 1_800_000, knowledgeFolder: null }])
+})
+
+// Issue #1690: the shared notes field takes what the host takes; a thread's own notes stay at 8000.
+test('the shared notes field holds the host\'s 32000 characters and a new thread\'s notes stay at 8000', async t => {
+  calls.length = 0
+  answer = () => ({})
+  const settings = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: { enabled: true, visibility: 'collective', allowedTools: [], sharedNotes: '', newChildMode: 'training', graduateAfter: null } }))
+  t.after(() => settings.unmount())
+  nodes(settings.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  const shared = nodes(nodes(settings.draw()).find(node => node.type === 'label' && text(node).startsWith('Shared notes'))).find(node => node.type === 'textarea')
+  assert.deepEqual([shared.props.maxLength, SHARED_NOTES_MAX], [32000, 32000])
+  linked()
+  const { view } = tree(t, { roster: hooked() })
+  answer = endpoint => endpoint === 'omni-thread-chats' ? { chats: [] } : {}
+  byLabel(channelOf(view.draw(), CHANNEL_A), 'Add a chat').props.onClick()
+  view.draw()
+  await settle()
+  assert.equal(byLabel(view.draw(), 'Thread notes').props.maxLength, 8000)
+})
+
+// RFC-0001 SC7 in the sidebar: a paused child shows the pause, its time left and Resume.
+test('a paused answer child shows the pause under its name with the time left, and Resume sends the staff action', async () => {
+  calls.length = 0
+  answer = () => ({})
+  const roster = hooked()
+  const rowProps = ui.rowPropsOf({ roster }, roster.omniRowProps)
+  const now = Date.now()
+  const child = extra => THREAD(1, CHANNEL_A, { answerChild: true, sendingMode: 'training', approvedStreak: 0, graduateAfter: null, permissions: { sends: 'ask', reactions: 'list' }, ownPermissions: {}, ...extra })
+  const paused = mount(() => react.createElement(ui.ThreadRow, { thread: child({ paused: true, pausedUntil: now + 12 * 60_000 - 1 }), actions: {}, rowProps }))
+  let root = paused.draw()
+  assert.equal(one(root, 'ot-thread').props['data-paused'], true)
+  // The mode gives way to the pause line; the name keeps its own line.
+  assert.equal(one(one(root, 'bt-thread'), 'ot-mode'), undefined)
+  const line = one(root, 'ot-paused')
+  assert.equal(text(one(line, 'ot-mode')), 'Paused')
+  assert.equal(one(line, 'ot-mode').props['data-mode'], 'paused')
+  assert.equal(text(one(line, 'ot-paused-left')), '12 min left')
+  assert.match(one(root, 'bt-thread').props['aria-label'], /^Chat 1, Training: Asks you before each send, Paused, 12 min left$/)
+  const button = one(line, 'ot-resume')
+  assert.deepEqual([button.type, classOf(button), button.props['aria-label'], text(button)], ['button', ['bt-soft', 'bt-soft-sm', 'ot-resume'], 'Resume answering in Chat 1', 'Resume'])
+  button.props.onClick()
+  await settle()
+  assert.deepEqual(calls, [['resume_answer_child', { threadId: 't1' }]])
+  // A refused resume says so in the row.
+  answer = () => { throw new Error('nope') }
+  one(paused.draw(), 'ot-resume').props.onClick()
+  await settle()
+  assert.equal(text(one(paused.draw(), 'ot-thread-problem')), 'Could not resume this chat. Try again.')
+  paused.unmount()
+  // Not paused: the mode pill is back, and no pause line.
+  const answering = mount(() => react.createElement(ui.ThreadRow, { thread: child({}), actions: {}, rowProps }))
+  root = answering.draw()
+  assert.deepEqual([text(one(root, 'ot-mode')), one(root, 'ot-paused'), one(root, 'ot-thread').props['data-paused']], ['Training', undefined, undefined])
+  answering.unmount()
+})
+
+test('pauseOf names the time left in plain words, says when it is resuming, and is null for any other thread', () => {
+  const at = Date.parse('2026-11-12T12:00:00.000Z')
+  const paused = pausedUntil => ({ answerChild: true, paused: true, pausedUntil })
+  assert.equal(ui.pauseOf(paused(at + 30 * 60_000), at).left, '30 min left')
+  assert.equal(ui.pauseOf(paused(at + 29 * 60_000 + 59_000), at).left, '30 min left')
+  assert.equal(ui.pauseOf(paused(at + 1000), at).left, '1 min left')
+  assert.equal(ui.pauseOf(paused(at + 60 * 60_000), at).left, '1 h left')
+  assert.equal(ui.pauseOf(paused(at + 95 * 60_000), at).left, '1 h 35 min left')
+  assert.equal(ui.pauseOf(paused(at), at).left, 'resuming…')
+  assert.equal(ui.pauseOf(paused(null), at).left, 'until you resume it')
+  assert.equal(ui.pauseOf({ answerChild: true, paused: false }, at), null)
+  assert.equal(ui.pauseOf({ paused: true, pausedUntil: at + 1000 }, at), null)
+  assert.equal(ui.pauseOf(THREAD(2), at), null)
+})
+
+test('answer settings bind each child to its person only when staff switch it on, and send it off again', async t => {
+  calls.length = 0
+  answer = () => ({})
+  const value = { enabled: true, visibility: 'isolated', allowedTools: [], sharedNotes: '', newChildMode: 'training', graduateAfter: null }
+  const open = view => { nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick() }
+  const control = view => nodes(view.draw()).find(node => node.props?.role === 'switch' && node.props['aria-label'] === 'Bind each child to its person')
+  const save = async view => { nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings').props.onClick(); await settle() }
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value }))
+  t.after(() => view.unmount())
+  open(view)
+  await settle()
+  assert.equal(control(view).props['aria-checked'], false)
+  await save(view)
+  assert.equal('personBinding' in calls.at(-1)[1], false, 'a bot that never used it saves as before')
+  open(view)
+  await settle()
+  control(view).props.onClick()
+  await settle()
+  assert.equal(control(view).props['aria-checked'], true)
+  await save(view)
+  assert.equal(calls.at(-1)[1].personBinding, true)
+  const on = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: { ...value, personBinding: true } }))
+  t.after(() => on.unmount())
+  open(on)
+  await settle()
+  assert.equal(control(on).props['aria-checked'], true)
+  control(on).props.onClick()
+  await settle()
+  await save(on)
+  assert.equal(calls.at(-1)[1].personBinding, false)
+})
+
+test('answer settings set the quiet interval in whole minutes, 30 by default, one to a day', async t => {
+  calls.length = 0
+  answer = () => ({})
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: { enabled: true, visibility: 'isolated', allowedTools: [], sharedNotes: '', newChildMode: 'training', graduateAfter: null } }))
+  t.after(() => view.unmount())
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  const field = () => nodes(view.draw()).find(node => node.type === 'label' && text(node).startsWith('Resume a paused child after'))
+  const input = () => nodes(field()).find(node => node.type === 'input')
+  const save = () => nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings')
+  assert.deepEqual([input().props.value, input().props.min, input().props.max, classOf(input()), text(field()).endsWith('minutes')], ['30', 1, 1440, ['bt-input', 'ot-answer-count'], true])
+  for (const value of ['0', '1441', '2.5', '']) {
+    input().props.onChange({ target: { value } })
+    await settle()
+    assert.deepEqual([save().props.disabled, input().props['aria-invalid']], [true, true], value)
+  }
+  input().props.onChange({ target: { value: '45' } })
+  await settle()
+  assert.equal(save().props.disabled, false)
+  save().props.onClick()
+  await settle()
+  assert.equal(calls.at(-1)[1].resumeAfterMs, 45 * 60_000)
+  const custom = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: { enabled: true, resumeAfterMs: 5 * 60_000 } }))
+  nodes(custom.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  assert.equal(nodes(nodes(custom.draw()).find(node => node.type === 'label' && text(node).startsWith('Resume a paused child after'))).find(node => node.type === 'input').props.value, '5')
+  custom.unmount()
+})
+
+test('#1689 answer settings name a knowledge folder in a text field with its note; empty saves none, and the allowed tools stay as staff set them', async t => {
+  calls.length = 0
+  answer = () => ({})
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: { enabled: true, visibility: 'isolated', allowedTools: ['read_image'], sharedNotes: '', knowledgeFolder: '/srv/answers' } }))
+  t.after(() => view.unmount())
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  const field = () => nodes(view.draw()).find(node => node.type === 'label' && text(node).startsWith('Knowledge folder'))
+  const input = () => nodes(field()).find(node => node.type === 'input')
+  const note = nodes(view.draw()).find(node => node.type === 'span' && classOf(node).includes('bt-note') && /knowledge|folder/i.test(text(node)) && /nowhere else/.test(text(node)))
+  assert.deepEqual([input().props.type, input().props.value, classOf(input())], ['text', '/srv/answers', ['bt-input', 'ot-answer-folder']])
+  assert.match(text(note), /children read, find and search files there, and nowhere else/)
+  const save = async () => {
+    nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings').props.onClick()
+    await settle()
+    return calls.at(-1)
+  }
+  assert.deepEqual((await save())[1], { botId: 'dedicated', enabled: true, visibility: 'isolated', allowedTools: ['read_image'], sharedNotes: '', newChildMode: 'training', graduateAfter: null, resumeAfterMs: 1_800_000, knowledgeFolder: '/srv/answers' })
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  input().props.onChange({ target: { value: '  /srv/other answers  ' } })
+  await settle()
+  assert.equal((await save())[1].knowledgeFolder, '/srv/other answers')
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  await settle()
+  input().props.onChange({ target: { value: '   ' } })
+  await settle()
+  const cleared = (await save())[1]
+  assert.deepEqual([cleared.knowledgeFolder, cleared.allowedTools], [null, ['read_image']])
+  // The host's refusal reaches staff as it words it, and the settings stay open.
+  for (const refusal of [KNOWLEDGE_FOLDER_REFUSAL]) {
+    answer = () => { throw new Error(refusal) }
+    nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+    await settle()
+    input().props.onChange({ target: { value: 'answers' } })
+    await settle()
+    await save()
+    assert.deepEqual([text(one(view.draw(), 'ot-picker-problem')), input().props.value], [refusal, 'answers'])
+    nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+    await settle()
+  }
+  answer = () => ({})
+})
+
+// #1707 in the sidebar: a child whose person needs someone from the team shows it under its
+// name, with the child's reason (whole on hover, opened by a click) and staff's Dismiss.
+test('a child that needs a person shows the badge and its reason under its name, and Dismiss sends the staff action', async () => {
+  calls.length = 0
+  answer = () => ({})
+  const roster = hooked()
+  const rowProps = ui.rowPropsOf({ roster }, roster.omniRowProps)
+  const reason = 'Wants to change the delivery address of an order that already left.'
+  const child = extra => THREAD(1, CHANNEL_A, { answerChild: true, sendingMode: 'training', approvedStreak: 0, graduateAfter: null, permissions: { sends: 'ask', reactions: 'list' }, ownPermissions: {}, ...extra })
+  const needs = mount(() => react.createElement(ui.ThreadRow, { thread: child({ needsStaff: { at: Date.now(), reason } }), actions: {}, rowProps }))
+  let root = needs.draw()
+  assert.equal(one(root, 'ot-thread').props['data-needs'], true)
+  // The mode keeps its place in the row; the badge has a line of its own.
+  assert.equal(text(one(one(root, 'bt-thread'), 'ot-mode')), 'Training')
+  const line = one(root, 'ot-needs')
+  assert.equal(line.props.title, `Needs a person from the team: ${reason}`)
+  assert.deepEqual([text(one(line, 'ot-mode')), one(line, 'ot-mode').props['data-mode']], ['Needs a person', 'needs'])
+  assert.equal(one(root, 'bt-thread').props['aria-label'], `Chat 1, Training: Asks you before each send, Needs a person: ${reason}`)
+  const why = one(line, 'ot-needs-why')
+  assert.deepEqual([why.type, why.props['aria-expanded'], why.props['aria-label'], text(why)], ['button', false, `Why Chat 1 needs a person: ${reason}`, reason])
+  why.props.onClick()
+  await settle()
+  assert.equal(one(needs.draw(), 'ot-needs-why').props['aria-expanded'], true)
+  const button = one(line, 'ot-dismiss')
+  assert.deepEqual([button.type, classOf(button), button.props['aria-label'], text(button)], ['button', ['bt-soft', 'bt-soft-sm', 'ot-dismiss'], 'Dismiss: Chat 1 needs a person', 'Dismiss'])
+  button.props.onClick()
+  await settle()
+  assert.deepEqual(calls, [['dismiss_needs_staff', { threadId: 't1' }]])
+  // A refused dismiss says so in the row.
+  answer = () => { throw new Error('nope') }
+  one(needs.draw(), 'ot-dismiss').props.onClick()
+  await settle()
+  assert.equal(text(one(needs.draw(), 'ot-thread-problem')), 'Could not dismiss this. Try again.')
+  needs.unmount()
+  answer = () => ({})
+  // No mark, or not an answer child: no line.
+  for (const thread of [child({}), THREAD(1, CHANNEL_A, { needsStaff: { at: 1, reason } })]) {
+    const view = mount(() => react.createElement(ui.ThreadRow, { thread, actions: {}, rowProps }))
+    root = view.draw()
+    assert.deepEqual([one(root, 'ot-needs'), one(root, 'ot-thread').props['data-needs']], [undefined, undefined])
+    view.unmount()
+  }
+})
+
+test('answer settings name a staff chat from the bot\'s channels, never a chat a child answers, and save it or clear it', async t => {
+  calls.length = 0
+  const chats = [{ id: 'c1', name: 'Chat 1', added: true }, { id: 'c9', name: 'Team room', added: false }]
+  answer = endpoint => (endpoint === 'omni-thread-chats' ? { chats } : {})
+  const threads = [THREAD(1, CHANNEL_A, { answerChild: true, chatIds: ['c1'] })]
+  let value = {}
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value, channels: [CHANNEL_A], threads }))
+  t.after(() => { view.unmount(); answer = () => ({}) })
+  const open = async () => {
+    nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+    // The open settings read the chats in an effect, which runs on the next draw.
+    view.draw()
+    await settle()
+    await settle()
+  }
+  await open()
+  assert.deepEqual(calls, [['omni-thread-chats', { channelId: CHANNEL_A.id }]])
+  const staff = () => one(view.draw(), 'ot-answer-staff')
+  const label = () => nodes(view.draw()).find(node => node.props?.className === 'bt-field-label' && /Staff chat/.test(text(node)))
+  assert.equal(text(label()), 'Staff chat when a person is needed')
+  assert.deepEqual(nodes(staff()).filter(node => node.type === 'option').map(node => [node.props.value, text(node)]), [['', 'None'], ['c9', 'Team room']])
+  assert.equal(staff().props.value, '')
+  const save = () => nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings').props.onClick()
+  staff().props.onChange({ target: { value: 'c9' } })
+  await save()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['omni-answer-settings', { botId: 'dedicated', enabled: false, visibility: 'isolated', allowedTools: [], sharedNotes: '', newChildMode: 'training', graduateAfter: null, resumeAfterMs: 1_800_000, knowledgeFolder: null, needsStaffChatId: 'c9' }])
+  // Once saved, None clears it.
+  value = { needsStaffChatId: 'c9' }
+  await open()
+  assert.equal(staff().props.value, 'c9')
+  staff().props.onChange({ target: { value: '' } })
+  await save()
+  await settle()
+  assert.equal(calls.at(-1)[1].needsStaffChatId, null)
+})
+
+// #1713: staff write the one reply a person no rule lets in gets, and read who asked.
+test('answer settings take the reply to people who are not let in, send it only while set or cleared, and list the requests when shown', async t => {
+  calls.length = 0
+  const requests = [
+    { instanceId: CHANNEL_A.id, chatUuid: 'c7', senders: ['5500000000042'], text: 'Can I join?', firstAt: 2_000, lastAt: 3_000, count: 2 },
+    { instanceId: CHANNEL_A.id, chatUuid: 'c8', senders: ['100000000000042', '5500000000043'], text: 'Hello', firstAt: 1_000, lastAt: 1_000, count: 1 },
+  ]
+  answer = endpoint => (endpoint === 'omni-answer-requests' ? { count: requests.length, requests } : {})
+  let value = {}
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value }))
+  t.after(() => { view.unmount(); answer = () => ({}) })
+  const open = async () => {
+    nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+    view.draw()
+    await settle()
+  }
+  await open()
+  // Nothing is read until staff show the requests.
+  assert.deepEqual(calls, [])
+  const field = () => one(view.draw(), 'ot-answer-stranger')
+  const label = nodes(view.draw()).find(node => node.type === 'label' && text(node).startsWith('Reply to people who are not let in'))
+  assert.ok(label)
+  assert.ok(nodes(view.draw()).some(node => node.props?.className === 'bt-note' && text(node) === 'Sent once a day to each person no rule lets in. Empty: no reply.'))
+  assert.deepEqual([field().props.value, field().props.maxLength], ['', 1000])
+  const save = async () => { nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Save answer settings').props.onClick(); await settle() }
+  // A save closes the settings.
+  await save()
+  assert.equal('strangerReply' in calls.at(-1)[1], false)
+  await open()
+  field().props.onChange({ target: { value: '  Ask for an invite.  ' } })
+  await save()
+  assert.equal(calls.at(-1)[1].strangerReply, 'Ask for an invite.')
+  value = { strangerReply: 'Ask for an invite.' }
+  await open()
+  field().props.onChange({ target: { value: '' } })
+  await save()
+  assert.equal(calls.at(-1)[1].strangerReply, null)
+  // Shown: the count, then each request newest first as the host sends them.
+  await open()
+  const group = () => nodes(view.draw()).find(node => node.props?.['aria-label'] === 'Requests')
+  assert.equal(text(nodes(group()).find(node => node.props?.className === 'bt-field-label')), 'Requests')
+  nodes(group()).find(node => node.type === 'button' && text(node) === 'Show').props.onClick()
+  view.draw()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['omni-answer-requests', { botId: 'dedicated' }])
+  assert.equal(text(nodes(group()).find(node => node.props?.className === 'bt-field-label')), 'Requests (2)')
+  const rows = nodes(group()).filter(node => node.type === 'li')
+  assert.deepEqual(rows.map(row => [text(one(row, 'ot-request-who')), text(one(row, 'ot-request-text')), /2 messages|1 message/.exec(text(row))?.[0]]),
+    [['5500000000042', 'Can I join?', '2 messages'], ['100000000000042 · 5500000000043', 'Hello', '1 message']])
+})
+
+// #1732: a request whose chat a code from a staff list let in says so, so staff do not let them in again.
+test('a request row a code let in reads "Admitted by code"; the others do not', async t => {
+  calls.length = 0
+  const requests = [
+    { instanceId: CHANNEL_A.id, chatUuid: 'c7', senders: ['5500000000042'], text: 'Can I join?', firstAt: 2_000, lastAt: 3_000, count: 2, admitted: { at: 4_000, by: 'code' } },
+    { instanceId: CHANNEL_A.id, chatUuid: 'c8', senders: ['5500000000043'], text: 'Hello', firstAt: 1_000, lastAt: 1_000, count: 1 },
+  ]
+  answer = endpoint => (endpoint === 'omni-answer-requests' ? { count: requests.length, requests } : {})
+  const view = mount(() => react.createElement(ui.AnswerSettings, { bot: { id: 'dedicated' }, value: {} }))
+  t.after(() => { view.unmount(); answer = () => ({}) })
+  nodes(view.draw()).find(node => node.type === 'button' && text(node) === 'Answer mode').props.onClick()
+  view.draw()
+  await settle()
+  const group = () => nodes(view.draw()).find(node => node.props?.['aria-label'] === 'Requests')
+  nodes(group()).find(node => node.type === 'button' && text(node) === 'Show').props.onClick()
+  view.draw()
+  await settle()
+  const rows = nodes(group()).filter(node => node.type === 'li')
+  assert.deepEqual(rows.map(row => nodes(row).filter(node => node.props?.className === 'ot-picker-tag').map(text)), [['Admitted by code'], []])
+  assert.ok(Object.hasOwn(STRINGS, 'Admitted by code'))
 })
