@@ -176,6 +176,17 @@ describe('Meta-compatible provider (Kapso)', () => {
   const received = () => bus.published.filter((e) => e.type === 'message.received');
 
   describe('inbound webhook', () => {
+    test('returns a retryable response and publishes a redelivery after a bus failure', async () => {
+      const body = inboundBody(META_PHONE_ID, 'wamid.retry');
+      const signature = `sha256=${await hmacHex(body, APP_SECRET)}`;
+      spyOn(bus, 'publish').mockRejectedValueOnce(new Error('bus down'));
+      const first = await handleMetaWebhook(post(body, { 'x-hub-signature-256': signature }), plugin, APP_SECRET, '');
+      const second = await handleMetaWebhook(post(body, { 'x-hub-signature-256': signature }), plugin, APP_SECRET, '');
+      expect(first.status).toBe(503);
+      expect(second.status).toBe(200);
+      expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.retry']);
+    });
+
     test('a Kapso-signed Meta-format webhook verifies and dispatches (no META_APP_SECRET needed)', async () => {
       const body = inboundBody(KAPSO_PHONE_ID, 'wamid.kapso-1');
       const response = await handleMetaWebhook(

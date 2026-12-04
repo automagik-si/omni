@@ -719,52 +719,39 @@ export class ZenviaPlugin extends BaseChannelPlugin {
   }
 
   private async publishInboundMessage(instanceId: string, msg: ZenviaInboundMessage): Promise<boolean> {
-    if (msg.contents.length > 1) {
-      this.logger.warn('[zenvia] inbound message has several contents — only the first is used', {
+    let published = false;
+    for (const [index, entry] of msg.contents.entries()) {
+      const content = extractInboundContent(entry);
+      if (!content || !this.sanitizeInboundContent(instanceId, msg.id, content)) continue;
+
+      const from = toZenviaPhone(msg.from);
+      const senderName = msg.visitor?.name ?? msg.visitor?.firstName;
+      const parsedTs = msg.timestamp ? Date.parse(msg.timestamp) : Number.NaN;
+      const platformTimestampMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+
+      const timings = this.captureInboundTimings(platformTimestampMs);
+
+      const correlationId = await this.emitMessageReceived({
         instanceId,
-        messageId: msg.id,
-        contents: msg.contents.length,
+        externalId: index === 0 ? msg.id : `${msg.id}:${index}`,
+        chatId: from,
+        from,
+        senderName,
+        content: {
+          type: content.type,
+          text: content.text ?? content.caption,
+          mediaId: content.mediaId,
+          mimeType: content.mimeType,
+        },
+        replyToId: msg.idRef,
+        rawPayload: buildRawPayload(msg, content, senderName, platformTimestampMs),
+        timings,
       });
+      if (timings) this.captureT2(correlationId, timings);
+
+      published = true;
     }
-
-    const first = msg.contents[0];
-    const content = first ? extractInboundContent(first) : null;
-    if (!content) {
-      this.logger.warn('[zenvia] inbound message has no extractable content', {
-        instanceId,
-        messageId: msg.id,
-        type: first?.type,
-      });
-      return false;
-    }
-
-    if (!this.sanitizeInboundContent(instanceId, msg.id, content)) return false;
-
-    const from = toZenviaPhone(msg.from);
-    const senderName = msg.visitor?.name ?? msg.visitor?.firstName;
-    const parsedTs = msg.timestamp ? Date.parse(msg.timestamp) : Number.NaN;
-    const platformTimestampMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
-
-    const timings = this.captureInboundTimings(platformTimestampMs);
-
-    const correlationId = await this.emitMessageReceived({
-      instanceId,
-      externalId: msg.id,
-      chatId: from,
-      from,
-      senderName,
-      content: {
-        type: content.type,
-        text: content.text ?? content.caption,
-        mediaId: content.mediaId,
-        mimeType: content.mimeType,
-      },
-      replyToId: msg.idRef,
-      rawPayload: buildRawPayload(msg, content, senderName, platformTimestampMs),
-      timings,
-    });
-    if (timings) this.captureT2(correlationId, timings);
-    return true;
+    return published;
   }
 
   private sanitizeInboundContent(instanceId: string, messageId: string, content: ExtractedInboundContent): boolean {

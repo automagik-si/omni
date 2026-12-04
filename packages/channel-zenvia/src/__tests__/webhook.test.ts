@@ -93,6 +93,22 @@ describe('Zenvia webhook', () => {
     expect(event?.rawPayload).toMatchObject({ pushName: 'Test Contact' });
   });
 
+  it('publishes each supported content with a stable distinct id', async () => {
+    const payload = messageEvent({
+      id: 'm-multi',
+      contents: [
+        { type: 'text', text: 'first' },
+        { type: 'text', text: 'second' },
+      ],
+    });
+    await plugin.handleWebhook(post(payload));
+    await plugin.handleWebhook(post(payload));
+    expect(received(eventBus).map((e) => [e.externalId, (e.content as { text: string }).text])).toEqual([
+      ['m-multi', 'first'],
+      ['m-multi:1', 'second'],
+    ]);
+  });
+
   it('drops redelivered events by message id', async () => {
     const payload = messageEvent({ id: 'm-dup', contents: [{ type: 'text', text: 'Hi' }] });
     await plugin.handleWebhook(post(payload));
