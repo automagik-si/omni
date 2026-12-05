@@ -100,6 +100,8 @@ describe("Omni's plugins and the Omni they need", () => {
       'Omni 2.261023.14 serves no GET /api/v2/chats/{}/backfill/{} (src/host/backfill.js): raise engines.omni',
       'Omni 2.261023.14 serves no POST /api/v2/chats/{}/backfill/{}/cancel (src/host/backfill.js): raise engines.omni',
       'Omni 2.261023.14 serves no GET /api/v2/chats/{}/coverage (src/host/reading.js): raise engines.omni',
+      'Omni 2.261023.14 serves no GET /api/v2/connectors/{} (src/host/omni-api.js): raise engines.omni',
+      'Omni 2.261023.14 serves no GET /api/v2/connectors/providers (src/host/omni-api.js): raise engines.omni',
       'Omni 2.261023.14 serves no POST /api/v2/instances/{}/whatsapp-business/kapso/connect (src/host/omni-channel-actions.js): raise engines.omni',
       'Omni 2.261023.14 serves no POST /api/v2/keys/children (src/host/thread-keys.js): raise engines.omni',
       'Omni 2.261023.14 serves no POST /api/v2/keys/children/{}/revoke (src/host/thread-keys.js): raise engines.omni',
