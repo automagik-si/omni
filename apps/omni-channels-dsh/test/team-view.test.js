@@ -63,6 +63,32 @@ test('the plugin is the omni-channels row, on the team it injects', () => {
   assert.deepEqual(plugin.inject, ['omniTeam', 'tools', 'sessions', 'sessionTitle', 'settings', 'systemPrompt', 'workspaceRegistry'])
 })
 
+test('the owner RPC serves Slack status and gates settings writes on the host lock', async (t) => {
+  const { call, channels, team, stop } = start()
+  t.after(stop)
+  let locked = false
+  team.readOnly = () => locked ? 'This host is read-only.' : undefined
+  channels.omniLink = () => ({ url: 'https://channels.example', key: 'fixture-key' })
+  const asked = []
+  channels.omniRequest = async (method, path) => {
+    if (path.startsWith('/events/')) return null
+    asked.push([method, path])
+    const reply = path === '/slack/app'
+      ? { configured: false, missing: ['server.public_url'], redirectUrl: null, manifestUrl: null }
+      : { data: { valid: true, scopes: ['settings:write'] } }
+    return Response.json(reply)
+  }
+  const open = await call('omni-slack-app')
+  assert.equal(open.value.canConfigure, true)
+  locked = true
+  assert.equal((await call('omni-slack-app')).value.canConfigure, false)
+  const denied = await call('omni-slack-app-save', {
+    step: 'public-url', setupRevision: open.value.setupRevision, publicUrl: 'https://channels.example',
+  })
+  assert.equal(denied.error.code, 'bot/read-only')
+  assert.deepEqual(asked, [['GET', '/slack/app'], ['POST', '/auth/validate'], ['GET', '/slack/app']])
+})
+
 test('with an omni to operate, the Main Bot runs the automations and no second Bot is made', async (t) => {
   const { call, stop } = start(undefined, { config: { omni: { url: 'https://omni.test' } } })
   t.after(stop)
@@ -139,7 +165,7 @@ test('a Main Bot\'s prompt with an Omni named is the text it was before the spli
   await named.team.load()
   await plain.team.load()
   const prompt = run => run.ctx.sections.get('bot-identity').text({ agent: { id: 'm1' } })
-  const before = readFileSync(teamFile('test/fixtures/main-prompt-omni.txt'), 'utf8')
+  const before = readFileSync(teamFile('test/fixtures/main-prompt-omni.txt'), 'utf8').replaceAll('\r\n', '\n')
   const canvases = before.slice(before.indexOf('\n\n## Showing things: canvases'), before.indexOf('\n\n## How your Bot team works'))
   assert.ok(canvases.length > 1000)
   const rules = rulesIn(before)
@@ -155,7 +181,7 @@ test('a Main Bot\'s prompt with an Omni named is the text it was before the spli
   assert.doesNotMatch(OPERATOR_RULES, /omni_handoff|hand.?off|dshBot/i)
   assert.match(OPERATOR_RULES, /or the permanent sidebar thread containing each event's chat \(one thread per explicit chat set\)/)
   assert.doesNotMatch(OPERATOR_RULES, /ongoing session|DSH bots that the user names/)
-  assert.equal(prompt(plain), readFileSync(teamFile('test/fixtures/main-prompt.txt'), 'utf8'))
+  assert.equal(prompt(plain), readFileSync(teamFile('test/fixtures/main-prompt.txt'), 'utf8').replaceAll('\r\n', '\n'))
 })
 
 test('with an omni to operate, the Main Bot alone learns the API tools and automations', async (t) => {
@@ -325,6 +351,7 @@ test('apply registers its listeners, tools and effects after the team\'s, in a f
     'effect omni-channels: omni-channel-cancel',
     'effect omni-channels: omni-channel-act',
     'effect omni-channels: omni-send',
+    'effect omni-channels: omni-slack-app-save',
     'effect omni-channels: omni-slack-start',
     'effect omni-channels: omni-slack-result',
     'effect omni-channels: omni-wab-connect',

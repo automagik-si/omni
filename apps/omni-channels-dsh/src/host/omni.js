@@ -224,6 +224,19 @@ export function install(rt) {
     if (link) return link.key
     return (await rt.ctx.get?.('credentials')?.resolve?.(KEY))?.value
   }
+  rt.omniTarget = async () => {
+    const link = rt.omniLink?.()
+    if (link) return { url: link.url, key: link.key }
+    const url = profileUrl()
+    const credential = url && await rt.ctx.get?.('credentials')?.resolve?.(KEY)
+    const saved = rt.omniLink?.()
+    if (saved) return { url: saved.url, key: saved.key }
+    return credential?.value ? { url, key: credential.value } : null
+  }
+  rt.omniTargetId = async (snapshot) => {
+    const target = snapshot === undefined ? await rt.omniTarget() : snapshot
+    return target && createHash('sha256').update(`${target.url}\n${target.key}`).digest('hex')
+  }
   // Whether an Omni is named here at all, read without a credential lookup.
   rt.omniNamed = () => base() !== null
 
@@ -243,7 +256,7 @@ export function install(rt) {
   // One omni API request for other host modules (omni-events.js), with this host's URL and
   // key; `null` when omni is not set up here. The caller reads the response. A call that names
   // its own `url` or `key` uses them and never falls back to the link's.
-  rt.omniRequest = async (method, path, { body, signal, headers = {}, url: callUrl, key: callKey } = {}) => {
+  rt.omniRequest = async (method, path, { body, signal, headers = {}, url: callUrl, key: callKey, redirect } = {}) => {
     const url = callUrl === undefined ? base() : callUrl
     const apiKey = callKey === undefined ? await key() : callKey
     if (url === null || !apiKey) return null
@@ -251,6 +264,7 @@ export function install(rt) {
       method,
       headers: { 'x-api-key': apiKey, accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(redirect === undefined ? {} : { redirect }),
       signal: signal ?? AbortSignal.timeout(TIMEOUT_MS),
     })
   }

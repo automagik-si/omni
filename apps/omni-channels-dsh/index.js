@@ -20,6 +20,7 @@ import * as omniLocal from './src/host/omni-local.js'
 import * as omniTerminal from './src/host/omni-terminal.js'
 import * as omniUpdate from './src/host/omni-update.js'
 import * as omni from './src/host/omni.js'
+import * as slackOAuthCallback from './src/host/slack-oauth-callback.js'
 import * as omniEvents from './src/host/omni-events.js'
 import * as answerStrangers from './src/host/answer-strangers.js'
 import * as answerCodes from './src/host/answer-codes.js'
@@ -63,7 +64,7 @@ export const inject = ['omniTeam', 'tools', 'sessions', 'sessionTitle', 'setting
 // through omni.js and checks the threads' answer children and the channels' owners.
 // The left bar reads each Bot’s channels and chats through omni.js.
 // The backfill tools use the event stream to track their rows. Commitments use their outbox.
-const MODULES = [resumeHook, grants, subscriptions, asks, omniApi, outsideSenders, omniLink, omniDiscover, omniLocal, omniTerminal, omniUpdate, omni, threadKeys, threads, threadTools, needsStaff, standingRuns, standingRecovery, answerStrangers, answerCodes, answerOutsideCheck, omniEvents, omniChannelActions, reading, botChannels, backfill, commitments]
+const MODULES = [resumeHook, grants, subscriptions, asks, omniApi, outsideSenders, omniLink, omniDiscover, omniLocal, omniTerminal, omniUpdate, omni, slackOAuthCallback, threadKeys, threads, threadTools, needsStaff, standingRuns, standingRecovery, answerStrangers, answerCodes, answerOutsideCheck, omniEvents, omniChannelActions, reading, botChannels, backfill, commitments]
 
 export function apply(ctx, config = {}) {
   ctx.provide('omniChannels', createRuntime(ctx, ctx.omniTeam, config))
