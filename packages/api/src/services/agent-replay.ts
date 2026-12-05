@@ -64,6 +64,34 @@ export function loadReplayMaxAgeMs(env: Record<string, string | undefined> = pro
   return Math.min(parsed, MAX_REPLAY_WINDOW_MS);
 }
 
+export const REPLAY_SETTLE_ENV = 'OMNI_AGENT_REPLAY_SETTLE_MS';
+
+/**
+ * How long a reconnect replay waits before it looks for unanswered messages.
+ *
+ * Every API process hears every `instance.connected`, including a process that
+ * is still answering. Replaying at once re-dispatches turns that are only in
+ * flight, so the lead gets two answers, or the copy rides along with the next
+ * message and the agent drops both as a repeat. Waiting lets in-flight turns
+ * finish; a process that is shutting down is gone before the wait ends.
+ */
+const DEFAULT_REPLAY_SETTLE_MS = 180_000;
+
+export function loadReplaySettleMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = env[REPLAY_SETTLE_ENV]?.trim();
+  if (!raw) return DEFAULT_REPLAY_SETTLE_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    log.warn('Invalid replay settle time, using default', {
+      key: REPLAY_SETTLE_ENV,
+      value: raw,
+      fallback: DEFAULT_REPLAY_SETTLE_MS,
+    });
+    return DEFAULT_REPLAY_SETTLE_MS;
+  }
+  return parsed;
+}
+
 export interface ReplayOptions {
   /** Instance ID to replay messages for */
   instanceId: string;
@@ -74,6 +102,8 @@ export interface ReplayOptions {
    */
   since?: Date;
   maxAgeMs?: number;
+  /** Replay only messages received up to this time. Defaults to now. */
+  until?: Date;
 }
 
 export interface ReplayResult {
@@ -101,6 +131,8 @@ export class AgentReplayService {
     private readonly pool: Database,
     private eventBus: EventBus,
     private readonly reconnectMaxAgeMs: number = loadReplayMaxAgeMs(),
+    private readonly reconnectSettleMs = 0,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
   ) {}
 
   /**
@@ -115,6 +147,11 @@ export class AgentReplayService {
    *   `undefined` and every block below stays ambient.
    */
   async onInstanceConnect(instanceId: string, trustedTenantId?: string | null): Promise<void> {
+    // Only messages that arrived before this connect are candidates; later ones
+    // reach the dispatcher live. Wait first so turns in flight can finish.
+    const connectedAt = new Date();
+    if (this.reconnectSettleMs > 0) await this.sleep(this.reconnectSettleMs);
+
     // Discrete DB block: the instance read. Its own short worker scope, closed
     // before anything else happens.
     const [instance] = await runTenantWorkDb(this.pool, trustedTenantId, () =>
@@ -164,7 +201,12 @@ export class AgentReplayService {
 
     try {
       const result = await this.replayMissedMessages(
-        { instanceId, since, maxAgeMs: this.reconnectMaxAgeMs },
+        {
+          instanceId,
+          since,
+          maxAgeMs: this.reconnectMaxAgeMs,
+          until: this.reconnectSettleMs > 0 ? connectedAt : undefined,
+        },
         trustedTenantId,
       );
       log.info('Replay complete', {
@@ -188,7 +230,7 @@ export class AgentReplayService {
    */
   async replayMissedMessages(options: ReplayOptions, trustedTenantId?: string | null): Promise<ReplayResult> {
     const { instanceId } = options;
-    const now = new Date();
+    const now = options.until ?? new Date();
     const maxAgeMs = Math.min(options.maxAgeMs ?? MAX_REPLAY_WINDOW_MS, MAX_REPLAY_WINDOW_MS);
     const cutoff = new Date(now.getTime() - maxAgeMs);
 

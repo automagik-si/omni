@@ -10,7 +10,7 @@ import type { Database } from '@omni/db';
 import { chatIdMappings, chats, instances } from '@omni/db';
 import { and, eq, isNull } from 'drizzle-orm';
 import { sentryEnabled } from '../lib/sentry-scrub';
-import { AgentReplayService } from '../services/agent-replay';
+import { AgentReplayService, loadReplayMaxAgeMs, loadReplaySettleMs } from '../services/agent-replay';
 import { runDetachedFromTenantScope, scopedHandle } from '../tenancy/tenant-scope';
 import { runConsumerInTenantContext, trustedEnvelopeTenant } from '../tenancy/worker-tenant-context';
 import { sanitizeText } from '../utils/utf8';
@@ -30,7 +30,7 @@ const lidLog = createLogger('lid-mapping');
  */
 export async function setupConnectionListener(eventBus: EventBus, db?: Database): Promise<void> {
   // Create replay service if db is available
-  const replayService = db ? new AgentReplayService(db, eventBus) : null;
+  const replayService = db ? new AgentReplayService(db, eventBus, loadReplayMaxAgeMs(), loadReplaySettleMs()) : null;
 
   try {
     await eventBus.subscribe('instance.connected', async (event) => {
