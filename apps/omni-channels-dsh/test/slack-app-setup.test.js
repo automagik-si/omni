@@ -235,3 +235,22 @@ test('Slack ignores a late start after Back and mounts a fresh form on a differe
   await draw(ui)
   assert.equal(value(ui, 'clientSecret').props.value, '')
 })
+
+test('Slack hides entered secrets after Back and resets them when the linked Omni changes', async (t) => {
+  answer = () => prepared
+  let ui
+  const first = { page: { type: 'slack' }, source: { kind: 'live', origin: BASE } }
+  ui = view(t, first, { showPage: page => ui.state({ ...first, page }) })
+  await draw(ui)
+  fill(ui, CREDENTIALS)
+  button(ui, 'All channels').props.onClick()
+  assert.equal(value(ui, 'clientSecret'), undefined)
+  ui.state({ ...first, source: { kind: 'live', origin: 'https://another.example' } })
+  await draw(ui)
+  assert.equal(value(ui, 'clientSecret').props.value, '')
+  fill(ui, CREDENTIALS)
+  ui.state({ ...first, source: { kind: 'live', origin: 'https://third.example' } })
+  await draw(ui)
+  assert.equal(value(ui, 'clientSecret').props.value, '')
+  assert.equal(value(ui, 'appToken').props.value, '')
+})

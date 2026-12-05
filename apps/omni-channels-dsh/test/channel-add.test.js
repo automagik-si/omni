@@ -106,6 +106,28 @@ test('a cancelled Slack sign-in shows fixed copy and a legacy start gets a deadl
   assert.deepEqual(await run('omni-slack-result', { nonce: NONCE }), { status: 'error', message: 'Slack sign-in was cancelled. Start again when you’re ready.' })
 })
 
+test('every Omni Slack OAuth error uses fixed copy without forwarding diagnostics', async () => {
+  for (const [code, message] of [
+    ['SLACK_ACCESS_DENIED', 'Slack sign-in was cancelled. Start again when you\u2019re ready.'],
+    ['SLACK_OAUTH_EXCHANGE_FAILED', 'Slack could not verify the sign-in. Check the Slack app settings and try again.'],
+    ['SLACK_USER_TOKEN_MISSING', 'Slack did not grant personal access. Check the app\u2019s user scopes and try again.'],
+    ['SLACK_ENTERPRISE_INSTALL_UNSUPPORTED', 'Choose a Slack workspace instead of installing for the entire organization.'],
+    ['SLACK_INSTALL_FAILED', 'Omni could not save the Slack channel. Check Channels before trying again.'],
+    ['SLACK_CONNECT_FAILED', 'Omni could not connect the Slack channel. Check Channels for the saved channel.'],
+    ['SLACK_OAUTH_ERROR', 'Slack reported a sign-in error. Try again.'],
+    ['SLACK_FUTURE_ERROR', 'Slack did not finish the sign-in. Try again.'],
+  ]) {
+    const { run } = host({
+      'POST /slack/oauth/start': () => [200, { authorizeUrl: AUTHORIZE, nonce: NONCE }],
+      [`GET /slack/oauth/result/${NONCE}`]: () => [200, { status: 'error', code, message: 'private callback detail' }],
+    })
+    await run('omni-slack-start', { mode: 'bot' })
+    const result = await run('omni-slack-result', { nonce: NONCE })
+    assert.deepEqual(result, { status: 'error', message }, code)
+    assert.doesNotMatch(JSON.stringify(result), /private callback detail/)
+  }
+})
+
 test('Slack setup distinguishes legacy, unavailable, and incompatible status responses', async () => {
   for (const configured of [true, false]) {
     assert.deepEqual(await host({ 'GET /slack/app': () => [200, { configured }] }).run('omni-slack-app'), view(configured))

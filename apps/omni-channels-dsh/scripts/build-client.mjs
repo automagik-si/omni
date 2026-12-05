@@ -39,6 +39,16 @@ export async function bundleClient() {
     // xterm's stylesheet joins the page's styles as text (src/client/omni-terminal.js); the brand's
     // marks are copied in as text too, so the Channels control carries the real drawing (docs/brand).
     loader: { '.css': 'text', '.svg': 'text' },
+    plugins: [{
+      name: 'normalize-svg-line-endings',
+      setup(build) {
+        // Git may check out the byte-copied brand SVGs with CRLF on Windows.
+        build.onLoad({ filter: /\.svg$/ }, args => ({
+          contents: readFileSync(args.path, 'utf8').replace(/\r\n/g, '\n'),
+          loader: 'text',
+        }))
+      },
+    }],
     treeShaking: false,
     charset: 'utf8',
     write: false,
@@ -85,7 +95,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (process.argv.includes('--check')) {
       let current = null
       try { current = readFileSync(file, 'utf8') } catch { /* missing counts as stale */ }
-      if (current !== next) {
+      // A Windows checkout may convert a generated file's line endings to CRLF.
+      if (current?.replace(/\r\n/g, '\n') !== next) {
         console.error(`${name} is stale: run \`npm run build\` in apps/omni-channels-dsh and commit the result`)
         process.exit(1)
       }

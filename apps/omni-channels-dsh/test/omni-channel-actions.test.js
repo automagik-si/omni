@@ -98,6 +98,9 @@ test('Slack setup prepares the public origin before the manifest and reuses a st
   for (const publicUrl of [PUBLIC + '/prefix', PUBLIC + CALLBACK, 'http://channels.example', PUBLIC + '?hidden=1']) {
     await assert.rejects(h.run('omni-slack-app-save', { step: 'public-url', setupRevision: status.setupRevision, publicUrl }), { code: 'bot/invalid' })
   }
+  await assert.rejects(h.run('omni-slack-app-save', {
+    step: 'credentials', setupRevision: status.setupRevision, publicUrl: PUBLIC + '/prefix', ...SLACK_VALUES,
+  }), { code: 'bot/invalid' })
   assert.ok(h.calls.every(call => call.method !== 'PATCH'))
   const prepared = await h.run('omni-slack-app-save', { step: 'public-url', setupRevision: status.setupRevision, publicUrl: PUBLIC })
   assert.equal(prepared.redirectUrl, PUBLIC + CALLBACK)
