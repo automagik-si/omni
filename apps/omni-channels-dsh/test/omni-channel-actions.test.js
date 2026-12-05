@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { FORBIDDEN_CHANGE, FORBIDDEN_SEND, install, scopeAllows } from '../src/host/omni-channel-actions.js'
+import { install as installOmni } from '../src/host/omni.js'
 import { install as installHooks } from '@automagik/bots-dsh/src/host/extend.js'
 
 const KEY = 'omni_sk_linked_secret'
@@ -9,23 +10,186 @@ const CHAT = '66666666-7777-4888-8999-aaaaaaaaaaaa'
 
 // A host linked to an Omni whose answers come from `routes`: `"METHOD /path": (body) => [status, json]`.
 // Every call is kept, with the key the host sent, so a test can read what reached omni.
-function host(routes) {
+function host(routes, extra = {}) {
   const calls = []
   const rt = {
     ctx: { effect: run => run() },
-    omniRequest: async (method, path, { body } = {}) => {
-      calls.push({ method, path, body, key: KEY })
+    omniRequest: async (method, path, { body, redirect, url, key = KEY } = {}) => {
+      calls.push({ method, path, body, key, ...(redirect && { redirect, url }) })
       const route = routes[`${method} ${path}`]
       const [status, json] = route ? route(body) : [404, { error: { code: 'NOT_FOUND', message: `no route ${method} ${path}` } }]
       return new Response(JSON.stringify(json), { status })
     },
   }
   installHooks(rt)
+  if (extra.omniLink) {
+    const request = rt.omniRequest
+    Object.assign(rt, extra, { config: {} })
+    installOmni(rt)
+    rt.omniRequest = request
+  }
   install(rt)
   return { rt, calls, run: (endpoint, body) => rt.omniChannelEndpoint(endpoint, body) }
 }
 
 const created = body => [201, { data: { id: CHANNEL, name: body.name, channel: body.channel, isActive: true } }]
+
+const PUBLIC_URL = 'server.public_url'
+const CREDENTIAL_KEYS = ['slack.app.client_id', 'slack.app.client_secret', 'slack.app.signing_secret', 'slack.app.app_token']
+const SLACK_VALUES = { clientId: 'fixture-id', clientSecret: 'fixture-client-secret', signingSecret: 'fixture-signing-secret', appToken: 'xapp-fixture-token' }
+const PUBLIC = 'https://channels.example:8443'
+const CALLBACK = '/api/v2/slack/oauth/callback'
+const manifestFor = redirect => 'https://api.slack.com/apps?' + new URLSearchParams({
+  new_app: '1', manifest_json: JSON.stringify({ settings: { socket_mode_enabled: true }, oauth_config: { redirect_urls: [redirect] } }),
+})
+
+function slackHost(configure = () => {}) {
+  const fixture = {
+    link: { url: 'http://127.0.0.1:8882', key: KEY },
+    store: {}, scopes: ['settings:write'], allowed: true, readonly: undefined, patchStatus: 200,
+  }
+  configure(fixture)
+  const routes = {
+    'GET /slack/app': () => {
+      const missing = [PUBLIC_URL, ...CREDENTIAL_KEYS].filter(key => !fixture.store[key])
+      const redirectUrl = fixture.store[PUBLIC_URL] ? fixture.store[PUBLIC_URL] + CALLBACK : null
+      return [200, { configured: missing.length === 0, missing, redirectUrl,
+        manifestUrl: redirectUrl && (fixture.manifest ?? manifestFor(redirectUrl)), private: 'ignored' }]
+    },
+    'POST /auth/validate': () => {
+      fixture.onValidate?.()
+      return [200, { data: { valid: fixture.allowed, scopes: fixture.scopes } }]
+    },
+    'PATCH /settings': ({ settings }) => {
+      if (fixture.patchStatus === 200) Object.assign(fixture.store, settings)
+      else fixture.onFailedPatch?.(settings)
+      return [fixture.patchStatus, { items: Object.values(settings), error: { message: Object.values(settings).join(' ') } }]
+    },
+  }
+  return Object.assign(fixture, host(routes, { omniLink: () => fixture.link, readOnly: () => fixture.readonly }))
+}
+
+test('Slack setup authorizes an owner through the linked key and writes only the supplied settings', async () => {
+  for (const scope of ['settings:write', 'settings:*', '*']) {
+    const h = slackHost(h => { h.scopes = [scope] })
+    assert.equal(h.rt.extended.endpointOf('omni-slack-app').read, true)
+    assert.equal(h.rt.extended.endpointOf('omni-slack-app-save').read, false)
+    const status = await h.run('omni-slack-app', { pageOrigin: 'null' })
+    assert.equal(status.canConfigure, true)
+    assert.equal(status.redirectUrl, null)
+    const receipt = await h.run('omni-slack-app-save', {
+      step: 'credentials', setupRevision: status.setupRevision, publicUrl: PUBLIC + '/', ...SLACK_VALUES,
+    })
+    assert.equal(receipt.configured, true)
+    assert.equal(receipt.setupRevision, null)
+    for (const secret of Object.values(SLACK_VALUES)) assert.ok(!JSON.stringify(receipt).includes(secret))
+    const patches = h.calls.filter(call => call.method === 'PATCH')
+    assert.deepEqual(patches.map(patch => patch.body.settings),
+      [{ [PUBLIC_URL]: PUBLIC, ...Object.fromEntries(CREDENTIAL_KEYS.map((key, i) => [key, Object.values(SLACK_VALUES)[i]])) }])
+    assert.ok(h.calls.every(call => call.redirect === 'manual' && call.key === KEY))
+    assert.equal(h.calls.filter(call => call.path === '/auth/validate').length, 2)
+    assert.ok(h.calls.every(call => call.path !== '/settings' || call.method === 'PATCH'))
+  }
+})
+
+test('Slack setup prepares the public origin before the manifest and reuses a stored prefix on completion', async () => {
+  const h = slackHost()
+  const status = await h.run('omni-slack-app')
+  for (const publicUrl of [PUBLIC + '/prefix', PUBLIC + CALLBACK, 'http://channels.example', PUBLIC + '?hidden=1']) {
+    await assert.rejects(h.run('omni-slack-app-save', { step: 'public-url', setupRevision: status.setupRevision, publicUrl }), { code: 'bot/invalid' })
+  }
+  assert.ok(h.calls.every(call => call.method !== 'PATCH'))
+  const prepared = await h.run('omni-slack-app-save', { step: 'public-url', setupRevision: status.setupRevision, publicUrl: PUBLIC })
+  assert.equal(prepared.redirectUrl, PUBLIC + CALLBACK)
+  assert.equal(prepared.manifestUrl, manifestFor(prepared.redirectUrl))
+  assert.deepEqual(h.calls.find(call => call.method === 'PATCH').body.settings, { [PUBLIC_URL]: PUBLIC })
+  h.store[PUBLIC_URL] += '/prefix'
+  h.store[CREDENTIAL_KEYS[1]] = 'already-present'
+  const legacy = await h.run('omni-slack-app')
+  assert.equal(legacy.redirectUrl, h.store[PUBLIC_URL] + CALLBACK)
+  const { clientSecret: _kept, ...supplied } = SLACK_VALUES
+  const receipt = await h.run('omni-slack-app-save', { step: 'credentials', setupRevision: legacy.setupRevision, publicUrl: h.store[PUBLIC_URL], ...supplied })
+  assert.equal(receipt.configured, true)
+  const settings = h.calls.filter(call => call.method === 'PATCH').at(-1).body.settings
+  assert.equal(Object.hasOwn(settings, PUBLIC_URL), false)
+  assert.equal(Object.hasOwn(settings, CREDENTIAL_KEYS[1]), false)
+})
+
+test('Slack setup discards unsafe links and lets owners repair an unsafe stored address', async () => {
+  const h = slackHost(h => { h.store[PUBLIC_URL] = 'https://user:secret@channels.example' })
+  const repair = await h.run('omni-slack-app')
+  assert.equal(repair.canConfigure, true)
+  assert.equal(repair.redirectUrl, null)
+  assert.equal(repair.manifestUrl, null)
+  h.store[PUBLIC_URL] = PUBLIC
+  for (const manifest of [manifestFor('https://different.example/callback'), 'https://api.slack.com.evil.example/apps?new_app=1', manifestFor(PUBLIC + CALLBACK) + '&new_app=1']) {
+    h.manifest = manifest
+    const status = await h.run('omni-slack-app')
+    assert.equal(status.redirectUrl, PUBLIC + CALLBACK)
+    assert.equal(status.manifestUrl, null)
+  }
+})
+
+test('Slack setup can activate by saving just the public origin when all credentials already exist', async () => {
+  const h = slackHost(h => {
+    for (const [index, key] of CREDENTIAL_KEYS.entries()) h.store[key] = Object.values(SLACK_VALUES)[index]
+  })
+  const status = await h.run('omni-slack-app')
+  assert.deepEqual(status.missing, [PUBLIC_URL])
+  const receipt = await h.run('omni-slack-app-save', { step: 'public-url', setupRevision: status.setupRevision, publicUrl: PUBLIC })
+  assert.equal(receipt.configured, true)
+  assert.equal(receipt.manifestUrl, manifestFor(PUBLIC + CALLBACK))
+  assert.deepEqual(h.calls.find(call => call.method === 'PATCH').body.settings, { [PUBLIC_URL]: PUBLIC })
+})
+
+test('Slack setup refuses changed links, read-only hosts, channel-only credentials, and remote HTTP without writing', async () => {
+  const h = slackHost()
+  const status = await h.run('omni-slack-app')
+  const payload = { step: 'credentials', setupRevision: status.setupRevision, publicUrl: PUBLIC, ...SLACK_VALUES }
+  h.readonly = 'Read-only'
+  const validations = () => h.calls.filter(call => call.path === '/auth/validate').length
+  assert.equal((await h.run('omni-slack-app')).canConfigure, false)
+  assert.equal(validations(), 1)
+  await assert.rejects(h.run('omni-slack-app-save', payload), { code: 'bot/refused' })
+  h.readonly = undefined
+  h.scopes = ['instances:write']
+  assert.equal((await h.run('omni-slack-app')).canConfigure, false)
+  await assert.rejects(h.run('omni-slack-app-save', payload), { code: 'bot/refused' })
+  h.scopes = ['settings:write']
+  h.onValidate = () => { h.link = { ...h.link, key: 'fixture-other-key' } }
+  await assert.rejects(h.run('omni-slack-app-save', payload), /setup changed/)
+  h.link = { ...h.link, url: 'http://channels.example' }
+  assert.equal((await h.run('omni-slack-app')).canConfigure, false)
+  await assert.rejects(h.run('omni-slack-app-save', payload), { code: 'bot/refused' })
+  assert.ok(h.calls.every(call => call.method !== 'PATCH'))
+})
+
+test('Slack replacement keeps missing credentials last and exposes only a fixed ambiguous result after a partial write', async () => {
+  const h = slackHost(h => {
+    h.store[PUBLIC_URL] = PUBLIC
+    h.store[CREDENTIAL_KEYS[0]] = 'previous-id'
+    h.store[CREDENTIAL_KEYS[2]] = 'previous-signing-secret'
+    h.patchStatus = 500
+    h.onFailedPatch = settings => { h.store[CREDENTIAL_KEYS[0]] = settings[CREDENTIAL_KEYS[0]] }
+  })
+  const { setupRevision } = await h.run('omni-slack-app')
+  const payload = { step: 'credentials', setupRevision, publicUrl: PUBLIC, ...SLACK_VALUES }
+  await assert.rejects(h.run('omni-slack-app-save', payload), /replace the Slack app/)
+  await assert.rejects(h.run('omni-slack-app-save', { ...payload, appToken: '***', replaceApp: true }), { code: 'bot/invalid' })
+  const results = await Promise.allSettled([
+    h.run('omni-slack-app-save', { ...payload, replaceApp: true }),
+    h.run('omni-slack-app-save', { ...payload, replaceApp: true }),
+  ])
+  assert.ok(results.every(result => result.status === 'rejected'))
+  const diagnostics = results.map(result => String(result.reason.stack))
+  assert.ok(diagnostics.some(message => message.includes('may have been saved')))
+  assert.ok(diagnostics.some(message => message.includes('already being saved')))
+  for (const secret of Object.values(SLACK_VALUES)) assert.ok(diagnostics.every(message => !message.includes(secret)))
+  const writes = h.calls.filter(call => call.method === 'PATCH')
+  assert.equal(writes.length, 1)
+  assert.deepEqual(Object.keys(writes[0].body.settings), [CREDENTIAL_KEYS[0], CREDENTIAL_KEYS[2], CREDENTIAL_KEYS[1], CREDENTIAL_KEYS[3]])
+  assert.equal((await h.run('omni-slack-app')).configured, false)
+})
 
 test('scopes allow what the API allows: "*", the scope, or its namespace', () => {
   assert.equal(scopeAllows(['*'], 'instances:write'), true)

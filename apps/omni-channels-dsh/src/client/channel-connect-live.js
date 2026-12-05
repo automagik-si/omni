@@ -1,10 +1,11 @@
-import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { QrSvg } from './omni-live.js'
 import { CHANNEL_TYPES, canWrite } from './omni-store.js'
 import { ADD, copiedTelegramToken, offered, stepState, telegramChat } from './channel-add.js'
 import { call, t, icons } from './core.js'
 import { rich } from './omni-update.js'
 import { MetaWebhookSetup } from './meta-webhook-setup.js'
+import { SlackAppSetup, slackStatusInput } from './slack-app-setup.js'
 const { ChevronLeftIcon } = icons
 
 // Adding a channel to the linked Omni, for real, with nothing to type in a terminal. The grid
@@ -31,12 +32,16 @@ export function LiveConnectFlow({ state, omni, Tile, PreviewChip }) {
   }, [])
   if (type === null) {
     return h(AddGrid, {
-      types: supported === undefined ? [] : offered(supported), loading: supported === undefined, writable: canWrite(state),
+      types: supported === undefined ? [] : offered(supported), loading: supported === undefined,
+      writable: Boolean(state?.preview || (state?.source?.kind && canWrite(state))),
       onPick: id => omni.showPage({ type: id, step: 0 }), onBack: () => omni.showPage({ view: 'overview' }), Tile, PreviewChip,
     })
   }
   const props = { key: type, type, omni, Tile, PreviewChip }
-  if (type === 'slack') return h(SlackFlow, props)
+  if (type === 'slack') return h(SlackFlow, {
+    ...props, key: state?.source?.origin ?? type,
+    writable: !(state?.source?.kind === 'live' && state?.abilities?.changeChannels === false),
+  })
   if (type === 'whatsapp-business') return h(BusinessFlow, props)
   if (type === 'telegram' || type === 'discord') return h(TokenFlow, props)
   return h(WhatsAppFlow, props)
@@ -301,68 +306,130 @@ function TokenFlow({ type, omni, Tile, PreviewChip }) {
 // -------------------------------------------------------------------------
 // Slack: as a bot or as yourself, then Slack's own sign-in in the browser.
 
-function SlackFlow({ type, omni, Tile, PreviewChip }) {
+const SLACK_FAILURES = [
+  'Slack sign-in was cancelled. Start again when you’re ready.',
+  'Slack could not verify the sign-in. Check the Slack app settings and try again.',
+  'Slack did not grant personal access. Check the app’s user scopes and try again.',
+  'Choose a Slack workspace instead of installing for the entire organization.',
+  'Omni could not save the Slack channel. Check Channels before trying again.',
+  'Omni could not connect the Slack channel. Check Channels for the saved channel.',
+  'Slack reported a sign-in error. Try again.',
+]
+
+function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   const [app, setApp] = useState(undefined)
   const [mode, setMode] = useState('bot')
   const [flow, setFlow] = useState(null)
   const [done, setDone] = useState(null)
   const [problem, setProblem] = useState(null)
-  useEffect(() => {
-    let live = true
-    call('omni-slack-app').then(reply => { if (live) setApp(reply.configured) }, () => { if (live) setApp(null) })
-    return () => { live = false }
+  const [starting, setStarting] = useState(false)
+  const startInProgress = useRef(false)
+  const activeFlow = useRef(null)
+  const live = useRef(false)
+  const loadingApp = useRef(null)
+  const active = () => live.current
+  const clearFlow = () => { activeFlow.current = null; setFlow(null) }
+  const readApp = async () => {
+    const read = {}
+    loadingApp.current = read
+    setApp(undefined)
+    try {
+      const reply = await call('omni-slack-app', slackStatusInput())
+      if (active() && loadingApp.current === read) setApp(reply)
+    } catch (error) {
+      if (active() && loadingApp.current === read) {
+        setApp(error?.code === 'bot/read-only' ? { configured: false } : null)
+      }
+    }
+  }
+  useLayoutEffect(() => {
+    live.current = true
+    return () => { live.current = false; loadingApp.current = null }
   }, [])
+  useEffect(() => { void readApp() }, [])
   useEffect(() => {
     if (!flow) return undefined
-    let live = true
-    let timer = 0
+    const polling = () => active() && activeFlow.current === flow
+    let timer
+    const expiresAt = Date.parse(flow.expiresAt) || Date.now() + 300_000
+    const schedule = () => { timer = setTimeout(poll, Math.max(0, Math.min(POLL_MS, expiresAt - Date.now()))) }
     const poll = async () => {
+      if (!polling()) return
+      const final = Date.now() >= expiresAt
       try {
-        const reply = await call('omni-slack-result', { nonce: flow.nonce })
-        if (!live) return
-        if (reply.status === 'done') return setDone({ id: reply.id })
-        if (reply.status === 'error') {
-          console.warn('Slack sign-in failed:', reply.message)
-          setFlow(null); return setProblem(t('Slack did not finish the sign-in. Try again.'))
+        const signal = typeof AbortSignal === 'undefined' ? undefined : AbortSignal.timeout?.(12_000)
+        const reply = await call('omni-slack-result', { nonce: flow.nonce }, signal)
+        if (!polling()) return
+        setProblem(null)
+        if (reply.status === 'done') {
+          setDone({ id: reply.id })
+          clearFlow()
+          return
         }
-      } catch (error) {
-        console.warn('Could not refresh the Slack sign-in:', error)
-        if (live) setProblem(t('Could not refresh the Slack sign-in. Retrying soon.'))
+        if (reply.status === 'error') {
+          clearFlow()
+          return setProblem(t(SLACK_FAILURES.find(message => message === reply.message) ?? 'Slack did not finish the sign-in. Try again.'))
+        }
+      } catch {
+        if (!polling()) return
+        setProblem(t('Could not refresh the Slack sign-in. Retrying soon.'))
       }
-      if (live) timer = setTimeout(poll, POLL_MS)
+      if (final) {
+        clearFlow()
+        setProblem(t('Slack sign-in timed out. Start again from Channels.'))
+      } else {
+        schedule()
+      }
     }
-    timer = setTimeout(poll, POLL_MS)
-    return () => { live = false; clearTimeout(timer) }
-  }, [flow?.nonce])
+    schedule()
+    return () => clearTimeout(timer)
+  }, [flow])
   const start = async () => {
+    if (!writable || startInProgress.current || !active()) return
+    startInProgress.current = true
+    setStarting(true)
     setProblem(null)
     try {
       const reply = await call('omni-slack-start', { mode })
-      if (!reply.configured) return setApp(false)
+      if (!active()) return
+      if (!reply.configured) return await readApp()
+      activeFlow.current = reply
       setFlow(reply)
-      window.open(reply.authorizeUrl, '_blank', 'noopener,noreferrer')
-    } catch (error) {
-      console.warn('Could not start the Slack sign-in:', error)
-      setProblem(t('Could not start the Slack sign-in. Try again.'))
+      try { window.open(reply.authorizeUrl, '_blank', 'noopener,noreferrer') } catch { /* The link remains available. */ }
+    } catch {
+      if (active()) setProblem(t('Could not start the Slack sign-in. Try again.'))
+    } finally {
+      startInProgress.current = false
+      if (active()) setStarting(false)
     }
   }
+
+  const setup = app && !app.configured
   const at = done ? 2 : flow ? 1 : 0
   const channel = done ? { id: done.id, name: 'Slack' } : null
   let body
-  if (app === false) {
+  if (app === undefined) {
+    body = h(Spinner, { text: t('Checking Slack setup…') })
+  } else if (app === null) {
     body = h(Fragment, null,
-      h('h2', null, t('Slack isn\'t set up on this Omni yet')),
-      h('p', null, t('Your Omni\'s owner sets up its Slack app once in Omni\'s settings. After that, everyone connects with one button here.')))
+      h(Problem, { text: t('Could not read Slack setup from Omni. Check for updates and try again.') }),
+      h('button', { type: 'button', className: 'oc-secondary', onClick: readApp }, t('Retry')))
+  } else if (setup) {
+    body = app.canConfigure && app.setupRevision ? h(SlackAppSetup, { app, onStatus: setApp, active, Problem, Spinner })
+      : h(Fragment, null, h('h2', null, t('Slack isn\'t set up on this Omni yet')),
+        h('p', null, t('This Omni link cannot change Omni’s global settings. Configure the Slack app in Omni’s settings or CLI, or reconnect with an admin key where supported.')))
   } else if (done) {
     body = h(Connected, { type, channel, detail: mode === 'bot' ? t('As a bot') : t('As you'), omni })
   } else if (flow) {
     body = h(Fragment, null,
       h('h2', null, t('Approve in Slack')),
-      h('p', null, t('Slack opened in your browser. Pick the workspace and allow Omni; this page goes on by itself.')),
+      h('p', null, t('Pick a workspace and approve in Slack. Then close the Slack tab and return to Channels.')),
       h(Spinner, { text: t('Waiting for Slack…') }),
       h('div', { className: 'oc-row' },
-        h('a', { className: 'oc-link', href: flow.authorizeUrl, target: '_blank', rel: 'noreferrer' }, t('Open Slack again')),
-        h('button', { type: 'button', className: 'oc-link', onClick: () => setFlow(null) }, t('Start over'))))
+        h('a', { className: 'oc-link', href: flow.authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, t('Open Slack again')),
+        h('button', { type: 'button', className: 'oc-link', onClick: () => { clearFlow(); setProblem(null) } }, t('Start over'))))
+  } else if (!writable) {
+    body = h(Problem, { text: t('This device\'s key can\'t change channels; ask your Omni\'s owner.') })
   } else {
     body = h(Fragment, null,
       h('h2', null, t('How should Omni join your workspace?')),
@@ -370,13 +437,15 @@ function SlackFlow({ type, omni, Tile, PreviewChip }) {
       h('div', { className: 'oc-seg', role: 'radiogroup', 'aria-label': t('How Omni joins Slack') },
         [['bot', t('As a bot'), t('Omni shows up as its own app. People @mention it, and it only sees channels it is invited to.')],
           ['user', t('As yourself'), t('Omni reads and replies as you, in your DMs and channels, and can search them.')]].map(([value, title, text]) => h('button', {
-          key: value, type: 'button', role: 'radio', 'aria-checked': mode === value, className: 'oc-seg-opt', onClick: () => setMode(value),
+          key: value, type: 'button', role: 'radio', 'aria-checked': mode === value, className: 'oc-seg-opt', disabled: starting, onClick: () => setMode(value),
         }, h('strong', null, title), h('span', null, text)))),
       h('div', { className: 'oc-row' },
-        h('button', { type: 'button', className: 'oc-brand', style: { background: '#4A154B' }, disabled: app === undefined, onClick: start }, t('Connect with Slack')),
+        h('button', { type: 'button', className: 'oc-brand', style: { background: '#4A154B' }, disabled: starting, onClick: start }, t('Connect with Slack')),
         h('span', { className: 'oc-fine' }, t('Opens Slack in your browser.'))))
   }
-  return h(FlowShell, { type, at, Tile, PreviewChip, onBack: () => omni.showPage({ type: null, step: 0 }) }, body, h(Problem, { text: problem }))
+  const back = () => { live.current = false; omni.showPage({ type: null, step: 0 }) }
+  return h(FlowShell, { type, at, steps: app?.configured ? undefined : ['Set up Slack app'], Tile, PreviewChip, onBack: back },
+    body, h(Problem, { text: problem }))
 }
 
 // -------------------------------------------------------------------------

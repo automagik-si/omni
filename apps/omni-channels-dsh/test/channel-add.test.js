@@ -9,12 +9,18 @@ import { CHANNEL_TYPES } from '../src/client/omni-store.js'
 const KEY = 'omni_sk_linked_secret'
 const CHANNEL = '11111111-2222-4333-8444-555555555555'
 const NONCE = 'slackoauth_abcdefgh12345678'
+const AUTHORIZE = 'https://slack.com/oauth/v2/authorize?client_id=1&state=s'
+const REDIRECT = 'https://channels.example/prefix/api/v2/slack/oauth/callback'
+const STATUS = { configured: true, missing: [], redirectUrl: REDIRECT, manifestUrl: null }
+const view = configured => ({ configured, missing: [], redirectUrl: null, manifestUrl: null, canConfigure: false, suggestedPublicUrl: null, setupRevision: null })
 
 // A host linked to an Omni whose answers come from `routes`, keeping every call.
 function host(routes) {
   const calls = []
   const rt = {
     ctx: { effect: run => run() },
+    omniTarget: async () => ({ url: 'https://channels.example', key: KEY }),
+    omniTargetId: async () => 'fixture-link',
     omniRequest: async (method, path, { body } = {}) => {
       calls.push({ method, path, body })
       const route = routes[`${method} ${path}`]
@@ -56,17 +62,19 @@ test('the grid offers what the Omni has loaded, or everything when it cannot say
 // Slack
 
 test('Slack as a bot or as the person: Omni starts the sign-in, the page waits for how it ended', async () => {
+  const expiresAt = new Date(Date.now() + 300_000).toISOString()
   for (const mode of ['bot', 'user']) {
     let asked = 0
     const { run, calls } = host({
-      'GET /slack/app': () => [200, { configured: true, missing: [] }],
-      'POST /slack/oauth/start': () => [200, { authorizeUrl: 'https://slack.com/oauth/v2/authorize?client_id=1&state=s', nonce: NONCE, expiresAt: '2026-10-23T20:00:00.000Z' }],
+      'GET /slack/app': () => [200, STATUS],
+      'POST /slack/oauth/start': () => [200, { authorizeUrl: AUTHORIZE, nonce: NONCE, expiresAt }],
       [`GET /slack/oauth/result/${NONCE}`]: () => (asked++ < 1 ? [200, { status: 'pending' }] : [200, { status: 'done', instanceId: CHANNEL }]),
     })
-    assert.deepEqual(await run('omni-slack-app'), { configured: true })
+    assert.deepEqual(await run('omni-slack-app'), { ...view(true), redirectUrl: REDIRECT })
     const started = await run('omni-slack-start', { mode })
-    assert.deepEqual(started, { configured: true, authorizeUrl: 'https://slack.com/oauth/v2/authorize?client_id=1&state=s', nonce: NONCE })
-    assert.deepEqual(calls.find(call => call.path === '/slack/oauth/start').body, { mode, entry: 'ui' })
+    assert.deepEqual(started, { configured: true, authorizeUrl: AUTHORIZE, nonce: NONCE, expiresAt })
+    assert.deepEqual(calls.find(call => call.path === '/slack/oauth/start').body, { mode, entry: 'cli' })
+    assert.ok(calls.every(call => call.path !== '/auth/validate'))
     assert.deepEqual(await run('omni-slack-result', { nonce: NONCE }), { status: 'pending' })
     assert.deepEqual(await run('omni-slack-result', { nonce: NONCE }), { status: 'done', id: CHANNEL })
     // A finished sign-in is not this page's to ask about again.
@@ -76,25 +84,45 @@ test('Slack as a bot or as the person: Omni starts the sign-in, the page waits f
 
 test('Slack not set up on the Omni says so, and a sign-in that is not Slack\'s is never opened', async () => {
   const off = host({
-    'GET /slack/app': () => [200, { configured: false, missing: ['slack.client_id'] }],
-    'POST /slack/oauth/start': () => [409, { error: { code: 'SLACK_APP_NOT_CONFIGURED', message: 'Slack app is not configured; missing settings: slack.client_id' } }],
+    'GET /slack/app': () => [200, { ...STATUS, configured: false, missing: ['slack.app.client_id'] }],
+    'POST /slack/oauth/start': () => [409, { error: { code: 'SLACK_APP_NOT_CONFIGURED' } }],
   })
-  assert.deepEqual(await off.run('omni-slack-app'), { configured: false })
+  assert.deepEqual(await off.run('omni-slack-app'), view(false))
   assert.deepEqual(await off.run('omni-slack-start', { mode: 'bot' }), { configured: false })
   const odd = host({ 'POST /slack/oauth/start': () => [200, { authorizeUrl: 'https://evil.example/authorize', nonce: NONCE }] })
-  await assert.rejects(odd.run('omni-slack-start', { mode: 'bot' }), /not Slack's/)
+  await assert.rejects(odd.run('omni-slack-start', { mode: 'bot' }), /Could not start/)
   await assert.rejects(odd.run('omni-slack-start', { mode: 'admin' }), /Pick how Omni joins Slack/)
   // A nonce this host did not start is refused before Omni is asked.
   await assert.rejects(off.run('omni-slack-result', { nonce: 'slackoauth_someoneelse1' }), /Unknown Slack sign-in/)
 })
 
-test('a Slack sign-in that ended badly shows Slack\'s words', async () => {
+test('a cancelled Slack sign-in shows fixed copy and a legacy start gets a deadline', async () => {
   const { run } = host({
     'POST /slack/oauth/start': () => [200, { authorizeUrl: 'https://slack.com/oauth/v2/authorize?x=1', nonce: NONCE }],
-    [`GET /slack/oauth/result/${NONCE}`]: () => [200, { status: 'error', code: 'access_denied', message: 'The person cancelled in Slack.' }],
+    [`GET /slack/oauth/result/${NONCE}`]: () => [200, { status: 'error', code: 'SLACK_ACCESS_DENIED', message: 'private callback detail' }],
   })
-  await run('omni-slack-start', { mode: 'user' })
-  assert.deepEqual(await run('omni-slack-result', { nonce: NONCE }), { status: 'error', message: 'The person cancelled in Slack.' })
+  const started = await run('omni-slack-start', { mode: 'user' })
+  assert.ok(Date.parse(started.expiresAt) > Date.now() + 290_000)
+  assert.deepEqual(await run('omni-slack-result', { nonce: NONCE }), { status: 'error', message: 'Slack sign-in was cancelled. Start again when you’re ready.' })
+})
+
+test('Slack setup distinguishes legacy, unavailable, and incompatible status responses', async () => {
+  for (const configured of [true, false]) {
+    assert.deepEqual(await host({ 'GET /slack/app': () => [200, { configured }] }).run('omni-slack-app'), view(configured))
+  }
+  for (const reply of [[404, {}], [200, { ...STATUS, configured: false, missing: ['slack.future'] }],
+    [200, { ...STATUS, missing: ['slack.app.client_id'] }]]) {
+    await assert.rejects(host({ 'GET /slack/app': () => reply }).run('omni-slack-app'), /Could not read Slack setup/)
+  }
+})
+
+test('Slack can still deliver results inside the host grace period after UI expiry', async () => {
+  const { run } = host({
+    'POST /slack/oauth/start': () => [200, { authorizeUrl: AUTHORIZE, nonce: NONCE, expiresAt: new Date(Date.now() - 10_000).toISOString() }],
+    [`GET /slack/oauth/result/${NONCE}`]: () => [200, { status: 'done', instanceId: CHANNEL }],
+  })
+  await run('omni-slack-start', { mode: 'bot' })
+  assert.deepEqual(await run('omni-slack-result', { nonce: NONCE }), { status: 'done', id: CHANNEL })
 })
 
 // -------------------------------------------------------------------------
@@ -272,7 +300,7 @@ test('no endpoint here returns a key, token or access token to the page', async 
   const { run } = host({
     'POST /instances': body => [201, { data: { id: CHANNEL, name: body.name, channel: body.channel, token: body.token } }],
     [`POST /instances/${CHANNEL}/whatsapp-business/connect`]: () => [200, { data: { connected: true, accessToken: META.accessToken } }],
-    'GET /slack/app': () => [200, { configured: true, clientSecret: 'slack-secret' }],
+    'GET /slack/app': () => [200, { ...STATUS, clientSecret: 'slack-secret' }],
     'POST /slack/oauth/start': () => [200, { authorizeUrl: 'https://slack.com/oauth/v2/authorize?x=1', nonce: NONCE, clientSecret: 'slack-secret' }],
   })
   const replies = [
