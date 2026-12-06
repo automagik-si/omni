@@ -15,7 +15,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import { answerSettingsOf } from './threads.js'
 import { settingsSchemas } from './channel-settings.js'
-import { answerersOf } from './omni.js'
+import { answerersOf, readBounded } from './omni.js'
 import { isLoopback } from './omni-discover.js'
 import { SLACK_CALLBACK_PATH } from './slack-oauth-callback.js'
 const Settings = settingsSchemas(z)
@@ -126,12 +126,14 @@ const SLACK_CREDENTIALS = {
   clientId: 'slack.app.client_id', clientSecret: 'slack.app.client_secret',
   signingSecret: 'slack.app.signing_secret', appToken: 'slack.app.app_token',
 }
+const SLACK_CLEAR_ORDER = [SLACK_CREDENTIALS.appToken, SLACK_CREDENTIALS.signingSecret, SLACK_CREDENTIALS.clientSecret, SLACK_CREDENTIALS.clientId]
 const SlackKey = z.enum([PUBLIC_URL, ...Object.values(SLACK_CREDENTIALS)])
 const SlackApp = z.object({
   configured: z.boolean(),
   missing: z.array(SlackKey).max(5).refine(keys => new Set(keys).size === keys.length),
   redirectUrl: z.string().nullable(),
   manifestUrl: z.string().nullable(),
+  settingsRevision: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
 }).refine(app => app.configured === (app.missing.length === 0) &&
   (app.missing.includes(PUBLIC_URL) ? app.redirectUrl === null && app.manifestUrl === null : app.redirectUrl !== null))
 const LegacySlackApp = z.strictObject({ configured: z.boolean() })
@@ -143,6 +145,10 @@ const SlackFields = {
   setupRevision: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   publicUrl: z.string().trim().min(1).max(2048),
 }
+const SlackReset = z.strictObject({ setupRevision: SlackFields.setupRevision })
+const SlackSettingMissing = z.object({ error: z.object({
+  code: z.literal('NOT_FOUND'), details: z.object({ resourceType: z.literal('Setting'), resourceId: SlackKey }),
+}) })
 const SlackSave = z.discriminatedUnion('step', [
   z.strictObject({ step: z.literal('public-url'), ...SlackFields }),
   z.strictObject({
@@ -157,7 +163,10 @@ const SlackManifest = z.object({
 })
 const SLACK_STATUS_ERROR = 'Could not read Slack setup from Omni. Check for updates and try again.'
 const SLACK_SAVE_AMBIGUOUS = 'Slack settings may have been saved. Check setup before trying again.'
+const SLACK_RESET_AMBIGUOUS = 'Slack setup may have been reset. Check setup before trying again.'
 const SLACK_SETUP_CHANGED = 'Slack setup changed. Check setup before trying again.'
+const SLACK_REPLACE_REQUIRED = 'Choose to replace the Slack app and enter all four credentials.'
+const SLACK_UPDATE_OMNI = 'To change the Slack app from here, update Omni first.'
 const SLACK_SAVE_FORBIDDEN = 'This Omni link cannot change Omni’s global settings.'
 const SLACK_SAVE_BUSY = 'Slack setup is already being saved. Try again in a moment.'
 const SLACK_PUBLIC_URL_ERROR = 'Enter an HTTPS public URL containing only the host and optional port.'
@@ -230,16 +239,17 @@ function slackAppStatus(raw) {
   if (!parsed.success) {
     const legacy = LegacySlackApp.safeParse(raw)
     if (!legacy.success) throw refused(SLACK_STATUS_ERROR)
-    return { ...legacy.data, modern: false, missing: [], publicUrl: null, redirectUrl: null, manifestUrl: null }
+    return { ...legacy.data, modern: false, missing: [], publicUrl: null, redirectUrl: null, manifestUrl: null, settingsRevision: null }
   }
   const { missing, configured, redirectUrl, manifestUrl } = parsed.data
+  const settingsRevision = parsed.data.settingsRevision ?? null
   const publicUrl = redirectUrl?.endsWith(SLACK_CALLBACK_PATH) && !/[\s\p{Cc}]/u.test(redirectUrl)
     ? slackPublicBase(redirectUrl.slice(0, -SLACK_CALLBACK_PATH.length), true) : null
   if (!publicUrl && redirectUrl !== null) {
-    return { modern: true, configured: false, missing: [...missing, PUBLIC_URL], publicUrl: null, redirectUrl: null, manifestUrl: null }
+    return { modern: true, configured: false, missing: [...missing, PUBLIC_URL], publicUrl: null, redirectUrl: null, manifestUrl: null, settingsRevision }
   }
   return {
-    modern: true, configured, missing, publicUrl, redirectUrl,
+    modern: true, configured, missing, publicUrl, redirectUrl, settingsRevision,
     manifestUrl: publicUrl && slackManifestUrl(manifestUrl, redirectUrl),
   }
 }
@@ -413,14 +423,14 @@ export function install(rt) {
   }
 
   const revisionOf = (app, targetId) => createHmac('sha256', setupKey)
-    .update(JSON.stringify([targetId, app.redirectUrl, [...app.missing].sort()])).digest('base64url')
+    .update(JSON.stringify([targetId, app.redirectUrl, [...app.missing].sort(), app.settingsRevision])).digest('base64url')
 
   function slackView(app, target, targetId, canConfigure, pageOrigin) {
     confirmedOrigin = app.publicUrl ? { targetId, origin: new URL(app.publicUrl).origin } : null
     if (!canConfigure) {
       return {
         configured: app.configured, missing: [], redirectUrl: app.configured ? app.redirectUrl : null,
-        manifestUrl: app.configured ? app.manifestUrl : null, canConfigure, suggestedPublicUrl: null, setupRevision: null,
+        manifestUrl: app.configured ? app.manifestUrl : null, canConfigure, suggestedPublicUrl: null, setupRevision: null, change: null,
       }
     }
     const local = isLoopback(target.url)
@@ -429,6 +439,7 @@ export function install(rt) {
     return {
       configured: app.configured, missing: app.missing, redirectUrl: app.redirectUrl, manifestUrl: app.manifestUrl,
       canConfigure, suggestedPublicUrl: app.publicUrl ?? suggestion, setupRevision: revisionOf(app, targetId),
+      change: app.settingsRevision ? 'available' : app.configured ? 'update-omni' : null,
     }
   }
 
@@ -437,7 +448,7 @@ export function install(rt) {
     const target = await slackTarget(SLACK_STATUS_ERROR)
     const targetId = await rt.omniTargetId(target)
     const app = await readSlackStatus(target)
-    const allowed = app.modern && !app.configured && await canWriteSlackSettings(target)
+    const allowed = app.modern && await canWriteSlackSettings(target)
     if (targetId !== await currentSlackTargetId()) throw refused(SLACK_STATUS_ERROR)
     return slackView(app, target, targetId, allowed && writableHost(), pageOrigin)
   }
@@ -450,7 +461,7 @@ export function install(rt) {
     const missing = fields.filter(([, key]) => app.missing.includes(key))
     const present = fields.filter(([, key]) => !app.missing.includes(key))
     if (input.clientId !== undefined && !app.missing.includes(SLACK_CREDENTIALS.clientId) && !input.replaceApp) {
-      throw invalid('Choose to replace the Slack app and enter all four credentials.')
+      throw invalid(SLACK_REPLACE_REQUIRED)
     }
     for (const [field, key] of [...present, ...missing]) {
       const value = input[field]
@@ -475,7 +486,9 @@ export function install(rt) {
     slackSaves.add(targetId)
     try {
       const app = await readSlackStatus(target)
-      if (!app.modern || app.configured || input.setupRevision !== revisionOf(app, targetId)) throw invalid(SLACK_SETUP_CHANGED)
+      if (!app.modern || input.setupRevision !== revisionOf(app, targetId)) throw invalid(SLACK_SETUP_CHANGED)
+      if (app.configured && !app.settingsRevision) throw invalid(SLACK_UPDATE_OMNI)
+      if (app.configured && input.step === 'credentials' && !input.replaceApp) throw invalid(SLACK_REPLACE_REQUIRED)
       const existing = slackPublicBase(input.publicUrl, true)
       const publicUrl = existing && existing === app.publicUrl ? existing : slackPublicBase(input.publicUrl)
       if (!publicUrl) throw invalid(SLACK_PUBLIC_URL_ERROR)
@@ -495,9 +508,63 @@ export function install(rt) {
         if (fresh.publicUrl !== publicUrl || (input.step === 'public-url' && !fresh.manifestUrl) || targetId !== await currentSlackTargetId()) {
           throw refused(SLACK_SAVE_AMBIGUOUS)
         }
-        return slackView(fresh, target, targetId, !fresh.configured && writableHost())
+        if (input.step === 'credentials' && app.configured && (!fresh.configured || fresh.settingsRevision === app.settingsRevision)) {
+          throw refused(SLACK_SAVE_AMBIGUOUS)
+        }
+        return slackView(fresh, target, targetId, writableHost())
       } catch {
         throw refused(changed ? SLACK_SAVE_AMBIGUOUS : SLACK_STATUS_ERROR)
+      }
+    } finally {
+      slackSaves.delete(targetId)
+    }
+  }
+
+  async function clearSlackSetting(target, key) {
+    try {
+      const response = await rt.omniRequest('DELETE', '/settings/' + key, { ...target, redirect: 'manual' })
+      if (response?.status === 404) {
+        const bytes = await readBounded(response, 4096)
+        if (!bytes) return false
+        const missing = SlackSettingMissing.safeParse(JSON.parse(bytes.toString('utf8')))
+        return missing.success && missing.data.error.details.resourceId === key
+      }
+      void response?.body?.cancel().catch(() => {})
+      return response?.ok === true
+    } catch {
+      return false
+    }
+  }
+
+  async function slackAppReset(body) {
+    const { setupRevision } = parse(SlackReset, body, 'Check the Slack app setup fields.')
+    const target = await slackTarget(SLACK_SAVE_FORBIDDEN)
+    if (!writableHost() || !secureSlackTarget(target)) throw refused(SLACK_SAVE_FORBIDDEN)
+    const targetId = await rt.omniTargetId(target)
+    if (slackSaves.has(targetId)) throw refused(SLACK_SAVE_BUSY)
+    slackSaves.add(targetId)
+    try {
+      const app = await readSlackStatus(target)
+      if (!app.modern || setupRevision !== revisionOf(app, targetId)) throw invalid(SLACK_SETUP_CHANGED)
+      if (!app.settingsRevision) throw invalid(SLACK_UPDATE_OMNI)
+      if (SLACK_CLEAR_ORDER.every(key => app.missing.includes(key))) throw invalid(SLACK_SETUP_CHANGED)
+      if (!await canWriteSlackSettings(target)) throw refused(SLACK_SAVE_FORBIDDEN)
+      if (targetId !== await currentSlackTargetId()) throw invalid(SLACK_SETUP_CHANGED)
+      if (!writableHost()) throw refused(SLACK_SAVE_FORBIDDEN)
+
+      let complete = true
+      for (const key of SLACK_CLEAR_ORDER) {
+        if (targetId !== await currentSlackTargetId() || !writableHost()) throw refused(SLACK_RESET_AMBIGUOUS)
+        complete = await clearSlackSetting(target, key)
+        if (!complete) break
+      }
+      if (targetId !== await currentSlackTargetId()) throw refused(SLACK_RESET_AMBIGUOUS)
+      try {
+        const fresh = await readSlackStatus(target)
+        if (targetId !== await currentSlackTargetId() || fresh.publicUrl !== app.publicUrl) throw refused(SLACK_RESET_AMBIGUOUS)
+        return { ...slackView(fresh, target, targetId, writableHost()), resetComplete: complete }
+      } catch {
+        throw refused(SLACK_RESET_AMBIGUOUS)
       }
     } finally {
       slackSaves.delete(targetId)
@@ -716,7 +783,7 @@ export function install(rt) {
 
   const ENDPOINTS = {
     'omni-channel-create': create, 'omni-channel-phone-code': phoneCode, 'omni-channel-cancel': cancel, 'omni-channel-act': act, 'omni-send': send,
-    'omni-slack-app-save': slackAppSave, 'omni-slack-start': slackStart, 'omni-slack-result': slackResult, 'omni-wab-connect': wabConnect,
+    'omni-slack-app-save': slackAppSave, 'omni-slack-app-reset': slackAppReset, 'omni-slack-start': slackStart, 'omni-slack-result': slackResult, 'omni-wab-connect': wabConnect,
     'omni-channel-settings-save': saveSettings, 'omni-wab-repair': wabRepair,
     'omni-kapso-key': kapsoKey, 'omni-kapso-setup-link': kapsoSetupLink, 'omni-kapso-connect': kapsoConnect, 'omni-kapso-test': kapsoTest,
     // Secret retrieval requires the team's writable-host gate as well as API authorization.

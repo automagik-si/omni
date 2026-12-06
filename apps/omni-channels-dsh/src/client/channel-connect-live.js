@@ -318,6 +318,7 @@ const SLACK_FAILURES = [
 
 function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   const [app, setApp] = useState(undefined)
+  const [changing, setChanging] = useState(false)
   const [mode, setMode] = useState('bot')
   const [flow, setFlow] = useState(null)
   const [done, setDone] = useState(null)
@@ -329,7 +330,12 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   const loadingApp = useRef(null)
   const active = () => live.current
   const clearFlow = () => { activeFlow.current = null; setFlow(null) }
+  const adoptStatus = fresh => {
+    if (!fresh?.configured || fresh?.canConfigure !== true || fresh?.change !== 'available') setChanging(false)
+    setApp(fresh)
+  }
   const readApp = async () => {
+    setChanging(false)
     const read = {}
     loadingApp.current = read
     setApp(undefined)
@@ -405,6 +411,9 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   }
 
   const setup = app && !app.configured
+  const owner = app?.canConfigure === true && typeof app?.setupRevision === 'string'
+  const capable = owner && app.change === 'available'
+  const change = changing && capable && app.configured === true
   const at = done ? 2 : flow ? 1 : 0
   const channel = done ? { id: done.id, name: 'Slack' } : null
   let body
@@ -415,9 +424,11 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
       h(Problem, { text: t('Could not read Slack setup from Omni. Check for updates and try again.') }),
       h('button', { type: 'button', className: 'oc-secondary', onClick: readApp }, t('Retry')))
   } else if (setup) {
-    body = app.canConfigure && app.setupRevision ? h(SlackAppSetup, { app, onStatus: setApp, active, Problem, Spinner })
+    body = owner ? h(SlackAppSetup, { key: 'setup', app, onStatus: adoptStatus, active, Problem, Spinner })
       : h(Fragment, null, h('h2', null, t('Slack isn\'t set up on this Omni yet')),
         h('p', null, t('This Omni link cannot change Omni’s global settings. Configure the Slack app in Omni’s settings or CLI, or reconnect with an admin key where supported.')))
+  } else if (change) {
+    body = h(SlackAppSetup, { key: 'change', app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), active, Problem, Spinner })
   } else if (done) {
     body = h(Connected, { type, channel, detail: mode === 'bot' ? t('As a bot') : t('As you'), omni })
   } else if (flow) {
@@ -441,10 +452,14 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
         }, h('strong', null, title), h('span', null, text)))),
       h('div', { className: 'oc-row' },
         h('button', { type: 'button', className: 'oc-brand', style: { background: '#4A154B' }, disabled: starting, onClick: start }, t('Connect with Slack')),
-        h('span', { className: 'oc-fine' }, t('Opens Slack in your browser.'))))
+        h('span', { className: 'oc-fine' }, t('Opens Slack in your browser.'))),
+      capable ? h('div', { className: 'oc-row' }, h('button', {
+        type: 'button', className: 'oc-link', disabled: starting, onClick: () => { setProblem(null); setChanging(true) },
+      }, t('Change Slack app'))) : owner && app.change === 'update-omni'
+        ? h('p', { className: 'oc-fine' }, t('To change the Slack app from here, update Omni first.')) : null)
   }
   const back = () => { live.current = false; omni.showPage({ type: null, step: 0 }) }
-  return h(FlowShell, { type, at, steps: app?.configured ? undefined : ['Set up Slack app'], Tile, PreviewChip, onBack: back },
+  return h(FlowShell, { type, at, steps: app?.configured && !change ? undefined : ['Set up Slack app'], Tile, PreviewChip, onBack: back },
     body, h(Problem, { text: problem }))
 }
 

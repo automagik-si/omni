@@ -12069,7 +12069,10 @@ var CALLBACK = "/api/v2/slack/oauth/callback";
 var URL_ERROR = "Enter an HTTPS public URL containing only the host and optional port.";
 var CHANGED = "Slack setup changed. Check setup before trying again.";
 var AMBIGUOUS = "Slack settings may have been saved. Check setup before trying again.";
+var RESET_AMBIGUOUS = "Slack setup may have been reset. Check setup before trying again.";
 var CHECK_FAILED = "Could not read Slack setup from Omni. Check for updates and try again.";
+var FORBIDDEN = "This Omni link cannot change Omni’s global settings.";
+var UPDATE_OMNI = "To change the Slack app from here, update Omni first.";
 var FIELDS = {
   clientId: ["slack.app.client_id", "Client ID", "Enter the Slack Client ID."],
   clientSecret: ["slack.app.client_secret", "Client Secret", "Paste the Slack Client Secret."],
@@ -12081,11 +12084,18 @@ var BEFORE_SAVE = [
   CHECK_FAILED,
   "Check the Slack app setup fields.",
   "Choose to replace the Slack app and enter all four credentials.",
-  "This Omni link cannot change Omni’s global settings.",
+  FORBIDDEN,
+  UPDATE_OMNI,
   "Slack setup is already being saved. Try again in a moment.",
   ...Object.values(FIELDS).map(([, , message]) => message)
 ];
 var matches2 = (message, key) => message === key || message === t(key);
+var presentFields = (app) => Object.values(FIELDS).filter(([key]) => !app.missing.includes(key));
+var presentKeys = (app) => presentFields(app).map(([key]) => key).sort().join(",");
+var resetResult = (app, priorRevision) => ({ complete: app.resetComplete, present: presentKeys(app), unchanged: app.setupRevision === priorRevision });
+var changeWarning = () => t("This changes the app used for future Slack connections. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.");
+var signInWarning = () => t("A Slack sign-in that is in progress may need to be started again.");
+var resetDescription = () => t("Removes the four Slack app credentials saved in Omni. New Slack connections need a Slack app set up again.");
 function slackStatusInput() {
   const origin = typeof window === "undefined" ? void 0 : window?.location?.origin;
   return typeof origin === "string" && origin.startsWith("https://") ? { pageOrigin: origin } : {};
@@ -12104,24 +12114,35 @@ function validCredential(field, value) {
   const max = field === "clientId" ? 255 : 4096;
   return value.length <= max && /^[^\s\p{Cc}]+$/u.test(value) && !/^(?:[*•●]+|\.{3,}|…+|\[?(?:redacted|masked)\]?)$/iu.test(value);
 }
-function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spinner2 }) {
+function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spinner2, change = false, onLeave }) {
   const confirmed = confirmedBase(app);
+  const present = presentFields(app);
+  const partial = !app.configured && present.length > 0;
   const [publicUrl, setPublicUrl] = (0, import_react5.useState)(() => confirmed || app.suggestedPublicUrl || "");
   const [values, setValues] = (0, import_react5.useState)({});
   const [errors, setErrors] = (0, import_react5.useState)({});
-  const [replaceApp, setReplaceApp] = (0, import_react5.useState)(false);
+  const [replaceApp, setReplaceApp] = (0, import_react5.useState)(() => typeof app.resetComplete === "boolean" && partial);
   const [problem, setProblem] = (0, import_react5.useState)(null);
   const [checkNeeded, setCheckNeeded] = (0, import_react5.useState)(false);
   const [saving, setSaving] = (0, import_react5.useState)(false);
+  const [armed, setArmed] = (0, import_react5.useState)(false);
+  const [lastReset, setLastReset] = (0, import_react5.useState)(() => typeof app.resetComplete === "boolean" ? resetResult(app) : null);
   const busy = (0, import_react5.useRef)(false);
   const missing = (key) => app.missing.includes(key);
-  const partial = Object.values(FIELDS).some(([key]) => !missing(key));
+  const capable = app.change === "available";
+  const names = present.map(([, label]) => t(label)).join(", ");
+  const envHeld = lastReset?.complete === true && present.length > 0 && lastReset.present === presentKeys(app);
+  const replacing = change || replaceApp;
   const normalized = originInput(publicUrl, confirmed);
   const dirty = !confirmed || normalized !== confirmed;
   const callback = dirty ? normalized ? normalized + CALLBACK : null : app.redirectUrl;
+  (0, import_react5.useEffect)(() => {
+    setArmed(false);
+  }, [app.setupRevision]);
   const adopt = (fresh) => {
     setPublicUrl(confirmedBase(fresh) || fresh.suggestedPublicUrl || "");
     setValues({});
+    setErrors({});
     setCheckNeeded(false);
     onStatus(fresh);
   };
@@ -12145,15 +12166,30 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
       if (active()) setProblem(t(CHECK_FAILED));
     }
   });
+  const showError = (error, resetting) => {
+    if (!active()) return;
+    setArmed(false);
+    const changed = matches2(error?.message, CHANGED);
+    const forbidden = (change || resetting) && (error?.code === "bot/read-only" || matches2(error?.message, FORBIDDEN));
+    const known = BEFORE_SAVE.find((key) => matches2(error?.message, key));
+    if (!changed && !forbidden && (known || error?.code === "bot/invalid" || error?.code === "bot/read-only")) {
+      setProblem(t(known ?? "Check the Slack app setup fields."));
+      return;
+    }
+    setValues({});
+    if (changed) setReplaceApp(false);
+    setCheckNeeded(true);
+    setProblem(t(changed ? CHANGED : forbidden ? FORBIDDEN : resetting ? RESET_AMBIGUOUS : AMBIGUOUS));
+  };
   const submit = (step) => {
     const payload = { step, setupRevision: app.setupRevision, publicUrl: normalized };
     const found = normalized ? {} : { publicUrl: URL_ERROR };
     if (step === "credentials") {
-      if (replaceApp) payload.replaceApp = true;
+      if (replacing) payload.replaceApp = true;
       for (const [name, [key, , message]] of Object.entries(FIELDS)) {
         const value = values[name]?.trim() ?? "";
         if (validCredential(name, value)) payload[name] = value;
-        else if (value || missing(key) || replaceApp) found[name] = message;
+        else if (value || missing(key) || replacing) found[name] = message;
       }
     }
     setErrors(found);
@@ -12161,31 +12197,41 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
     return perform(async () => {
       try {
         const fresh = await call("omni-slack-app-save", payload);
-        if (active()) adopt(fresh);
-      } catch (error) {
         if (!active()) return;
-        if (matches2(error?.message, CHANGED)) {
-          setValues({});
-          setReplaceApp(false);
-          setCheckNeeded(true);
-          setProblem(t(CHANGED));
-          return;
-        }
-        const known = BEFORE_SAVE.find((key) => matches2(error?.message, key));
-        if (known || error?.code === "bot/invalid" || error?.code === "bot/read-only") {
-          setProblem(t(known ?? "Check the Slack app setup fields."));
-          return;
-        }
-        setValues({});
-        setCheckNeeded(true);
-        setProblem(t(AMBIGUOUS));
+        setArmed(false);
+        adopt(fresh);
+        if (change && step === "credentials") onLeave();
+      } catch (error) {
+        showError(error, false);
       }
     });
   };
+  const reset = () => perform(async () => {
+    try {
+      const fresh = await call("omni-slack-app-reset", { setupRevision: app.setupRevision });
+      if (!active()) return;
+      setArmed(false);
+      setLastReset(resetResult(fresh, app.setupRevision));
+      setReplaceApp(!fresh.configured && presentFields(fresh).length > 0);
+      adopt(fresh);
+    } catch (error) {
+      showError(error, true);
+    }
+  });
+  const allCredentialsPresent = present.length === Object.keys(FIELDS).length;
+  const resetLabel = allCredentialsPresent ? t("Reset Slack app") : t("Finish reset");
+  let resetNotice = null;
+  if (envHeld) {
+    resetNotice = t("Omni still finds these credentials after the reset: {names}. If Omni’s environment sets SLACK_CLIENT_ID, SLACK_CLIENT_SECRET, SLACK_SIGNING_SECRET or SLACK_APP_TOKEN, remove them where Omni runs. Or enter all four credentials of the Slack app to use.", { names });
+  } else if (lastReset?.complete === false && present.length > 0) {
+    if (!allCredentialsPresent) resetNotice = t("Slack setup was only partly reset. Finish the reset, or enter all four credentials of one Slack app.");
+    else resetNotice = lastReset.unchanged ? t("Slack app reset did not finish. Nothing was removed.") : t(RESET_AMBIGUOUS);
+  }
   return (0, import_react5.createElement)(
     import_react5.Fragment,
     null,
-    (0, import_react5.createElement)("h2", null, t("Set up your Slack app")),
+    (0, import_react5.createElement)("h2", null, change ? t("Change Slack app") : t("Set up your Slack app")),
+    change ? (0, import_react5.createElement)(import_react5.Fragment, null, (0, import_react5.createElement)("p", null, changeWarning()), (0, import_react5.createElement)("p", { className: "oc-fine" }, signInWarning())) : null,
     (0, import_react5.createElement)("p", null, t("Use the public HTTPS address for this Omni. Changing it also changes the public address used by other integrations.")),
     (0, import_react5.createElement)(
       "label",
@@ -12226,15 +12272,15 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
       }, t("Create Slack App")) : null
     ),
     (0, import_react5.createElement)("p", { className: "oc-fine" }, t("In Slack, find these values under Basic Information in App Credentials and App-Level Tokens. Give the app-level token connections:write and authorizations:read.")),
-    partial ? (0, import_react5.createElement)(
+    partial && !change ? (0, import_react5.createElement)(
       "div",
       null,
       (0, import_react5.createElement)("label", null, (0, import_react5.createElement)("input", { type: "checkbox", checked: replaceApp, disabled: saving || checkNeeded, onChange: (event) => {
         setReplaceApp(event.target.checked);
         if (!event.target.checked && !missing(FIELDS.clientId[0])) setValues({ ...values, clientId: "" });
-      } }), " ", t("Replace the Slack app")),
-      replaceApp ? (0, import_react5.createElement)("p", { className: "oc-fine" }, t("Enter all four credentials from the same Slack app.")) : null
+      } }), " ", t("Replace the Slack app"))
     ) : null,
+    replacing ? (0, import_react5.createElement)("p", { className: "oc-fine" }, t("Enter all four credentials from the same Slack app.")) : null,
     (0, import_react5.createElement)(
       "form",
       { className: "oc-field", onSubmit: (event) => {
@@ -12252,7 +12298,7 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
           autoComplete: "off",
           disabled: saving || checkNeeded,
           "aria-invalid": Boolean(errors[name]),
-          placeholder: !missing(key) && !replaceApp ? t("Already set. Leave blank to keep it.") : void 0,
+          placeholder: !missing(key) && !replacing ? t("Already set. Leave blank to keep it.") : void 0,
           onChange: (event) => {
             const value = event.target.value;
             if (name === "clientId" && !missing(key) && value.trim()) setReplaceApp(true);
@@ -12266,9 +12312,38 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
         "div",
         { className: "oc-row" },
         checkNeeded ? (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving, onClick: recheck }, t("Check Slack setup")) : (0, import_react5.createElement)("button", { type: "submit", className: "oc-primary", disabled: saving }, t("Save and continue")),
-        saving ? (0, import_react5.createElement)(Spinner2, { text: t("Checking Slack setup…") }) : null
-      )
+        change ? (0, import_react5.createElement)("button", { type: "button", className: "oc-link", disabled: saving, onClick: () => {
+          setValues({});
+          onLeave();
+        } }, t("Back to join options")) : null
+      ),
+      saving ? (0, import_react5.createElement)(Spinner2, { text: t("Checking Slack setup…") }) : null
     ),
+    capable && present.length > 0 && !envHeld ? (0, import_react5.createElement)(
+      "section",
+      { className: "oc-danger", "aria-label": resetLabel },
+      (0, import_react5.createElement)(
+        "div",
+        null,
+        (0, import_react5.createElement)("strong", null, armed ? t("Reset the Slack app on this Omni?") : resetLabel),
+        armed ? (0, import_react5.createElement)(
+          import_react5.Fragment,
+          null,
+          (0, import_react5.createElement)("span", null, changeWarning()),
+          (0, import_react5.createElement)("span", null, signInWarning()),
+          (0, import_react5.createElement)("span", null, resetDescription()),
+          confirmed ? (0, import_react5.createElement)("span", null, t("The saved public URL stays: {url}", { url: confirmed })) : null,
+          (0, import_react5.createElement)("span", null, t("Nothing is revoked or uninstalled in Slack."))
+        ) : (0, import_react5.createElement)("span", null, allCredentialsPresent ? resetDescription() : t("Omni still has these Slack app credentials: {names}", { names }))
+      ),
+      armed ? (0, import_react5.createElement)(
+        import_react5.Fragment,
+        null,
+        (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving || checkNeeded, onClick: () => setArmed(false) }, t("Cancel")),
+        (0, import_react5.createElement)("button", { type: "button", className: "oc-danger-go oc-danger-armed", disabled: saving || checkNeeded, onClick: reset }, saving ? t("Resetting Slack app…") : resetLabel)
+      ) : (0, import_react5.createElement)("button", { type: "button", className: "oc-danger-go", disabled: saving || checkNeeded, onClick: () => setArmed(true) }, resetLabel)
+    ) : null,
+    (0, import_react5.createElement)(Problem3, { text: resetNotice }),
     (0, import_react5.createElement)(Problem3, { text: problem })
   );
 }
@@ -12661,6 +12736,7 @@ var SLACK_FAILURES = [
 ];
 function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, writable }) {
   const [app, setApp] = (0, import_react6.useState)(void 0);
+  const [changing, setChanging] = (0, import_react6.useState)(false);
   const [mode, setMode] = (0, import_react6.useState)("bot");
   const [flow, setFlow] = (0, import_react6.useState)(null);
   const [done, setDone] = (0, import_react6.useState)(null);
@@ -12675,7 +12751,12 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
     activeFlow.current = null;
     setFlow(null);
   };
+  const adoptStatus = (fresh) => {
+    if (!fresh?.configured || fresh?.canConfigure !== true || fresh?.change !== "available") setChanging(false);
+    setApp(fresh);
+  };
   const readApp = async () => {
+    setChanging(false);
     const read = {};
     loadingApp.current = read;
     setApp(void 0);
@@ -12760,6 +12841,9 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
     }
   };
   const setup = app && !app.configured;
+  const owner = app?.canConfigure === true && typeof app?.setupRevision === "string";
+  const capable = owner && app.change === "available";
+  const change = changing && capable && app.configured === true;
   const at2 = done ? 2 : flow ? 1 : 0;
   const channel = done ? { id: done.id, name: "Slack" } : null;
   let body;
@@ -12773,12 +12857,14 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
       (0, import_react6.createElement)("button", { type: "button", className: "oc-secondary", onClick: readApp }, t("Retry"))
     );
   } else if (setup) {
-    body = app.canConfigure && app.setupRevision ? (0, import_react6.createElement)(SlackAppSetup, { app, onStatus: setApp, active, Problem, Spinner }) : (0, import_react6.createElement)(
+    body = owner ? (0, import_react6.createElement)(SlackAppSetup, { key: "setup", app, onStatus: adoptStatus, active, Problem, Spinner }) : (0, import_react6.createElement)(
       import_react6.Fragment,
       null,
       (0, import_react6.createElement)("h2", null, t("Slack isn't set up on this Omni yet")),
       (0, import_react6.createElement)("p", null, t("This Omni link cannot change Omni’s global settings. Configure the Slack app in Omni’s settings or CLI, or reconnect with an admin key where supported."))
     );
+  } else if (change) {
+    body = (0, import_react6.createElement)(SlackAppSetup, { key: "change", app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), active, Problem, Spinner });
   } else if (done) {
     body = (0, import_react6.createElement)(Connected, { type, channel, detail: mode === "bot" ? t("As a bot") : t("As you"), omni: omni3 });
   } else if (flow) {
@@ -12827,7 +12913,16 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
         { className: "oc-row" },
         (0, import_react6.createElement)("button", { type: "button", className: "oc-brand", style: { background: "#4A154B" }, disabled: starting, onClick: start }, t("Connect with Slack")),
         (0, import_react6.createElement)("span", { className: "oc-fine" }, t("Opens Slack in your browser."))
-      )
+      ),
+      capable ? (0, import_react6.createElement)("div", { className: "oc-row" }, (0, import_react6.createElement)("button", {
+        type: "button",
+        className: "oc-link",
+        disabled: starting,
+        onClick: () => {
+          setProblem(null);
+          setChanging(true);
+        }
+      }, t("Change Slack app"))) : owner && app.change === "update-omni" ? (0, import_react6.createElement)("p", { className: "oc-fine" }, t("To change the Slack app from here, update Omni first.")) : null
     );
   }
   const back = () => {
@@ -12836,7 +12931,7 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
   };
   return (0, import_react6.createElement)(
     FlowShell,
-    { type, at: at2, steps: app?.configured ? void 0 : ["Set up Slack app"], Tile: Tile2, PreviewChip: PreviewChip2, onBack: back },
+    { type, at: at2, steps: app?.configured && !change ? void 0 : ["Set up Slack app"], Tile: Tile2, PreviewChip: PreviewChip2, onBack: back },
     body,
     (0, import_react6.createElement)(Problem, { text: problem })
   );
@@ -13157,7 +13252,7 @@ var fieldText = (field, value) => value === void 0 ? "" : field.kind === "json" 
 
 // src/client/channel-settings.js
 var SettingsReact = __toESM(require("react"), 1);
-var { createElement: h7, useEffect: useEffect6, useRef: useRef5, useState: useState6 } = SettingsReact;
+var { createElement: h7, useEffect: useEffect7, useRef: useRef5, useState: useState6 } = SettingsReact;
 var VALIDATION_PROBLEMS = Object.freeze({
   "field/json": "Enter valid JSON for {field}.",
   "field/number": "Enter a nonnegative integer for {field}.",
@@ -13180,7 +13275,7 @@ function ChannelSettings({ channel, writable, request = call, refresh = () => re
   const [token, setToken] = useState6("");
   const alive = useRef5(false);
   const inFlight = useRef5(false);
-  useEffect6(() => {
+  useEffect7(() => {
     alive.current = true;
     request("omni-channel-settings", { id: channel.id }).then((reply) => {
       if (!alive.current) return;
@@ -19255,6 +19350,23 @@ var STRINGS = {
   "Omni could not save the Slack channel. Check Channels before trying again.": "Omni 无法保存 Slack 渠道。请先查看「渠道」再重试。",
   "Omni could not connect the Slack channel. Check Channels for the saved channel.": "Omni 无法连接 Slack 渠道。请在「渠道」中查找已保存的渠道。",
   "Slack reported a sign-in error. Try again.": "Slack 登录出错，请重试。",
+  "Change Slack app": "更换 Slack 应用",
+  "Back to join options": "返回加入方式",
+  "This changes the app used for future Slack connections. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.": "此操作会更换今后 Slack 连接使用的应用。已有渠道会保留其已保存的凭据。若要将通过 OAuth 连接的渠道迁移到新应用，请使用同一工作区和同一身份重新授权。",
+  "A Slack sign-in that is in progress may need to be started again.": "正在进行的 Slack 登录可能需要重新开始。",
+  "Reset Slack app": "重置 Slack 应用",
+  "Reset the Slack app on this Omni?": "要重置此 Omni 上的 Slack 应用吗？",
+  "Removes the four Slack app credentials saved in Omni. New Slack connections need a Slack app set up again.": "将删除 Omni 中保存的四项 Slack 应用凭据。之后需要重新设置 Slack 应用才能建立新的 Slack 连接。",
+  "The saved public URL stays: {url}": "已保存的公网地址保持不变：{url}",
+  "Nothing is revoked or uninstalled in Slack.": "Slack 中不会撤销或卸载任何内容。",
+  "Resetting Slack app…": "正在重置 Slack 应用…",
+  "Finish reset": "完成重置",
+  "Omni still has these Slack app credentials: {names}": "Omni 仍保留以下 Slack 应用凭据：{names}",
+  "Slack setup was only partly reset. Finish the reset, or enter all four credentials of one Slack app.": "Slack 设置只重置了一部分。请完成重置，或输入同一个 Slack 应用的全部四项凭据。",
+  "Slack app reset did not finish. Nothing was removed.": "Slack 应用重置未完成。没有删除任何内容。",
+  "Omni still finds these credentials after the reset: {names}. If Omni’s environment sets SLACK_CLIENT_ID, SLACK_CLIENT_SECRET, SLACK_SIGNING_SECRET or SLACK_APP_TOKEN, remove them where Omni runs. Or enter all four credentials of the Slack app to use.": "重置后 Omni 仍能找到以下凭据：{names}。如果 Omni 的环境变量设置了 SLACK_CLIENT_ID、SLACK_CLIENT_SECRET、SLACK_SIGNING_SECRET 或 SLACK_APP_TOKEN，请在运行 Omni 的位置移除它们；或者输入要使用的 Slack 应用的全部四项凭据。",
+  "Slack setup may have been reset. Check setup before trying again.": "Slack 设置可能已被重置。请检查设置后再重试。",
+  "To change the Slack app from here, update Omni first.": "要在此更换 Slack 应用，请先更新 Omni。",
   // History review cards (history-cards.js).
   "This window only reads the team; open the team where it runs to act.": "此窗口只能查看团队。请在团队运行的位置打开它以执行操作。",
   "Waiting": "等待中",

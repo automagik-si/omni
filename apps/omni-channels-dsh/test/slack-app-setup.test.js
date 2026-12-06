@@ -14,6 +14,7 @@ const setup = (changes = {}) => ({
   redirectUrl: null, manifestUrl: null, suggestedPublicUrl: BASE, setupRevision: 'fixture-revision', ...changes,
 })
 const prepared = setup({ missing: KEYS, redirectUrl: REDIRECT, manifestUrl: MANIFEST, setupRevision: 'prepared-revision' })
+const configured = { ...prepared, configured: true, missing: [], change: 'available' }
 
 let answer, clock = 10_000
 const calls = [], opened = [], timers = new Map()
@@ -21,7 +22,10 @@ let next = 0
 class FakeDate extends Date { static now() { return clock } }
 const window = { location: { origin: BASE, href: BASE + '/launch?token=fixture' },
   open: (...args) => { opened.push(args); return null } }
-const { LiveConnectFlow } = await bundleClient(["export { LiveConnectFlow } from './channel-connect-live.js'"], {
+const { LiveConnectFlow, SlackAppSetup } = await bundleClient([
+  "export { LiveConnectFlow } from './channel-connect-live.js'",
+  "export { SlackAppSetup } from './slack-app-setup.js'",
+], {
   team: { omni: { ...omni, call: async (name, body) => {
     calls.push([name, plain(body)])
     return name === 'omni-channel-types' ? { types: ['slack'] } : answer(name, body)
@@ -253,4 +257,115 @@ test('Slack hides entered secrets after Back and resets them when the linked Omn
   await draw(ui)
   assert.equal(value(ui, 'clientSecret').props.value, '')
   assert.equal(value(ui, 'appToken').props.value, '')
+})
+
+test('Slack only exposes Change Slack app for a capable owner with a revision', async t => {
+  for (const [overrides, canChange] of [
+    [{ canConfigure: false }, false], [{ setupRevision: null }, false],
+    [{ change: 'update-omni' }, false], [{ change: null }, false], [{}, true],
+  ]) {
+    answer = () => ({ ...configured, ...overrides })
+    const ui = view(t)
+    await draw(ui)
+    assert.equal(Boolean(button(ui, 'Change Slack app')), canChange)
+    assert.equal(text(ui.draw()).includes('To change the Slack app from here, update Omni first.'), overrides.change === 'update-omni')
+  }
+})
+
+test('Slack change clears drafts on Back, stays after URL save, and leaves after credential save', async t => {
+  answer = () => configured
+  const ui = view(t)
+  await draw(ui)
+  button(ui, 'Change Slack app').props.onClick()
+  fill(ui, CREDENTIALS)
+  button(ui, 'Back to join options').props.onClick()
+  assert.ok(button(ui, 'Connect with Slack'))
+  button(ui, 'Change Slack app').props.onClick()
+  assert.equal(value(ui, 'clientSecret').props.value, '')
+  const nextUrl = 'https://second.example'
+  answer = () => ({ ...configured, redirectUrl: nextUrl + '/api/v2/slack/oauth/callback', setupRevision: 'new-revision' })
+  field(ui, 'publicUrl', nextUrl)
+  await button(ui, 'Use this public URL').props.onClick()
+  assert.deepEqual(calls.at(-1), ['omni-slack-app-save', { step: 'public-url', setupRevision: configured.setupRevision, publicUrl: nextUrl }])
+  assert.ok(button(ui, 'Back to join options'))
+  fill(ui, CREDENTIALS)
+  await submit(ui)
+  assert.equal(calls.at(-1)[1].replaceApp, true)
+  assert.ok(button(ui, 'Connect with Slack'))
+  assert.equal(value(ui, 'clientSecret'), undefined)
+})
+
+test('Slack reset only submits once and disarms on Cancel or a new revision', async t => {
+  calls.length = 0
+  let app = configured
+  const ui = mount(() => react.createElement(SlackAppSetup, {
+    app, change: true, active: () => true, onStatus: fresh => { app = fresh }, onLeave() {}, Problem: () => null, Spinner: () => null,
+  }))
+  t.after(ui.unmount)
+  button(ui, 'Reset Slack app').props.onClick()
+  assert.ok(button(ui, 'Cancel'))
+  button(ui, 'Cancel').props.onClick()
+  assert.equal(button(ui, 'Cancel'), undefined)
+  button(ui, 'Reset Slack app').props.onClick()
+  app = { ...app, setupRevision: 'new-revision' }
+  await draw(ui)
+  assert.equal(button(ui, 'Cancel'), undefined)
+  assert.equal(calls.length, 0)
+  answer = () => ({ ...prepared, change: 'available', resetComplete: true })
+  button(ui, 'Reset Slack app').props.onClick()
+  const confirm = button(ui, 'Reset Slack app').props.onClick
+  await Promise.all([confirm(), confirm()])
+  assert.deepEqual(calls, [['omni-slack-app-reset', { setupRevision: 'new-revision' }]])
+  assert.equal(button(ui, 'Reset Slack app'), undefined)
+})
+
+test('Slack displays remaining credential names and hides Finish reset when they persist after a completed reset', async t => {
+  const partial = { ...prepared, change: 'available', missing: KEYS.slice(1) }
+  answer = () => partial
+  const ui = view(t)
+  await draw(ui)
+  assert.ok(button(ui, 'Finish reset'))
+  assert.match(text(ui.draw()), /Omni still has these Slack app credentials: Client ID/)
+  button(ui, 'Finish reset').props.onClick()
+  answer = () => ({ ...partial, resetComplete: true })
+  await button(ui, 'Finish reset').props.onClick()
+  assert.equal(button(ui, 'Finish reset'), undefined)
+  assert.match(text(ui.draw()), /Omni still finds these credentials after the reset: Client ID/)
+  assert.equal(value(ui, 'clientId').props.placeholder, undefined)
+})
+
+test('an interrupted Slack reset with a new revision and all credentials still present has an uncertain result', async t => {
+  answer = () => configured
+  const ui = view(t)
+  await draw(ui)
+  button(ui, 'Change Slack app').props.onClick()
+  button(ui, 'Reset Slack app').props.onClick()
+  answer = () => ({ ...configured, setupRevision: 'new-revision', resetComplete: false })
+  await button(ui, 'Reset Slack app').props.onClick()
+  assert.match(text(ui.draw()), /Slack setup may have been reset/)
+  assert.ok(button(ui, 'Reset Slack app'))
+})
+
+for (const [code, message] of [
+  ['bot/refused', 'This Omni link cannot change Omni’s global settings.'],
+  ['bot/read-only', 'private read-only detail'],
+  ['bot/refused', 'private transport detail'],
+]) test(`Slack change scrubs credentials and forces a recheck after ${message}`, async t => {
+  answer = () => configured
+  const ui = view(t)
+  await draw(ui)
+  button(ui, 'Change Slack app').props.onClick()
+  fill(ui, CREDENTIALS)
+  answer = () => { throw Object.assign(new Error(message), { code }) }
+  await submit(ui)
+  const output = text(ui.draw())
+  const line = message.includes('transport') ? 'Slack settings may have been saved. Check setup before trying again.'
+    : 'This Omni link cannot change Omni’s global settings.'
+  assert.ok(output.includes(line))
+  assert.equal(output.includes('private'), false)
+  assert.equal(value(ui, 'clientSecret').props.value, '')
+  answer = () => ({ ...configured, canConfigure: false, setupRevision: null, change: null })
+  await button(ui, 'Check Slack setup').props.onClick()
+  assert.equal(button(ui, 'Change Slack app'), undefined)
+  assert.equal(button(ui, 'Reset Slack app'), undefined)
 })

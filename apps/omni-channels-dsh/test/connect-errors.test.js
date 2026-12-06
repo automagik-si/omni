@@ -155,6 +155,18 @@ const cases = [
     await click(view, 'Use this public URL')
     return view
   }],
+  ['Slack app reset', 'Slack setup may have been reset. Check setup before trying again.', async raw => {
+    answer = async name => {
+      if (name === 'omni-slack-app-reset') throw new Error(raw)
+      if (name === 'omni-slack-app') return { configured: true, missing: [], canConfigure: true, setupRevision: 'fixture', change: 'available' }
+      return defaults(name)
+    }
+    const view = flow('slack'); await draw(view)
+    await click(view, 'Change Slack app')
+    await click(view, 'Reset Slack app')
+    await click(view, 'Reset Slack app')
+    return view
+  }],
   ['Business connect', 'Could not connect the Business number. Check its details and try again.', async raw => {
     failOn('omni-wab-connect', raw); const view = flow('whatsapp-business'); await draw(view); await business(view); return view
   }],
