@@ -10945,6 +10945,8 @@ export interface components {
             redirectUrl: string | null;
             /** @description Pre-filled https://api.slack.com/apps?new_app=1&manifest_json=… link; null until the public URL is set */
             manifestUrl: string | null;
+            /** @description Changes whenever a Slack app setting row is written or deleted. Present on Omni versions that keep these settings masked when a row is recreated and write bulk settings updates in one transaction. */
+            settingsRevision: string;
         };
         SlackOAuthStartBody: {
             /**
