@@ -41,7 +41,10 @@ const defaults = endpoint => {
   if (endpoint === 'omni-channel-create') return { id: 'channel', name: 'My channel' }
   if (endpoint === 'omni-channel-pairing') return { connected: false }
   if (endpoint === 'omni-slack-app') return { configured: true }
-  if (endpoint === 'omni-slack-start') return { configured: true, nonce: 'nonce', authorizeUrl: 'https://slack.com/authorize' }
+  if (endpoint === 'omni-slack-start') return {
+    configured: true, nonce: 'fixture-slack-nonce', authorizeUrl: 'https://slack.com/oauth/v2/authorize',
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  }
   if (endpoint === 'omni-discover') return { omnis: [] }
   if (endpoint === 'omni-channel-settings') return { settings: { processAudio: true, metaPhoneNumberId: '12345678', metaWabaId: '23456789' } }
   if (endpoint === 'omni-channel-agents') return { items: [] }
@@ -100,12 +103,13 @@ const remote = async view => {
   change(view, byLabel(view.draw(), 'Omni address or link'), 'https://omni.example.com')
   await click(view, 'Continue')
 }
-const clean = (tree, raw, expected) => {
+const clean = (tree, raw, expected, retainsDiagnostics) => {
   assert.ok(text(tree).includes(expected), expected)
   assert.equal(text(tree).includes(raw), false, 'raw diagnostic absent from text')
   for (const node of nodes(tree)) for (const key of ['title', 'aria-label'])
     assert.equal(String(node.props?.[key] ?? '').includes(raw), false, `raw diagnostic absent from ${key}`)
-  assert.ok(warnings.some(args => args.some(value => value === raw || value?.message === raw)), 'raw diagnostic retained in console.warn')
+  assert.equal(warnings.some(args => args.some(value => value === raw || value?.message === raw)), retainsDiagnostics,
+    'console diagnostics follow the flow’s privacy contract')
 }
 
 const cases = [
@@ -136,6 +140,20 @@ const cases = [
   }],
   ['Slack start', 'Could not start the Slack sign-in. Try again.', async raw => {
     failOn('omni-slack-start', raw); const view = flow('slack'); await draw(view); await click(view, 'Connect with Slack'); return view
+  }],
+  ['Slack setup read', 'Could not read Slack setup from Omni. Check for updates and try again.', async raw => {
+    failOn('omni-slack-app', raw); const view = flow('slack'); await draw(view); return view
+  }],
+  ['Slack setup save', 'Slack settings may have been saved. Check setup before trying again.', async raw => {
+    const publicUrl = 'https://channels.example'
+    answer = async name => {
+      if (name === 'omni-slack-app-save') throw new Error(raw)
+      if (name === 'omni-slack-app') return { configured: false, missing: ['server.public_url'], canConfigure: true, setupRevision: 'fixture', suggestedPublicUrl: publicUrl }
+      return defaults(name)
+    }
+    const view = flow('slack'); await draw(view)
+    await click(view, 'Use this public URL')
+    return view
   }],
   ['Business connect', 'Could not connect the Business number. Check its details and try again.', async raw => {
     failOn('omni-wab-connect', raw); const view = flow('whatsapp-business'); await draw(view); await business(view); return view
@@ -205,7 +223,7 @@ for (const [spot, expected, run] of cases) test(`connect error privacy: ${spot}`
   for (const raw of probes) {
     warnings.length = 0; timers.clear(); listeners.clear(); answer = async endpoint => defaults(endpoint)
     const view = await run(raw)
-    try { clean(await draw(view), raw, expected) } finally { view.unmount(); timers.clear(); listeners.clear() }
+    try { clean(await draw(view), raw, expected, !spot.startsWith('Slack')) } finally { view.unmount(); timers.clear(); listeners.clear() }
   }
 })
 
