@@ -224,6 +224,7 @@ async function makeHarness() {
   const settings = {
     getString: async (key: string, env?: string) => SETTINGS[key] ?? (env ? process.env[env] : undefined),
     getSecret: async (key: string, env?: string) => SETTINGS[key] ?? (env ? process.env[env] : undefined),
+    revisionOf: async () => 'r'.repeat(43),
   };
 
   const instances = {

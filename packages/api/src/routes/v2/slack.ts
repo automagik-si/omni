@@ -24,6 +24,7 @@ import type { Database } from '@omni/db';
 import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { SLACK_APP_SETTINGS } from '../../constants/slack-app';
 import { createSingleUseStore } from '../../lib/single-use-store';
 import {
   type SlackOAuthAccess,
@@ -260,13 +261,15 @@ function errorOutcome(tenantId: string | null, code: string, message: string): S
 // ---------------------------------------------------------------------------
 
 slackRoutes.get('/app', async (c) => {
-  const services = c.get('services');
-  const config = await resolveSlackAppConfig(services.settings);
+  const { settings } = c.get('services');
+  const config = await resolveSlackAppConfig(settings);
+  const settingsRevision = await settings.revisionOf(Object.values(SLACK_APP_SETTINGS).map(({ key }) => key));
   return c.json({
     configured: config.configured,
     missing: config.missing,
     redirectUrl: config.redirectUrl,
     manifestUrl: config.manifestUrl,
+    settingsRevision,
   });
 });
 

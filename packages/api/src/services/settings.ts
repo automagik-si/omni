@@ -14,20 +14,19 @@
  * `global_settings` is a G0-`split` table with no `tenant_id` yet (its
  * destinations are `tenant_settings` / `platform_settings`), so — exactly as in
  * `providers.ts` — the binding is the ACTIVE TENANT SCOPE rather than a per-row
- * owner. Whether a row is secret is the row's own `is_secret` for an existing
- * setting, and the seeded definition for a new one; a value whose secrecy cannot
- * be established is left in the clear, so this can never seal an operational
- * setting an operator needs to read.
+ * owner. A row is secret when either its stored flag or its seeded definition
+ * marks it secret.
  *
  * DUAL WORLD. No scope or no master key ⇒ the codec is the identity function and
  * every value is stored and returned exactly as before G5. Reads are
  * transitional: legacy plaintext and sealed values coexist.
  */
 
+import { createHash } from 'node:crypto';
 import { NotFoundError, createLogger } from '@omni/core';
 import type { Database } from '@omni/db';
 import { type GlobalSetting, type SettingValueType, globalSettings, settingChangeHistory } from '@omni/db';
-import { and, desc, eq, isNull, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { openCredentialField, sealCredentialField } from '../tenancy/sealed-credentials';
 import { currentTenantScope } from '../tenancy/tenant-scope';
 
@@ -476,29 +475,20 @@ export class SettingsService {
   /**
    * Whether the setting named `key` holds secret material.
    *
-   * An existing row's own `is_secret` is authoritative. For a key being created
-   * for the first time, the seeded definition is consulted, so
-   * `setValue('elevenlabs.api_key', ...)` seals even before `seedDefaults` has
-   * run. Unknown keys are NOT secret — failing towards plaintext here is
-   * deliberate: sealing an operational setting nobody declared secret would hide
-   * it from operators with no way to tell why.
+   * The stored flag and the definition both declare secrets. Looking up the
+   * definition also covers new rows and older rows created without the flag.
    */
   private isSecretSetting(key: string, existing?: GlobalSetting): boolean {
     if (existing?.isSecret) return true;
-    // The seeded definition is the fallback in BOTH directions: for a key being
-    // created for the first time, and for a pre-existing row whose `is_secret`
-    // was never set (rows created by `setValue` before `seedDefaults` ran
-    // default the column to false). Without the second case a declared secret
-    // could be sealed on write and then not recognised on read.
     return DEFAULT_SETTINGS.some((def) => def.key === key && def.isSecret);
   }
 
   /** Open a loaded row's value when it is a sealed secret; identity otherwise. */
   private openSetting(row: GlobalSetting): GlobalSetting {
-    if (!this.isSecretSetting(row.key, row) || typeof row.value !== 'string') return row;
-    const opened = openCredentialField(this.tenantId, row.value);
-    if (opened === row.value) return row;
-    return { ...row, value: opened ?? null };
+    if (!this.isSecretSetting(row.key, row)) return row;
+    const opened = typeof row.value === 'string' ? (openCredentialField(this.tenantId, row.value) ?? null) : row.value;
+    if (row.isSecret && opened === row.value) return row;
+    return { ...row, isSecret: true, value: opened };
   }
 
   /**
@@ -551,12 +541,21 @@ export class SettingsService {
     value: unknown,
     options?: { reason?: string; changedBy?: string },
   ): Promise<GlobalSetting> {
+    return this.writeValue(this.db, key, value, options);
+  }
+
+  private async writeValue(
+    db: Pick<Database, 'select' | 'update' | 'insert'>,
+    key: string,
+    value: unknown,
+    options?: { reason?: string; changedBy?: string },
+  ): Promise<GlobalSetting> {
     const plainValue = this.stringifyValue(value);
+    const def = DEFAULT_SETTINGS.find((candidate) => candidate.key === key);
 
     // Get existing setting if it exists
-    const existing = await this.db.select().from(globalSettings).where(eq(globalSettings.key, key)).limit(1);
+    const [existingSetting] = await db.select().from(globalSettings).where(eq(globalSettings.key, key)).limit(1);
 
-    const existingSetting = existing[0];
     // Seal BEFORE the write, so `stringValue` is what lands in the row AND in
     // the history receipt below. A non-secret setting, a legacy path, or a
     // deployment with no master key all leave this as the identity function.
@@ -569,12 +568,14 @@ export class SettingsService {
       // previous write sealed it — so the receipt never gains plaintext.
       const oldValue = existingSetting.value;
 
-      const [updated] = await this.db
+      const [updated] = await db
         .update(globalSettings)
         .set({
           value: stringValue,
           updatedAt: new Date(),
           updatedBy: options?.changedBy,
+          isSecret: !existingSetting.isSecret && def?.isSecret ? true : undefined,
+          category: existingSetting.category === null ? def?.category : undefined,
         })
         .where(eq(globalSettings.key, key))
         .returning();
@@ -584,7 +585,7 @@ export class SettingsService {
       }
 
       // Record history
-      await this.db.insert(settingChangeHistory).values({
+      await db.insert(settingChangeHistory).values({
         settingId: updated.id,
         oldValue,
         newValue: stringValue,
@@ -596,12 +597,16 @@ export class SettingsService {
     }
 
     // Create new
-    const [created] = await this.db
+    const [created] = await db
       .insert(globalSettings)
       .values({
         key,
         value: stringValue,
-        valueType: this.inferValueType(value),
+        valueType: def?.valueType ?? this.inferValueType(value),
+        category: def?.category,
+        description: def?.description,
+        isSecret: this.isSecretSetting(key),
+        defaultValue: def?.defaultValue ?? null,
         createdBy: options?.changedBy,
         updatedBy: options?.changedBy,
       })
@@ -621,14 +626,13 @@ export class SettingsService {
     settings: Record<string, unknown>,
     options?: { reason?: string; changedBy?: string },
   ): Promise<GlobalSetting[]> {
-    const results: GlobalSetting[] = [];
-
-    for (const [key, value] of Object.entries(settings)) {
-      const result = await this.setValue(key, value, options);
-      results.push(result);
-    }
-
-    return results;
+    return this.db.transaction(async (tx) => {
+      const results: GlobalSetting[] = [];
+      for (const [key, value] of Object.entries(settings)) {
+        results.push(await this.writeValue(tx, key, value, options));
+      }
+      return results;
+    });
   }
 
   /**
@@ -640,6 +644,18 @@ export class SettingsService {
     if (!result.length) {
       throw new NotFoundError('Setting', key);
     }
+  }
+
+  /** A revision based only on the identity and write time of these setting rows. */
+  async revisionOf(keys: string[]): Promise<string> {
+    const rows = await this.db
+      .select({ key: globalSettings.key, id: globalSettings.id, updatedAt: globalSettings.updatedAt })
+      .from(globalSettings)
+      .where(inArray(globalSettings.key, keys));
+    rows.sort((left, right) => left.key.localeCompare(right.key));
+    return createHash('sha256')
+      .update(JSON.stringify(rows.map(({ key, id, updatedAt }) => [key, id, updatedAt.toISOString()])))
+      .digest('base64url');
   }
 
   /**
@@ -663,20 +679,21 @@ export class SettingsService {
 
   /**
    * Seed default settings into the database.
-   * Only inserts settings that don't already exist (won't overwrite user values).
+   * Inserts missing settings and repairs the secret flag and category of existing rows.
    * Called on API startup.
    */
   async seedDefaults(): Promise<number> {
     let seeded = 0;
+    let repaired = 0;
 
     for (const def of DEFAULT_SETTINGS) {
-      const existing = await this.db
-        .select({ key: globalSettings.key })
+      const [existing] = await this.db
+        .select({ isSecret: globalSettings.isSecret, category: globalSettings.category })
         .from(globalSettings)
         .where(eq(globalSettings.key, def.key))
         .limit(1);
 
-      if (existing.length === 0) {
+      if (!existing) {
         await this.db.insert(globalSettings).values({
           key: def.key,
           value: def.defaultValue ?? null,
@@ -689,11 +706,22 @@ export class SettingsService {
           updatedBy: 'system',
         });
         seeded++;
+        continue;
+      }
+
+      const isSecret = !existing.isSecret && def.isSecret ? true : undefined;
+      const category = existing.category === null ? def.category : undefined;
+      if (isSecret || category) {
+        await this.db.update(globalSettings).set({ isSecret, category }).where(eq(globalSettings.key, def.key));
+        repaired++;
       }
     }
 
     if (seeded > 0) {
       log.info('Seeded default settings', { count: seeded });
+    }
+    if (repaired > 0) {
+      log.info('Repaired setting metadata', { count: repaired });
     }
 
     return seeded;

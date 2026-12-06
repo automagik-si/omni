@@ -135,6 +135,7 @@ function makeHarness(opts: HarnessOptions = {}) {
     getSecret: mock(async (key: string, env?: string) =>
       sealOpens() ? (settingsValues[key] ?? (env ? process.env[env] : undefined)) : undefined,
     ),
+    revisionOf: mock(async () => 'r'.repeat(43)),
   };
 
   const rows: FakeRow[] = [];
@@ -393,7 +394,13 @@ describe('GET /slack/app', () => {
     const body = JSON.parse(text);
 
     expect(res.status).toBe(200);
-    expect(body).toEqual({ configured: true, missing: [], redirectUrl: REDIRECT_URL, manifestUrl: expect.any(String) });
+    expect(body).toEqual({
+      configured: true,
+      missing: [],
+      redirectUrl: REDIRECT_URL,
+      manifestUrl: expect.any(String),
+      settingsRevision: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+    });
     const manifestJson = new URL(body.manifestUrl).searchParams.get('manifest_json');
     expect(new URL(body.manifestUrl).origin).toBe('https://api.slack.com');
     const manifest = JSON.parse(manifestJson ?? '{}');
@@ -404,7 +411,13 @@ describe('GET /slack/app', () => {
   test('names every missing key and withholds the URLs without a public URL', async () => {
     const h = harness({ settings: {} });
     const { text } = await h.request('/slack/app');
-    expect(JSON.parse(text)).toEqual({ configured: false, missing: ALL_KEYS, redirectUrl: null, manifestUrl: null });
+    expect(JSON.parse(text)).toEqual({
+      configured: false,
+      missing: ALL_KEYS,
+      redirectUrl: null,
+      manifestUrl: null,
+      settingsRevision: 'r'.repeat(43),
+    });
   });
 
   test('reports an http public URL as unset, because Slack refuses a non-HTTPS redirect', async () => {
