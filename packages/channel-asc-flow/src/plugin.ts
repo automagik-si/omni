@@ -976,8 +976,9 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     const entry = state.inFlight.get(cod);
 
     // The poll may expire and collect the turn while delivery is on the network.
-    // Its answer cannot become a proactive send: nobody can collect that body.
-    if (answering && !entry) return false;
+    // An ordinary answer cannot become a proactive send: nobody can collect it.
+    // A handoff belongs to the conversation and must stay parked for the next poll.
+    if (answering && !entry && ready.hand_off !== 'sim') return false;
 
     // The trace is the strongest signal: an answer carries the correlationId of
     // the turn that asked for it, so a mismatch is proof this body belongs to a

@@ -154,6 +154,32 @@ describe('a late handoff rides the turn now in flight', () => {
 });
 
 describe('a parked handoff is collected by the next poll, whatever its text', () => {
+  it('keeps a handoff when its turn expires during a successful farewell push', async () => {
+    await boot({
+      '/callbackFlowMsg': () => {
+        const turn = turns()?.get('42');
+        if (!turn) throw new Error('Expected an open turn');
+        turn.at -= 200_000;
+        expect(plugin.takeReadyTurn(instanceId, '42', TURN_TEXT)).toMatchObject({ pronto: 1, resposta: '' });
+        expect(turns()?.has('42')).toBe(false);
+        return jsonResponse(OK_BODY);
+      },
+    });
+    await openTurn(plugin);
+
+    const result = await send('Connecting you to a specialist.', { isHandoff: true, handoffQueue: 'SUPPORT_QUEUE' });
+
+    expect(result.success).toBe(true);
+    expect(calls.filter((call) => call.path === '/callbackFlowMsg')).toHaveLength(1);
+    expect(calls.some((call) => call.path === '/transferirHumano')).toBe(false);
+    expect(plugin.takeReadyTurn(instanceId, '42', 'Is anyone there?')).toMatchObject({
+      pronto: 1,
+      hand_off: 'sim',
+      fila_vq: 'SUPPORT_QUEUE',
+    });
+    expect(turns()?.has('42')).toBe(false);
+  });
+
   it('delivers a parked handoff on a newer input', async () => {
     await boot();
     await openTurn(plugin);
