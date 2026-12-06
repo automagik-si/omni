@@ -486,6 +486,7 @@ export function install(rt) {
     slackSaves.add(targetId)
     try {
       const app = await readSlackStatus(target)
+      if (!await canWriteSlackSettings(target)) throw refused(SLACK_SAVE_FORBIDDEN)
       if (!app.modern || input.setupRevision !== revisionOf(app, targetId)) throw invalid(SLACK_SETUP_CHANGED)
       if (app.configured && !app.settingsRevision) throw invalid(SLACK_UPDATE_OMNI)
       if (app.configured && input.step === 'credentials' && !input.replaceApp) throw invalid(SLACK_REPLACE_REQUIRED)
@@ -493,7 +494,6 @@ export function install(rt) {
       const publicUrl = existing && existing === app.publicUrl ? existing : slackPublicBase(input.publicUrl)
       if (!publicUrl) throw invalid(SLACK_PUBLIC_URL_ERROR)
       const settings = slackSettings(input, app, publicUrl)
-      if (!await canWriteSlackSettings(target)) throw refused(SLACK_SAVE_FORBIDDEN)
       if (targetId !== await currentSlackTargetId()) throw invalid(SLACK_SETUP_CHANGED)
       if (!writableHost()) throw refused(SLACK_SAVE_FORBIDDEN)
       const changed = Object.keys(settings).length > 0
@@ -545,10 +545,10 @@ export function install(rt) {
     slackSaves.add(targetId)
     try {
       const app = await readSlackStatus(target)
+      if (!await canWriteSlackSettings(target)) throw refused(SLACK_SAVE_FORBIDDEN)
       if (!app.modern || setupRevision !== revisionOf(app, targetId)) throw invalid(SLACK_SETUP_CHANGED)
       if (!app.settingsRevision) throw invalid(SLACK_UPDATE_OMNI)
       if (SLACK_CLEAR_ORDER.every(key => app.missing.includes(key))) throw invalid(SLACK_SETUP_CHANGED)
-      if (!await canWriteSlackSettings(target)) throw refused(SLACK_SAVE_FORBIDDEN)
       if (targetId !== await currentSlackTargetId()) throw invalid(SLACK_SETUP_CHANGED)
       if (!writableHost()) throw refused(SLACK_SAVE_FORBIDDEN)
 

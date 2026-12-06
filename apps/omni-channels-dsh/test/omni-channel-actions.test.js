@@ -326,6 +326,43 @@ test('Slack reset refuses ineligible calls before any deletion', async () => {
   }
 })
 
+test('a link that cannot write settings hears that whatever revision it sends', async () => {
+  const forbidden = { code: 'bot/refused', message: 'This Omni link cannot change Omni’s global settings.' }
+  const changed = { code: 'bot/invalid', message: 'Slack setup changed. Check setup before trying again.' }
+  const both = revision => [
+    ['omni-slack-app-reset', { setupRevision: revision }],
+    ['omni-slack-app-save', { step: 'credentials', replaceApp: true, setupRevision: revision, publicUrl: PUBLIC, ...SLACK_VALUES }],
+  ]
+  for (const [stale, forged] of [
+    [h => { h.generation++ }, false],
+    [h => { h.link = { ...h.link, key: 'fixture-limited-key' } }, false],
+    [() => {}, true],
+  ]) {
+    const h = configuredSlackHost()
+    const { setupRevision } = await h.run('omni-slack-app')
+    const sent = forged ? 'A'.repeat(43) : setupRevision
+    const rows = structuredClone(h.store)
+    stale(h)
+    h.scopes = ['instances:read', 'instances:write', 'chats:read']
+    for (const [endpoint, body] of both(sent)) await assert.rejects(h.run(endpoint, body), forbidden)
+    h.scopes = ['settings:write']
+    for (const [endpoint, body] of both(sent)) await assert.rejects(h.run(endpoint, body), changed)
+    assert.equal(slackWrites(h).length, 0)
+    assert.deepEqual(h.store, rows)
+  }
+
+  const down = configuredSlackHost()
+  const owner = await down.run('omni-slack-app')
+  down.onStatus = () => { throw new Error('offline') }
+  down.allowed = false
+  for (const [endpoint, body] of both(owner.setupRevision)) {
+    await assert.rejects(down.run(endpoint, body), {
+      code: 'bot/refused', message: 'Could not read Slack setup from Omni. Check for updates and try again.',
+    })
+  }
+  assert.equal(slackWrites(down).length, 0)
+})
+
 test('Slack reset stops when the target or write access changes between deletes', async () => {
   for (const move of [h => { h.link = { ...h.link, key: 'other-fixture-key' } }, h => { h.readonly = 'locked' }]) {
     const h = configuredSlackHost()

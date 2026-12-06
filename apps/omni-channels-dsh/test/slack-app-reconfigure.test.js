@@ -263,10 +263,12 @@ test('ineligible and stale links cannot replace or reset a Slack app', async t =
   fill(ui, B)
   fixture.link = { ...initialLink, key: 'fixture-limited-key' }
   await ui.submit()
-  shows(ui, CHANGED)
+  shows(ui, FORBIDDEN)
   noDraft(ui)
   await click(ui, 'Check Slack setup')
   assert.equal(ui.button(CHANGE), undefined)
+  await assert.rejects(fixture.run('omni-slack-app-reset', reset), { message: FORBIDDEN })
+  await assert.rejects(fixture.run('omni-slack-app-save', change), { message: FORBIDDEN })
   assert.deepEqual(fixture.writes(), [])
   assertPrivate(ui)
 })
