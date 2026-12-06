@@ -178,6 +178,13 @@ export interface SendResult {
   timestamp: number;
 
   /**
+   * Optional fallback reporting from participating channels: the content type
+   * delivered instead. Absence does not prove delivery matched the request.
+   * `degradationOf` reports fallback only for Flow content.
+   */
+  degradedTo?: string;
+
+  /**
    * Handoff sends only. `false` means this channel's handoff does NOT take the
    * conversation away from the agent, so the caller must NOT set
    * `agentPaused: true` on the chat.
