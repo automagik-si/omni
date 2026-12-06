@@ -1,6 +1,6 @@
 {
   "name": "@omni/api",
-  "version": "2.261204.2",
+  "version": "2.261206.4",
   "private": true,
   "type": "module",
   "exports": {
@@ -57,6 +57,7 @@
   },
   "devDependencies": {
     "@omni/channel-a2a": "workspace:*",
+    "@omni/channel-asc-flow": "workspace:*",
     "@omni/channel-harness": "workspace:*",
     "@asteasolutions/zod-to-openapi": "7.3.4",
     "@types/qrcode-terminal": "^0.12.2",
