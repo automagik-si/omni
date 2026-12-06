@@ -1,6 +1,6 @@
 {
   "name": "@omni/channel-slack",
-  "version": "2.261201.15",
+  "version": "2.261205.2",
   "description": "Slack channel plugin for Omni using Bolt.js with Socket Mode",
   "type": "module",
   "main": "src/index.ts",

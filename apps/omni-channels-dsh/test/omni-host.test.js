@@ -136,6 +136,32 @@ test('without a URL or a key the host reports what is missing and calls nothing'
   assert.deepEqual(asked, [])
 })
 
+test('a Slack request can pin the matched Omni target and opt out of fetch redirects', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}'))
+  const { rt } = runtime({ url: 'https://omni.test/', key: 'fixture-profile-key' })
+  // Runtime fixtures supply their own fetch. Observe this case's options directly.
+  const calls = []
+  globalThis.fetch = async (url, init) => { calls.push([url, init]); return new Response('{}') }
+  const profile = await rt.omniTarget()
+  assert.deepEqual(profile, { url: 'https://omni.test', key: 'fixture-profile-key' })
+  let link = { url: 'http://localhost:8882', key: 'fixture-saved-key' }
+  rt.omniLink = () => link
+  const saved = await rt.omniTarget()
+  assert.deepEqual(saved, link)
+  const targetId = await rt.omniTargetId(saved)
+  assert.match(targetId, /^[a-f0-9]{64}$/)
+  link = { ...link, key: 'fixture-next-key' }
+  assert.notEqual(await rt.omniTargetId(), targetId)
+  assert.equal(rt.omniBaseUrl(), saved.url)
+  await rt.omniRequest('POST', '/auth/validate', { ...saved, redirect: 'manual' })
+  await rt.omniRequest('GET', '/instances')
+  assert.equal(calls[0][0], saved.url + '/api/v2/auth/validate')
+  assert.equal(calls[0][1].headers['x-api-key'], saved.key)
+  assert.equal(calls[0][1].redirect, 'manual')
+  assert.equal(calls[1][1].headers['x-api-key'], link.key)
+  assert.equal(calls[1][1].redirect, undefined)
+})
+
 test('the overview reads instances, their status, and chats with the key, and one failed status does not empty the page', async () => {
   const { rt, asked } = runtime({ url: 'https://omni.test/', key: 'omni_sk_test', answers: {
     '/instances': { items: [{ id: 'a', channel: 'slack', name: 'team', isActive: true }, { id: 'b', channel: 'telegram', name: 'bot', isActive: true }] },
