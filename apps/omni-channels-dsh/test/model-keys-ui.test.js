@@ -10,8 +10,9 @@ const first = tree => all(tree, 'oc-seg-static')[0]
 const field = tree => ofType(first(tree), 'input')[0]
 const button = (tree, label) => ofType(first(tree), 'button').find(node => text(node) === label)
 
-async function page(t, { preview = false, viewer, readIssue, status = {}, saveIssue, translate } = {}) {
+async function page(t, { preview = false, viewer, readIssue, status = {}, saveIssue, translate, answer = view => view } = {}) {
   const calls = []
+  let reads = 0
   const view = { revision: 'fixture-revision', readOnly: null, issue: null, vaultSupported: true,
     rows: KEYS.map(key => ({ key, status: 'untouched' })), ...status }
   const tWord = (message, params) => translate && message === MESSAGE
@@ -22,7 +23,7 @@ async function page(t, { preview = false, viewer, readIssue, status = {}, saveIs
       case 'omni-model-keys':
         calls.push(name)
         if (readIssue) throw new Error('Status refused')
-        return view
+        return answer(view, ++reads)
       case 'omni-model-keys-save':
         calls.push([name, payload.key, payload.revision, Object.keys(payload).sort()])
         if (saveIssue) throw new Error(saveIssue)
@@ -64,6 +65,80 @@ test('the Channels page hides the section in preview, from non-owners, and on a 
     assert.doesNotMatch(text(run.draw()), /Model keys/)
     assert.deepEqual(run.calls, options.readIssue ? ['omni-model-keys'] : [])
   }
+})
+
+test('a status answer that is not the five rows leaves the block out and the Channels page whole', async (t) => {
+  const rows = () => KEYS.map(key => ({ key, status: 'untouched' }))
+  const withFirst = row => [row, ...rows().slice(1)]
+  const shell = { revision: 'fixture-revision', readOnly: null, issue: null, vaultSupported: true }
+  for (const reply of [
+    {}, null, undefined, 'rows', 0, [],
+    shell, { ...shell, rows: null }, { ...shell, rows: 'openai.api_key' }, { ...shell, rows: {} }, { ...shell, rows: [] },
+    { ...shell, rows: rows().slice(0, 4) },
+    { ...shell, rows: [...rows(), { key: 'other.api_key', status: 'untouched' }] },
+    { ...shell, rows: rows().reverse() },
+    { ...shell, rows: withFirst(null) },
+    { ...shell, rows: withFirst({ status: 'untouched' }) },
+    { ...shell, rows: withFirst({ key: KEYS[0] }) },
+    { ...shell, rows: withFirst({ key: KEYS[0], status: 'direct' }) },
+    { ...shell, rows: withFirst({ key: KEYS[0], status: 'direct', at: 'now' }) },
+    { ...shell, rows: withFirst({ key: KEYS[0], status: 'vault', at: 1 }) },
+    { ...shell, rows: withFirst({ key: KEYS[0], status: 'cleared', name: 7 }) },
+    { ...shell, rows: withFirst({ key: KEYS[0], status: 'pending-clear' }) },
+    { ...shell, rows: rows(), issue: { message: 'refused' } },
+    { ...shell, rows: rows(), readOnly: 7 },
+    { ...shell, rows: rows(), revision: 7 },
+    { ...shell, rows: rows(), vaultSupported: 'yes' },
+    { rows: rows() },
+  ]) {
+    const run = await page(t, { answer: () => reply })
+    const tree = run.draw()
+    assert.deepEqual(ofType(tree, 'h2').map(text), ['Your channels'])
+    assert.match(text(tree), /No channels yet\. Add one to start\./)
+    assert.equal(ofType(tree, 'input').length, 0)
+    assert.deepEqual(run.calls, ['omni-model-keys'])
+  }
+})
+
+test('a status answer that stops being usable after a Save removes the block, not the page', async (t) => {
+  const run = await page(t, { answer: (view, read) => read === 1 ? view : {} })
+  assert.deepEqual(ofType(run.draw(), 'h2').map(text), ['Your channels', 'Model keys'])
+  const input = run.type('SYNTH-OPENAI-UI')
+  await button(run.draw(), 'Save').props.onClick()
+  assert.equal(input.value, '')
+  const tree = run.draw()
+  assert.deepEqual(ofType(tree, 'h2').map(text), ['Your channels'])
+  assert.equal(ofType(tree, 'input').length, 0)
+  assert.deepEqual(run.calls, ['omni-model-keys',
+    ['omni-model-keys-save', KEYS[0], 'fixture-revision', ['key', 'revision', 'value']], 'omni-model-keys'])
+})
+
+test('every row the host sends is drawn with its status line', async (t) => {
+  const at = Date.now()
+  const name = 'MY_VOICE_KEY'
+  const lines = async rows => all((await page(t, { status: { rows } })).draw(), 'oc-seg-static')
+    .map(card => text(all(card, 'oc-fine')[0]))
+  const sent = await lines([
+    { key: KEYS[0], status: 'direct', at },
+    { key: KEYS[1], name, at, status: 'vault' },
+    { key: KEYS[2], name, status: 'cleared' },
+    { key: KEYS[3], name, status: 'pending-clear' },
+    { key: KEYS[4], name, status: 'link-changed' },
+  ])
+  assert.match(sent[0], /^Typed key sent to Omni .+\.$/)
+  assert.match(sent[1], /^Follows Vault key MY_VOICE_KEY\. Sent to Omni .+\.$/)
+  assert.equal(sent[2], 'Vault key MY_VOICE_KEY cannot be used now, so Omni’s copy was cleared.')
+  assert.equal(sent[3], 'Vault key MY_VOICE_KEY cannot be used now. Omni’s copy is cleared if it stays that way.')
+  assert.equal(sent[4], 'This Omni link changed. Save again to send the key to it.')
+  const other = await lines([
+    { key: KEYS[0], status: 'unconfirmed', at: null },
+    { key: KEYS[1], status: 'record-damaged' },
+    ...KEYS.slice(2).map(key => ({ key, status: 'untouched' })),
+  ])
+  assert.deepEqual(other, [
+    ...Array(2).fill('Omni did not confirm. Try again.'),
+    ...Array(3).fill('Not saved here. Omni keeps its own setting.'),
+  ])
 })
 
 test('the five cards follow Your channels and clear the field for Save, switch, and unmount', async (t) => {
