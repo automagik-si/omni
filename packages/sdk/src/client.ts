@@ -371,6 +371,7 @@ export interface CreateInstanceBody {
   zenviaHandoffUserId?: string;
   zenviaHandoffSolution?: 'conversion' | 'zenvia_chat' | 'nlu';
   zenviaHandoffRouting?: { field: string; groups: Record<string, string> };
+  zenviaMediaHosts?: string[];
   zenviaConnectorSlug?: string;
   zenviaConnectorIntegrationId?: string;
   zenviaConnectorAccessToken?: string;
@@ -388,6 +389,7 @@ type ZenviaInstanceConfigKey =
   | 'zenviaHandoffUserId'
   | 'zenviaHandoffSolution'
   | 'zenviaHandoffRouting'
+  | 'zenviaMediaHosts'
   | 'zenviaConnectorSlug'
   | 'zenviaConnectorIntegrationId'
   | 'zenviaConnectorAccessToken'
@@ -1220,6 +1222,7 @@ export interface ConnectInstanceBody {
   zenviaHandoffUserId?: string;
   zenviaHandoffSolution?: 'conversion' | 'zenvia_chat' | 'nlu';
   zenviaHandoffRouting?: { field: string; groups: Record<string, string> };
+  zenviaMediaHosts?: string[];
   zenviaConnectorSlug?: string;
   zenviaConnectorIntegrationId?: string;
   zenviaConnectorAccessToken?: string;

@@ -164,6 +164,14 @@ function parseZenviaHandoffRouting(value: string): unknown {
   }
 }
 
+function parseZenviaMediaHosts(value: string): string[] | null {
+  if (value === 'null') return null;
+  return value
+    .split(',')
+    .map((host) => host.trim())
+    .filter((host) => host.length > 0);
+}
+
 const ZENVIA_REOPEN_MAX_MINUTES = 10_080;
 
 function parseReopenMinutes(value: string): number {
@@ -188,6 +196,9 @@ function applyZenviaFields(body: Record<string, unknown>, opts: Record<string, u
   setVal(body, 'zenviaHandoffSolution', opts.zenviaHandoffSolution);
   if (typeof opts.zenviaHandoffRouting === 'string' && opts.zenviaHandoffRouting.length > 0) {
     body.zenviaHandoffRouting = parseZenviaHandoffRouting(opts.zenviaHandoffRouting);
+  }
+  if (typeof opts.zenviaMediaHosts === 'string') {
+    body.zenviaMediaHosts = parseZenviaMediaHosts(opts.zenviaMediaHosts);
   }
   setVal(body, 'zenviaConnectorSlug', opts.zenviaConnectorSlug);
   setVal(body, 'zenviaConnectorIntegrationId', opts.zenviaConnectorIntegrationId);
@@ -584,6 +595,10 @@ export function createInstancesCommand(): Command {
     .option(
       '--zenvia-handoff-routing <json>',
       'Zenvia queue-to-group map (JSON): {"field":"<handoffFields key>","groups":{"<value>":"<groupId>"}}; --zenvia-handoff-group-id is the fallback',
+    )
+    .option(
+      '--zenvia-media-hosts <hosts>',
+      'Hosts Zenvia inbound media may be downloaded from (comma-separated, each covers its subdomains); empty accepts any public host',
     )
     .option(
       '--zenvia-connector-slug <slug>',
@@ -1356,6 +1371,10 @@ export function createInstancesCommand(): Command {
     .option(
       '--zenvia-handoff-routing <json>',
       'Zenvia queue-to-group map (JSON object, use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
+    )
+    .option(
+      '--zenvia-media-hosts <hosts>',
+      'Hosts Zenvia inbound media may be downloaded from (comma-separated, use "null" to clear). The plugin reads it at connect: restart the instance for the change to take effect',
     )
     .option(
       '--zenvia-connector-slug <slug>',

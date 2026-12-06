@@ -6666,6 +6666,13 @@ export interface components {
                     [key: string]: string;
                 };
             } | null;
+            /**
+             * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+             * @example [
+             *       "zenvia.com"
+             *     ]
+             */
+            zenviaMediaHosts?: string[] | null;
             /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
             zenviaConnectorSlug?: string | null;
             /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
@@ -6931,6 +6938,13 @@ export interface components {
             zenviaConnectorEnv?: "homol" | "prod" | null;
             /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
             zenviaConnectorReopenExpirationMinutes?: number | null;
+            /**
+             * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+             * @example [
+             *       "zenvia.com"
+             *     ]
+             */
+            zenviaMediaHosts?: string[] | null;
             /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
             webhookVerifyToken?: string | null;
         };
@@ -7027,6 +7041,13 @@ export interface components {
             zenviaConnectorEnv?: "homol" | "prod";
             /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
             zenviaConnectorReopenExpirationMinutes?: number;
+            /**
+             * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+             * @example [
+             *       "zenvia.com"
+             *     ]
+             */
+            zenviaMediaHosts?: string[];
             /** @description Zenvia only. Replaces the stored webhook verify token and is persisted on a successful connect, so it can be rotated; omit it to keep the stored one. Sealed at rest and write-only: never returned. Ignored for other channels */
             webhookVerifyToken?: string;
         };
@@ -13666,6 +13687,13 @@ export interface operations {
                     zenviaConnectorEnv?: "homol" | "prod" | null;
                     /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
                     zenviaConnectorReopenExpirationMinutes?: number | null;
+                    /**
+                     * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+                     * @example [
+                     *       "zenvia.com"
+                     *     ]
+                     */
+                    zenviaMediaHosts?: string[] | null;
                     /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
                     webhookVerifyToken?: string | null;
                 };
@@ -14079,6 +14107,13 @@ export interface operations {
                     zenviaConnectorEnv?: "homol" | "prod" | null;
                     /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
                     zenviaConnectorReopenExpirationMinutes?: number | null;
+                    /**
+                     * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+                     * @example [
+                     *       "zenvia.com"
+                     *     ]
+                     */
+                    zenviaMediaHosts?: string[] | null;
                     /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
                     webhookVerifyToken?: string | null;
                     agentReplyFilter?: {
@@ -14636,6 +14671,13 @@ export interface operations {
                     zenviaConnectorEnv?: "homol" | "prod";
                     /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
                     zenviaConnectorReopenExpirationMinutes?: number;
+                    /**
+                     * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+                     * @example [
+                     *       "zenvia.com"
+                     *     ]
+                     */
+                    zenviaMediaHosts?: string[];
                     /** @description Zenvia only. Replaces the stored webhook verify token and is persisted on a successful connect, so it can be rotated; omit it to keep the stored one. Sealed at rest and write-only: never returned. Ignored for other channels */
                     webhookVerifyToken?: string;
                 };
