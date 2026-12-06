@@ -12,7 +12,7 @@ const NONCE = 'slackoauth_abcdefgh12345678'
 const AUTHORIZE = 'https://slack.com/oauth/v2/authorize?client_id=1&state=s'
 const REDIRECT = 'https://channels.example/prefix/api/v2/slack/oauth/callback'
 const STATUS = { configured: true, missing: [], redirectUrl: REDIRECT, manifestUrl: null }
-const view = configured => ({ configured, missing: [], redirectUrl: null, manifestUrl: null, canConfigure: false, suggestedPublicUrl: null, setupRevision: null })
+const view = configured => ({ configured, missing: [], redirectUrl: null, manifestUrl: null, canConfigure: false, suggestedPublicUrl: null, setupRevision: null, change: null })
 
 // A host linked to an Omni whose answers come from `routes`, keeping every call.
 function host(routes) {

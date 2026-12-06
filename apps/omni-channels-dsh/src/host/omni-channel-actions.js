@@ -522,7 +522,7 @@ export function install(rt) {
 
   async function clearSlackSetting(target, key) {
     try {
-      const response = await rt.omniRequest('DELETE', '/settings/' + key, { ...target, redirect: 'manual' })
+      const response = await rt.omniRequest('DELETE', `/settings/${key}`, { ...target, redirect: 'manual' })
       if (response?.status === 404) {
         const bytes = await readBounded(response, 4096)
         if (!bytes) return false
