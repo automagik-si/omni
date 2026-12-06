@@ -371,7 +371,7 @@ export interface CreateInstanceBody {
   zenviaHandoffUserId?: string;
   zenviaHandoffSolution?: 'conversion' | 'zenvia_chat' | 'nlu';
   zenviaHandoffRouting?: { field: string; groups: Record<string, string> };
-  zenviaMediaHosts?: string[];
+  zenviaMediaHosts?: string[] | null;
   zenviaConnectorSlug?: string;
   zenviaConnectorIntegrationId?: string;
   zenviaConnectorAccessToken?: string;

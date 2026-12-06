@@ -278,7 +278,9 @@ export class ZenviaPlugin extends BaseChannelPlugin {
         `Media send requires content.mediaUrl or content.localPath (type=${content.type})`,
       );
     }
-    const res = await state.client.downloadFile(content.mediaUrl);
+    // Outbound mediaUrl is operator/app-supplied, not an inbound Zenvia webhook URL;
+    // keep HTTPS + public-IP SSRF checks without applying the inbound zenviaMediaHosts list.
+    const res = await state.client.downloadFile(content.mediaUrl, { enforceMediaHosts: false });
     downloadGuard.checkResponse(res, this.logger, { instanceId, channel: 'zenvia' });
     const bytes = await res.arrayBuffer();
     downloadGuard.checkSize(bytes.byteLength, this.logger, { instanceId, channel: 'zenvia' });

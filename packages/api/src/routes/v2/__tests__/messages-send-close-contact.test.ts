@@ -21,6 +21,8 @@ interface MountOptions {
   capabilities?: Record<string, boolean>;
   /** instances.close_contact_config on the fake instance row. */
   closeContactConfig?: Record<string, unknown> | null;
+  /** instances.message_format_mode on the fake instance row. */
+  messageFormatMode?: string | null;
   /** Closes with the same outcome already inside the escalation window. */
   recentCloseCount?: number;
   sendFailure?: 'result' | 'throw';
@@ -69,6 +71,7 @@ function mountCloseContactRoute(options: MountOptions = {}) {
           channel: 'gupshup',
           agentId: null,
           closeContactConfig: options.closeContactConfig ?? null,
+          ...(options.messageFormatMode !== undefined ? { messageFormatMode: options.messageFormatMode } : {}),
         })),
       },
       persons: {
@@ -475,5 +478,39 @@ describe('POST /messages/send/close-contact — keepReachable', () => {
     expect(chatUpdateOptions[0]).toEqual({ mergeSettings: true });
     expect(disarm).toHaveBeenCalledWith({ chatId: CHAT_ID, instanceId: INSTANCE_ID, reason: 'contact_closed' });
     expect(publish.mock.calls.map((call) => call[0])).toContain('chat.closed');
+  });
+
+  test('fallback farewell sanitizes internal directives and forwards messageFormatMode', async () => {
+    const { app, sendMessage } = mountCloseContactRoute({
+      capabilities: { canCloseContact: false },
+      messageFormatMode: 'passthrough',
+    });
+
+    const res = await postCloseContact(app, {
+      outcome: 'lost',
+      text: '⚡ REPLY NOW\n**Goodbye**',
+    });
+
+    expect(res.status).toBe(201);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const sent = sendMessage.mock.calls[0]?.[1] as { content: { text: string }; metadata?: Record<string, unknown> };
+    expect(sent.content.text).not.toContain('REPLY NOW');
+    expect(sent.content.text).toContain('**Goodbye**');
+    expect(sent.metadata).toEqual({ messageFormatMode: 'passthrough' });
+  });
+
+  test('fallback farewell is skipped when sanitization strips all text', async () => {
+    const { app, sendMessage, auditValues } = mountCloseContactRoute({
+      capabilities: { canCloseContact: false },
+    });
+
+    const res = await postCloseContact(app, {
+      outcome: 'lost',
+      text: '⚡ REPLY NOW',
+    });
+
+    expect(res.status).toBe(201);
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(auditValues[0]?.metadata).toMatchObject({ farewellSentAsText: false });
   });
 });

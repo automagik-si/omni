@@ -92,9 +92,9 @@ export const sendCloseContactSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      'Record the close without shutting the chat: `closed` and `agentPaused` are not written, so the next inbound ' +
-        'message still reaches the agent. `closeOutcome` is written and `closeUntil` is set to now + the outcome ' +
-        'cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false.',
+      'Record the close without setting `closed` or `agentPaused` (an already-open, unpaused chat stays reachable; ' +
+        'existing `closed` or handoff-paused flags are preserved). `closeOutcome` is written and `closeUntil` is set ' +
+        'to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false.',
     ),
 });
 
@@ -111,7 +111,9 @@ const CloseContactResponseSchema = z.object({
     .boolean()
     .openapi({ description: 'Hard terminal close (chat stays closed). Always false with keepReachable' }),
   closeUntil: z.string().datetime().nullable().openapi({ description: 'Soft-close cooldown end (null when terminal)' }),
-  escalated: z.boolean().openapi({ description: 'Soft close auto-promoted to terminal by repetition' }),
+  escalated: z.boolean().openapi({
+    description: 'Soft close hit the repetition threshold, even when keepReachable keeps the chat open',
+  }),
   outcome: sendCloseContactSchema.shape.outcome,
   timestamp: z.number().openapi({ description: 'Epoch ms' }),
 });

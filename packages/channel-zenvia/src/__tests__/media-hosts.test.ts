@@ -260,7 +260,8 @@ describe('ZenviaPlugin zenviaMediaHosts', () => {
     expect(file.buffer.toString()).toBe('abc');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Outbound mediaUrl in live chat mode goes through the same ZenviaClient.downloadFile guard
+    // Outbound mediaUrl in live chat mode is NOT restricted by inbound zenviaMediaHosts,
+    // while still keeping HTTPS/private-IP SSRF protection.
     const openReq = new Request(`http://localhost/api/v2/channels/zenvia/${instanceId}/webhook`, {
       method: 'POST',
       headers: {
@@ -282,8 +283,15 @@ describe('ZenviaPlugin zenviaMediaHosts', () => {
       to: '5511900000001',
       content: { type: 'image', mediaUrl: 'https://files.example.org/out.png' },
     });
-    expect(sendRes.success).toBe(false);
-    expect(sendRes.error).toMatch(/zenviaMediaHosts/);
+    expect(sendRes.success).toBe(true);
+    expect(fetchSpy).toHaveBeenCalled();
+
+    fetchSpy.mockClear();
+    const ssrfRes = await plugin.sendMessage(instanceId, {
+      to: '5511900000001',
+      content: { type: 'image', mediaUrl: 'http://127.0.0.1/internal.png' },
+    });
+    expect(ssrfRes.success).toBe(false);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

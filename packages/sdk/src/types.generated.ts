@@ -7557,7 +7557,7 @@ export interface components {
             closeFields?: {
                 [key: string]: unknown;
             };
-            /** @description Record the close without shutting the chat: `closed` and `agentPaused` are not written, so the next inbound message still reaches the agent. `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
+            /** @description Record the close without setting `closed` or `agentPaused` (an already-open, unpaused chat stays reachable; existing `closed` or handoff-paused flags are preserved). `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
             keepReachable?: boolean;
         };
         Chat: {
@@ -16852,7 +16852,7 @@ export interface operations {
                     closeFields?: {
                         [key: string]: unknown;
                     };
-                    /** @description Record the close without shutting the chat: `closed` and `agentPaused` are not written, so the next inbound message still reaches the agent. `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
+                    /** @description Record the close without setting `closed` or `agentPaused` (an already-open, unpaused chat stays reachable; existing `closed` or handoff-paused flags are preserved). `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
                     keepReachable?: boolean;
                 };
             };
@@ -16877,7 +16877,7 @@ export interface operations {
                              * @description Soft-close cooldown end (null when terminal)
                              */
                             closeUntil: string | null;
-                            /** @description Soft close auto-promoted to terminal by repetition */
+                            /** @description Soft close hit the repetition threshold, even when keepReachable keeps the chat open */
                             escalated: boolean;
                             /**
                              * @description Drives terminal/cooldown/escalation logic and BI/audit trail

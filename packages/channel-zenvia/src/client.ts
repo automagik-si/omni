@@ -157,9 +157,10 @@ export class ZenviaClient {
     return parsed.data;
   }
 
-  async downloadFile(fileUrl: string): Promise<Response> {
+  async downloadFile(fileUrl: string, options?: { enforceMediaHosts?: boolean }): Promise<Response> {
+    const allowedHosts = options?.enforceMediaHosts === false ? undefined : this.mediaHosts;
     let currentUrl = new URL(fileUrl);
-    assertFetchableFileUrl(currentUrl, this.mediaHosts);
+    assertFetchableFileUrl(currentUrl, allowedHosts);
     let sendToken = isZenviaHost(currentUrl);
 
     for (let redirects = 0; redirects <= MAX_DOWNLOAD_REDIRECTS; redirects++) {
@@ -177,7 +178,7 @@ export class ZenviaClient {
           });
         }
         const nextUrl = new URL(location, currentUrl);
-        assertFetchableFileUrl(nextUrl, this.mediaHosts);
+        assertFetchableFileUrl(nextUrl, allowedHosts);
         sendToken = sendToken && isZenviaHost(nextUrl);
         currentUrl = nextUrl;
         continue;

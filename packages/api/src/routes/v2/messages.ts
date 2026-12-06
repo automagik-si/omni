@@ -2377,12 +2377,25 @@ function planCloseContactSend(
 
 async function sendCloseFarewellAsText(
   plugin: Pick<ChannelPlugin, 'sendMessage'>,
-  context: { instanceId: string; channelType: string; to: string; text: string },
+  context: {
+    instanceId: string;
+    channelType: string;
+    to: string;
+    text: string;
+    messageFormatMode?: string | null;
+  },
 ): Promise<SendResult | null> {
+  const sanitizedText = sanitizeOutboundText(context.text);
+  if (!sanitizedText) return null;
+  const formatMode =
+    context.messageFormatMode === 'passthrough' || context.messageFormatMode === 'convert'
+      ? context.messageFormatMode
+      : undefined;
   try {
     const result = await plugin.sendMessage(context.instanceId, {
       to: context.to,
-      content: { type: 'text', text: context.text },
+      content: { type: 'text', text: sanitizedText },
+      ...(formatMode ? { metadata: { messageFormatMode: formatMode } } : {}),
     });
     if (result.success) return result;
     log.warn('Close-contact farewell not delivered', {
@@ -2493,6 +2506,7 @@ messagesRoutes.post('/send/close-contact', zValidator('json', sendCloseContactSc
       channelType: instance.channel,
       to: resolvedTo,
       text: farewellText,
+      messageFormatMode: instance.messageFormatMode,
     });
   }
 
