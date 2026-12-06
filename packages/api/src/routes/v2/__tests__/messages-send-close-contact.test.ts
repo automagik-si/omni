@@ -442,4 +442,38 @@ describe('POST /messages/send/close-contact — keepReachable', () => {
     expect(res.status).toBe(400);
     expect(chatUpdates).toHaveLength(0);
   });
+
+  test('lost with keepReachable on a channel without native close does not send plain-text farewell fallback or pause agent', async () => {
+    const { app, sendMessage, auditValues, chatUpdates, chatUpdateOptions, disarm, publish } = mountCloseContactRoute({
+      capabilities: { canCloseContact: false },
+    });
+
+    const res = await postCloseContact(app, {
+      outcome: 'lost',
+      text: 'Goodbye',
+      keepReachable: true,
+    });
+
+    expect(res.status).toBe(201);
+    const json = (await res.json()) as { data: Record<string, unknown> };
+    expect(json.data.status).toBe('closed');
+    expect(json.data.terminal).toBe(false);
+    expect(json.data.messageId).toBeNull();
+    expect(json.data.outcome).toBe('lost');
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(auditValues[0]?.externalMessageId).toBeNull();
+    expect(auditValues[0]?.metadata).toMatchObject({
+      channelCloseSupported: false,
+      channelCloseSent: false,
+      farewellSentAsText: false,
+    });
+    const settings = chatUpdates[0]?.settings as Record<string, unknown>;
+    expect(settings).toEqual({ closeUntil: null, closeOutcome: 'lost' });
+    expect('closed' in settings).toBe(false);
+    expect('agentPaused' in settings).toBe(false);
+    expect(chatUpdateOptions[0]).toEqual({ mergeSettings: true });
+    expect(disarm).toHaveBeenCalledWith({ chatId: CHAT_ID, instanceId: INSTANCE_ID, reason: 'contact_closed' });
+    expect(publish.mock.calls.map((call) => call[0])).toContain('chat.closed');
+  });
 });
