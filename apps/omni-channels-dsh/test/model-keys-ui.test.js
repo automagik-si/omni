@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { all, bundleClient, mount, ofType, react, settle, text } from './client-stand-in.js'
+import { omni } from './omni-client.js'
+
+const KEYS = ['openai.api_key', 'elevenlabs.api_key', 'gemini.api_key', 'groq.api_key', 'deepseek.api_key']
+const MESSAGE = 'No usable Vault key named {name}.'
+const TRANSLATED = '没有名为 {name} 的可用保险库密钥。'
+const first = tree => all(tree, 'oc-seg-static')[0]
+const field = tree => ofType(first(tree), 'input')[0]
+const button = (tree, label) => ofType(first(tree), 'button').find(node => text(node) === label)
+
+async function page(t, { preview = false, viewer, readIssue, status = {}, saveIssue, translate } = {}) {
+  const calls = []
+  const view = { revision: 'fixture-revision', readOnly: null, issue: null, vaultSupported: true,
+    rows: KEYS.map(key => ({ key, status: 'untouched' })), ...status }
+  const tWord = (message, params) => translate && message === MESSAGE
+    ? TRANSLATED.replace('{name}', params?.name ?? '{name}')
+    : omni.t(message, params)
+  const call = async (name, payload) => {
+    switch (name) {
+      case 'omni-model-keys':
+        calls.push(name)
+        if (readIssue) throw new Error('Status refused')
+        return view
+      case 'omni-model-keys-save':
+        calls.push([name, payload.key, payload.revision, Object.keys(payload).sort()])
+        if (saveIssue) throw new Error(saveIssue)
+        return { saved: true }
+      default:
+        return {}
+    }
+  }
+  const ui = await bundleClient([
+    "export { ChannelsPage } from './channels.js'",
+    "export { omniStore } from './omni-store.js'",
+  ], {
+    team: { omni: { ...omni, call, t: tWord } },
+    globals: { __AUTOMAGIK_VIEW__: viewer, URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval,
+      document: { body: { dataset: {} }, addEventListener() {}, removeEventListener() {} } },
+  })
+  if (!preview) ui.omniStore.set(state => ({ ...state, preview: false, source: { kind: 'live' }, channels: [], chats: [] }))
+  const rendered = mount(() => react.createElement(ui.ChannelsPage, { actions: { selectPanel() {} } }), { refs: true })
+  t.after(rendered.unmount)
+  rendered.draw()
+  await settle()
+  const type = (value) => {
+    const input = field(rendered.draw())
+    input.props.ref.current.value = value
+    input.props.onChange({ target: input.props.ref.current })
+    return input.props.ref.current
+  }
+  return { ...rendered, calls, type }
+}
+
+test('the Channels page hides the section in preview, from non-owners, and on a failed status call', async (t) => {
+  for (const options of [
+    { preview: true },
+    { viewer: { version: 1, role: 'member' } },
+    { viewer: { version: 1, role: 'guest' } },
+    { readIssue: true },
+  ]) {
+    const run = await page(t, options)
+    assert.doesNotMatch(text(run.draw()), /Model keys/)
+    assert.deepEqual(run.calls, options.readIssue ? ['omni-model-keys'] : [])
+  }
+})
+
+test('the five cards follow Your channels and clear the field for Save, switch, and unmount', async (t) => {
+  const run = await page(t, { viewer: { version: 1, role: 'owner' } })
+  let tree = run.draw()
+  assert.deepEqual(ofType(tree, 'h2').map(text), ['Your channels', 'Model keys'])
+  assert.deepEqual(all(tree, 'oc-seg-static').map(card => text(ofType(card, 'strong')[0])),
+    ['OpenAI', 'ElevenLabs', 'Gemini', 'Groq', 'DeepSeek'])
+  assert.deepEqual(ofType(tree, 'input').map(input => input.props.type), Array(5).fill('password'))
+  assert.equal(field(tree).props.autoComplete, 'off')
+  const input = run.type('SYNTH-OPENAI-UI')
+  await button(run.draw(), 'Save').props.onClick()
+  assert.equal(input.value, '')
+  tree = run.draw()
+  assert.match(text(tree), /Saved\./)
+  run.type('SYNTH-UNSAVED-UI')
+  button(run.draw(), 'Use a Vault key name instead').props.onClick()
+  assert.equal(input.value, '')
+  tree = run.draw()
+  assert.equal(field(tree).props.type, 'text')
+  assert.equal(field(tree).props.spellCheck, false)
+  assert.equal(field(tree).props.autoComplete, 'off')
+  run.type('MY_VOICE_KEY')
+  await button(run.draw(), 'Save').props.onClick()
+  assert.equal(input.value, '')
+  run.type('DRAFT_VAULT_NAME')
+  run.unmount()
+  assert.equal(input.value, '')
+  assert.deepEqual(run.calls, [
+    'omni-model-keys',
+    ['omni-model-keys-save', KEYS[0], 'fixture-revision', ['key', 'revision', 'value']],
+    'omni-model-keys',
+    ['omni-model-keys-save', KEYS[0], 'fixture-revision', ['key', 'revision', 'vaultName']],
+    'omni-model-keys',
+  ])
+  assert.doesNotMatch(text(tree), /restart|confirm/i)
+})
+
+test('read-only, limited and remote links keep status visible with disabled controls', async (t) => {
+  for (const [state, line] of [
+    ['readOnly', 'This host is read-only.'],
+    ['issue', 'This Omni link cannot change Omni’s global settings.'],
+    ['issue', 'Automagik only hands keys to an Omni on this computer.'],
+  ]) {
+    const run = await page(t, { status: { revision: null, [state]: line } })
+    const tree = run.draw()
+    assert.ok(text(tree).includes(line))
+    assert.equal(all(tree, 'oc-seg-static').length, 5)
+    assert.ok(ofType(tree, 'input').every(control => control.props.disabled))
+    assert.equal(button(tree, 'Save').props.disabled, true)
+  }
+})
+
+test('an older host allows typed keys and shows the update line only in name mode', async (t) => {
+  const run = await page(t, { status: { vaultSupported: false } })
+  assert.equal(field(run.draw()).props.disabled, false)
+  button(run.draw(), 'Use a Vault key name instead').props.onClick()
+  assert.equal(field(run.draw()).props.disabled, true)
+  assert.match(text(run.draw()), /Update Automagik to use Vault key names here\./)
+  button(run.draw(), 'Type the key instead').props.onClick()
+  assert.equal(field(run.draw()).props.disabled, false)
+})
+
+test('a refused Vault name clears the field and gives the translated reason', async (t) => {
+  const run = await page(t, { saveIssue: TRANSLATED, translate: true })
+  button(run.draw(), 'Use a Vault key name instead').props.onClick()
+  const input = run.type('MISSING_KEY')
+  await button(run.draw(), 'Save').props.onClick()
+  assert.equal(input.value, '')
+  assert.ok(text(run.draw()).includes('没有名为 MISSING_KEY 的可用保险库密钥。'))
+  assert.equal(run.calls.filter(call => call === 'omni-model-keys').length, 2)
+})

@@ -8,6 +8,7 @@ import { AddGrid, LiveConnectFlow } from './channel-connect-live.js'
 import { ORDER } from './channel-add.js'
 import { ChannelSettings } from './channel-settings.js'
 import { SlackTokenFix } from './slack-token-connect.js'
+import { ModelKeys } from './model-keys.js'
 import {
   CHANNEL_TYPES, CHANNELS_PANEL, STATUS, canSend, canWrite, channelOf, chatOf, healthSummary, omniActions, omniStore, startLive, typeOf, unreadOf, visibleChats,
 } from './omni-store.js'
@@ -446,7 +447,8 @@ function Overview({ state, omni }) {
     h('h2', { className: 'oc-section' }, t('Your channels')),
     state.channels.length === 0
       ? h('div', { className: 'oc-empty' }, t('No channels yet. Add one to start.'))
-      : h('div', { className: 'oc-cards' }, state.channels.map(channel => h(ChannelCard, { key: channel.id, channel, state, omni }))))
+      : h('div', { className: 'oc-cards' }, state.channels.map(channel => h(ChannelCard, { key: channel.id, channel, state, omni }))),
+    !state.preview && state.source.kind === 'live' ? h(ModelKeys) : null)
 }
 
 const Stat = ({ value, label, tone }) => h('div', { className: 'oc-stat', 'data-tone': tone }, h('strong', null, value), h('span', null, label))

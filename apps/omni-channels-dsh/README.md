@@ -535,6 +535,26 @@ this row's config, or on the team's `omni-ui` row where it lived before this plu
       url: https://omni.example.com
 ```
 
+## Model keys
+
+On **Channels**, the owner can open **Model keys** below **Your channels** and save
+OpenAI, ElevenLabs, Gemini, Groq or DeepSeek keys for Omni. Saving replaces the
+provider's current setting. The link must reach Omni on the host computer and have
+`settings:write`. Before each write, the plugin checks that Omni marks the setting
+as secret. Providers without a saved registration keep their existing settings.
+
+Type a key to send it directly to Omni. To follow a key already in Automagik’s Vault,
+choose **Use a Vault key name instead** and enter its name. The host keeps delivery
+metadata and the Vault name, when applicable. It checks active Vault registrations
+every five seconds and sends changes. If a Vault key stays unavailable for 30 seconds,
+the host clears Omni’s copy once and sends the value again when it becomes available.
+Omni can fall back to its environment variable after a clear.
+
+A different Omni link requires another Save. A restored Omni with the same URL and
+link key has the same identity. Following a key requires a running host that can reach
+the saved link. Omni controls its own logs and provider addresses. If a setting is
+deleted between the preflight and the write, Omni can recreate it without secret masking.
+
 ## Delete an instance
 
 A live channel's detail page offers **Delete instance** for every channel type and state.
