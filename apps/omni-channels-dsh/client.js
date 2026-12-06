@@ -13794,11 +13794,11 @@ function ChannelSettings({ channel, writable, request = call, refresh = () => re
 // src/client/model-keys.js
 var import_react8 = require("react");
 var providers = [
-  ["OpenAI", () => t("Turns voice notes into text by default, and OpenAI voice and images when Omni is set to use them.")],
-  ["ElevenLabs", () => t("Omni’s default voice for spoken replies.")],
-  ["Gemini", () => t("Reads images, videos and scanned PDFs, and runs Omni’s default reply filter.")],
-  ["Groq", () => t("Turns voice notes into text when Omni is set to use Groq.")],
-  ["DeepSeek", () => t("Reads images when Omni is set to use DeepSeek.")]
+  ["openai.api_key", "OpenAI", () => t("Turns voice notes into text by default, and OpenAI voice and images when Omni is set to use them.")],
+  ["elevenlabs.api_key", "ElevenLabs", () => t("Omni’s default voice for spoken replies.")],
+  ["gemini.api_key", "Gemini", () => t("Reads images, videos and scanned PDFs, and runs Omni’s default reply filter.")],
+  ["groq.api_key", "Groq", () => t("Turns voice notes into text when Omni is set to use Groq.")],
+  ["deepseek.api_key", "DeepSeek", () => t("Reads images when Omni is set to use DeepSeek.")]
 ];
 function statusLine({ status, at: at2, name }) {
   switch (status) {
@@ -13903,6 +13903,24 @@ function ModelKey({ row, provider, use, view, refresh }) {
     saved ? (0, import_react8.createElement)("p", { className: "oc-fine", role: "status" }, t("Saved.")) : null
   );
 }
+var hasName = (row) => typeof row.name === "string" && row.name.length > 0;
+var hasTime = (row) => Number.isFinite(row.at);
+function usableRow(row, key) {
+  if (row === null || typeof row !== "object" || row.key !== key || typeof row.status !== "string") return false;
+  if (row.name !== void 0 && !hasName(row)) return false;
+  if (row.at !== void 0 && row.at !== null && !hasTime(row)) return false;
+  if (row.status === "direct") return hasTime(row);
+  if (row.status === "vault") return hasTime(row) && hasName(row);
+  if (row.status === "cleared" || row.status === "pending-clear") return hasName(row);
+  return true;
+}
+function usableView(answer) {
+  if (answer === null || typeof answer !== "object") return null;
+  const { revision, readOnly, issue, vaultSupported, rows } = answer;
+  if (![revision, readOnly, issue].every((value) => value === null || typeof value === "string")) return null;
+  if (typeof vaultSupported !== "boolean" || !Array.isArray(rows) || rows.length !== providers.length) return null;
+  return providers.every(([key], index) => usableRow(rows[index], key)) ? answer : null;
+}
 function OwnerModelKeys() {
   const [view, setView] = (0, import_react8.useState)(null);
   const active = (0, import_react8.useRef)(false);
@@ -13910,8 +13928,12 @@ function OwnerModelKeys() {
   async function refresh() {
     if (!active.current) return;
     const request = ++sequence.current;
-    const next = await call("omni-model-keys").catch(() => null);
-    if (active.current && request === sequence.current) setView(next);
+    let next = null;
+    try {
+      next = await call("omni-model-keys");
+    } catch {
+    }
+    if (active.current && request === sequence.current) setView(usableView(next));
   }
   (0, import_react8.useEffect)(() => {
     active.current = true;
@@ -13931,10 +13953,7 @@ function OwnerModelKeys() {
       { className: "oc-problem", role: "status" },
       view.readOnly ? hostText(view.readOnly) : t(view.issue)
     ) : null,
-    (0, import_react8.createElement)("div", { className: "oc-cards" }, providers.map(([provider, use], index) => {
-      const row = view.rows[index];
-      return (0, import_react8.createElement)(ModelKey, { key: row.key, row, provider, use, view, refresh });
-    }))
+    (0, import_react8.createElement)("div", { className: "oc-cards" }, providers.map(([key, provider, use], index) => (0, import_react8.createElement)(ModelKey, { key, row: view.rows[index], provider, use, view, refresh })))
   );
 }
 function ModelKeys() {

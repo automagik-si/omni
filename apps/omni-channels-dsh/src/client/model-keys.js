@@ -2,11 +2,11 @@ import { createElement as h, Fragment, useEffect, useRef, useState } from 'react
 import { call, hostText, relativeShort, t } from './core.js'
 
 const providers = [
-  ['OpenAI', () => t('Turns voice notes into text by default, and OpenAI voice and images when Omni is set to use them.')],
-  ['ElevenLabs', () => t('Omni’s default voice for spoken replies.')],
-  ['Gemini', () => t('Reads images, videos and scanned PDFs, and runs Omni’s default reply filter.')],
-  ['Groq', () => t('Turns voice notes into text when Omni is set to use Groq.')],
-  ['DeepSeek', () => t('Reads images when Omni is set to use DeepSeek.')],
+  ['openai.api_key', 'OpenAI', () => t('Turns voice notes into text by default, and OpenAI voice and images when Omni is set to use them.')],
+  ['elevenlabs.api_key', 'ElevenLabs', () => t('Omni’s default voice for spoken replies.')],
+  ['gemini.api_key', 'Gemini', () => t('Reads images, videos and scanned PDFs, and runs Omni’s default reply filter.')],
+  ['groq.api_key', 'Groq', () => t('Turns voice notes into text when Omni is set to use Groq.')],
+  ['deepseek.api_key', 'DeepSeek', () => t('Reads images when Omni is set to use DeepSeek.')],
 ]
 
 function statusLine({ status, at, name }) {
@@ -93,6 +93,29 @@ function ModelKey({ row, provider, use, view, refresh }) {
     saved ? h('p', { className: 'oc-fine', role: 'status' }, t('Saved.')) : null)
 }
 
+const hasName = row => typeof row.name === 'string' && row.name.length > 0
+const hasTime = row => Number.isFinite(row.at)
+
+function usableRow(row, key) {
+  if (row === null || typeof row !== 'object' || row.key !== key || typeof row.status !== 'string') return false
+  if (row.name !== undefined && !hasName(row)) return false
+  if (row.at !== undefined && row.at !== null && !hasTime(row)) return false
+  if (row.status === 'direct') return hasTime(row)
+  if (row.status === 'vault') return hasTime(row) && hasName(row)
+  if (row.status === 'cleared' || row.status === 'pending-clear') return hasName(row)
+  return true
+}
+
+// The host's status answer, or null for anything else. The block is then absent, as it is
+// when the read fails: an answer this page cannot read must never take the Channels page down.
+function usableView(answer) {
+  if (answer === null || typeof answer !== 'object') return null
+  const { revision, readOnly, issue, vaultSupported, rows } = answer
+  if (![revision, readOnly, issue].every(value => value === null || typeof value === 'string')) return null
+  if (typeof vaultSupported !== 'boolean' || !Array.isArray(rows) || rows.length !== providers.length) return null
+  return providers.every(([key], index) => usableRow(rows[index], key)) ? answer : null
+}
+
 function OwnerModelKeys() {
   const [view, setView] = useState(null)
   const active = useRef(false)
@@ -100,8 +123,9 @@ function OwnerModelKeys() {
   async function refresh() {
     if (!active.current) return
     const request = ++sequence.current
-    const next = await call('omni-model-keys').catch(() => null)
-    if (active.current && request === sequence.current) setView(next)
+    let next = null
+    try { next = await call('omni-model-keys') } catch {}
+    if (active.current && request === sequence.current) setView(usableView(next))
   }
   useEffect(() => {
     active.current = true
@@ -115,10 +139,8 @@ function OwnerModelKeys() {
     h('p', { className: 'oc-fine' }, t('Keys Omni uses for voice notes, images and other media. A key you do not save here stays as Omni has it.')),
     view.readOnly || view.issue ? h('p', { className: 'oc-problem', role: 'status' },
       view.readOnly ? hostText(view.readOnly) : t(view.issue)) : null,
-    h('div', { className: 'oc-cards' }, providers.map(([provider, use], index) => {
-      const row = view.rows[index]
-      return h(ModelKey, { key: row.key, row, provider, use, view, refresh })
-    })))
+    h('div', { className: 'oc-cards' }, providers.map(([key, provider, use], index) =>
+      h(ModelKey, { key, row: view.rows[index], provider, use, view, refresh }))))
 }
 
 export function ModelKeys() {
