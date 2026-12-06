@@ -1,6 +1,6 @@
 /**
  * Parse agent reply option markers before channel chunking (GH #1818).
- * Known button renderers receive up to ten buttons and any overflow as text.
+ * Known button renderers receive buttons only when the whole reply fits.
  * Other send paths, and replies with no body, receive every option as text
  * lines. Malformed markers remain unchanged. Pure: the caller owns the send.
  */
@@ -13,6 +13,9 @@ const OPTIONS_BLOCK = /\[\[\s*(?:op[cç][õo]es|options)\s*:\s*([^[\]]*?)\s*\]\]
 const MIN_OPTIONS = 2;
 const MAX_INLINE_BUTTONS = 3;
 const MAX_LIST_ROWS = 10;
+const MAX_NATIVE_BODY_CHARS = 1024;
+const MAX_NATIVE_LABEL_CHARS = 20;
+const MAX_NATIVE_LABEL_BYTES = 64;
 
 /** What the dispatcher sends instead of the raw text. */
 export interface AgentOptionsParse {
@@ -75,7 +78,17 @@ export function extractAgentReplyOptions(
   const bodyParts = removeOptionsBlock(parts, match.index, match[0].length);
   // Interactive messages need a body. With no body, send only the option lines
   // instead of inventing a prompt or exposing the internal marker.
-  if (!buttonsSupported || !bodyParts.length) {
+  if (
+    !buttonsSupported ||
+    !bodyParts.length ||
+    bodyParts.join('\n\n').length > MAX_NATIVE_BODY_CHARS ||
+    options.length > MAX_LIST_ROWS ||
+    new Set(options).size !== options.length ||
+    options.some(
+      (label) =>
+        label.length > MAX_NATIVE_LABEL_CHARS || new TextEncoder().encode(label).length > MAX_NATIVE_LABEL_BYTES,
+    )
+  ) {
     return { parts: appendOptionLines(bodyParts, options) };
   }
 

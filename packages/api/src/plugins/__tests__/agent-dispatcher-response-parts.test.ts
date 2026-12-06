@@ -74,7 +74,7 @@ describe('sendResponseParts stamps where each send sits in the reply', () => {
 });
 
 describe('agent option delivery', () => {
-  it.each(['slack', 'discord'] as const)('keeps every option as text on %s', async (channel) => {
+  it.each(['slack', 'discord', 'asc-flow'] as const)('keeps every option as text on %s', async (channel) => {
     await send(['Pick: [[options: First | Second]]'], channel);
 
     expect(sends.map((s) => s.text).join('\n')).toBe('Pick:\n\n• First\n• Second');
@@ -84,7 +84,7 @@ describe('agent option delivery', () => {
   it('uses text lines when the plugin does not support buttons', async () => {
     buttonsSupported = false;
     try {
-      await send(['Pick: [[options: First | Second]]'], 'whatsapp-baileys');
+      await send(['Pick: [[options: First | Second]]'], 'telegram');
       expect(sends.map((s) => s.text).join('\n')).toBe('Pick:\n\n• First\n• Second');
       expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
     } finally {
@@ -92,12 +92,12 @@ describe('agent option delivery', () => {
     }
   });
 
-  it('extracts a marker across the text limit and sends buttons only once', async () => {
+  it('extracts a marker across the text limit and preserves option lines', async () => {
     const body = 'x'.repeat(3985);
     await send([`${body} [[options: First | Second]]`]);
 
-    expect(sends.map((s) => s.text).join('')).toBe(body);
-    expect(sends.flatMap((s) => s.content.buttons ?? [])).toEqual([{ text: 'First' }, { text: 'Second' }]);
+    expect(sends.map((s) => s.text).join('\n\n')).toBe(`${body}\n\n• First\n• Second`);
+    expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
     expect(sends.every((s) => !s.text.includes('[['))).toBe(true);
   });
 
@@ -107,20 +107,33 @@ describe('agent option delivery', () => {
     expect(sends.map((s) => s.text)).toEqual(['• First\n• Second']);
     expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
   });
-  it.each(['whatsapp-business', 'telegram', 'hermes', 'asc', 'asc-flow', 'harness'] as const)(
-    'sends choices once after the last text chunk on %s',
+  it.each(['whatsapp-business', 'telegram', 'hermes', 'asc', 'harness'] as const)(
+    'sends short distinct choices natively on %s',
     async (channel) => {
-      await send([`${'x'.repeat(70000)} [[options: First | Second]]`], channel);
+      await send([`${'x'.repeat(1024)} [[options: First | Second]]`], channel);
 
-      expect(sends.length).toBeGreaterThan(1);
-      expect(sends.map((s) => s.text).join('')).toBe('x'.repeat(70000));
+      expect(sends).toHaveLength(1);
+      expect(sends.map((s) => s.text).join('')).toBe('x'.repeat(1024));
       expect(sends.slice(0, -1).every((s) => s.content.buttons === undefined)).toBe(true);
       expect(sends.at(-1)?.content.buttons).toEqual([{ text: 'First' }, { text: 'Second' }]);
       expect(sends.at(-1)?.metadata).toMatchObject({ partIndex: sends.length - 1, partCount: sends.length });
     },
   );
+  it.each([
+    ['whatsapp-business', 'x'.repeat(1025), ['First', 'Second']],
+    ['telegram', 'Pick:', ['界'.repeat(22), 'Second']],
+    ['whatsapp-business', 'Pick:', ['Consultation with specialist A', 'Consultation with specialist B']],
+    ['telegram', 'Pick:', ['x'.repeat(21), 'Second']],
+    ['telegram', 'Pick:', ['First', 'First']],
+    ['whatsapp-business', 'Pick:', Array.from({ length: 11 }, (_, i) => `Choice ${i}`)],
+  ] as const)('preserves every option as text on %s with body %s and labels %j', async (channel, body, options) => {
+    await send([`${body} [[options: ${options.join(' | ')}]]`], channel);
+
+    expect(sends.map((s) => s.content.text).join('')).toBe(`${body}\n\n${options.map((o) => `• ${o}`).join('\n')}`);
+    expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
+  });
   it('extracts from the whole reply when an option marker spans response parts', async () => {
-    await send(['Pick:', '[[options: First |', 'Second]]']);
+    await send(['Pick:', '[[options: First |', 'Second]]'], 'telegram');
 
     expect(sends.map((s) => s.text)).toEqual(['Pick:']);
     expect(sends[0]?.content.buttons).toEqual([{ text: 'First' }, { text: 'Second' }]);
@@ -128,7 +141,7 @@ describe('agent option delivery', () => {
   });
 
   it('attaches a marker-only part to the preceding reply body once', async () => {
-    await send(['First paragraph', 'Pick:', '[[options: First | Second]]']);
+    await send(['First paragraph', 'Pick:', '[[options: First | Second]]'], 'telegram');
 
     expect(sends.map((s) => s.text)).toEqual(['First paragraph', 'Pick:']);
     expect(sends[0]?.content.buttons).toBeUndefined();

@@ -25,23 +25,27 @@ describe('extractAgentOptions', () => {
   });
 
   it('asks for a list when there are 4 to 10 options', () => {
-    const parsed = extractAgentOptions('Qual delas? [[opções: A | B | C | D | E]]', supported);
-
-    expect(parsed.buttons).toHaveLength(5);
-    expect(parsed.list).toEqual({ forceList: true });
-  });
-
-  it('caps a list at 10 rows and keeps the overflow in the text', () => {
-    const options = Array.from({ length: 12 }, (_, index) => `Opção ${index + 1}`);
-    const parsed = extractAgentOptions(`Qual delas? [[opções: ${options.join(' | ')}]]`, supported);
+    const parsed = extractAgentOptions('Qual delas? [[opções: A | B | C | D | E | F | G | H | I | J]]', supported);
 
     expect(parsed.buttons).toHaveLength(10);
     expect(parsed.list).toEqual({ forceList: true });
-    expect(parsed.text).toContain('Qual delas?');
-    // Nothing is lost: items 11 and 12 move to the body as lines.
-    expect(parsed.text).toContain('• Opção 11');
-    expect(parsed.text).toContain('• Opção 12');
-    expect(parsed.text).not.toContain('Opção 1 |');
+  });
+
+  it('uses plain lines for every option above 10 rows', () => {
+    const options = Array.from({ length: 12 }, (_, index) => `Opção ${index + 1}`);
+    const parsed = extractAgentOptions(`Qual delas? [[opções: ${options.join(' | ')}]]`, supported);
+
+    expect(parsed.buttons).toBeUndefined();
+    expect(parsed.list).toBeUndefined();
+    expect(parsed.text).toBe(`Qual delas?\n\n${options.map((o) => `• ${o}`).join('\n')}`);
+  });
+
+  it('accepts labels at 20 characters and 60 UTF-8 bytes', () => {
+    const label = '界'.repeat(20);
+    expect(extractAgentOptions(`Pick: [[options: ${label} | Other]]`, supported).buttons).toEqual([
+      { text: label },
+      { text: 'Other' },
+    ]);
   });
 
   it('leaves a malformed block untouched', () => {
@@ -84,8 +88,8 @@ describe('extractAgentOptions', () => {
     expect(parsed.buttons?.map((button) => button.text)).toEqual(['A', 'B', 'C']);
   });
   it('preserves negative values while stripping actual bullet prefixes', () => {
-    const parsed = extractAgentOptions('Pick: [[options: -10°C | -5% | - a | * a | •a]]', supported);
+    const parsed = extractAgentOptions('Pick: [[options: -10°C | -5% | - a | * b | •c]]', supported);
 
-    expect(parsed.buttons?.map((button) => button.text)).toEqual(['-10°C', '-5%', 'a', 'a', 'a']);
+    expect(parsed.buttons?.map((button) => button.text)).toEqual(['-10°C', '-5%', 'a', 'b', 'c']);
   });
 });
