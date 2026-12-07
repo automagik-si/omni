@@ -544,7 +544,7 @@ provider's current setting. The link must reach Omni on the host computer and ha
 as secret. Providers without a saved registration keep their existing settings.
 
 Type a key to send it directly to Omni. To follow a key already in Automagik’s Vault,
-choose **Use a Vault key name instead** and enter its name. The host keeps delivery
+open the provider's row, choose **Use a Vault key name** and enter its name. The host keeps delivery
 metadata and the Vault name, when applicable. It checks active Vault registrations
 every five seconds and sends changes. If a Vault key stays unavailable for 30 seconds,
 the host clears Omni’s copy once and sends the value again when it becomes available.

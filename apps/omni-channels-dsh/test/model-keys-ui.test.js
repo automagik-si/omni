@@ -6,7 +6,7 @@ import { omni } from './omni-client.js'
 const KEYS = ['openai.api_key', 'elevenlabs.api_key', 'gemini.api_key', 'groq.api_key', 'deepseek.api_key']
 const MESSAGE = 'No usable Vault key named {name}.'
 const TRANSLATED = '没有名为 {name} 的可用保险库密钥。'
-const first = tree => all(tree, 'oc-seg-static')[0]
+const first = tree => all(tree, 'oc-mk-row')[0]
 const field = tree => ofType(first(tree), 'input')[0]
 const button = (tree, label) => ofType(first(tree), 'button').find(node => text(node) === label)
 
@@ -103,6 +103,7 @@ test('a status answer that is not the five rows leaves the block out and the Cha
 test('a status answer that stops being usable after a Save removes the block, not the page', async (t) => {
   const run = await page(t, { answer: (view, read) => read === 1 ? view : {} })
   assert.deepEqual(ofType(run.draw(), 'h2').map(text), ['Your channels', 'Model keys'])
+  button(run.draw(), 'Set key').props.onClick()
   const input = run.type('SYNTH-OPENAI-UI')
   await button(run.draw(), 'Save').props.onClick()
   assert.equal(input.value, '')
@@ -113,58 +114,93 @@ test('a status answer that stops being usable after a Save removes the block, no
     ['omni-model-keys-save', KEYS[0], 'fixture-revision', ['key', 'revision', 'value']], 'omni-model-keys'])
 })
 
-test('every row the host sends is drawn with its status line', async (t) => {
+test('every row the host sends is drawn with its status pill and action', async (t) => {
   const at = Date.now()
   const name = 'MY_VOICE_KEY'
-  const lines = async rows => all((await page(t, { status: { rows } })).draw(), 'oc-seg-static')
-    .map(card => text(all(card, 'oc-fine')[0]))
-  const sent = await lines([
+  const assertRows = async (rows, expected) => {
+    const rendered = all((await page(t, { status: { rows } })).draw(), 'oc-mk-row')
+    assert.equal(rendered.length, expected.length)
+    rendered.forEach((row, index) => {
+      const [status, label, action, tone, note] = expected[index]
+      const [pill] = all(row, 'oc-mk-pill')
+      assert.equal(pill.props['data-status'], status)
+      assert.equal(pill.props['data-tone'], tone)
+      assert.equal(text(pill), label)
+      if (status === 'direct' || status === 'vault') assert.match(pill.props.title, /^Sent to Omni .+\.$/)
+      else assert.equal(pill.props.title, undefined)
+      assert.deepEqual(all(row, 'oc-mk-note').map(text), note ? [note] : [])
+      assert.equal(text(all(row, 'oc-mk-act')[0]), action)
+    })
+  }
+  await assertRows([
     { key: KEYS[0], status: 'direct', at },
     { key: KEYS[1], name, at, status: 'vault' },
     { key: KEYS[2], name, status: 'cleared' },
     { key: KEYS[3], name, status: 'pending-clear' },
     { key: KEYS[4], name, status: 'link-changed' },
+  ], [
+    ['direct', 'Saved · typed', 'Change', 'ok'],
+    ['vault', 'Follows Vault key MY_VOICE_KEY', 'Change'],
+    ['cleared', 'Omni’s copy cleared', 'Change', 'warn', 'Vault key MY_VOICE_KEY is unavailable.'],
+    ['pending-clear', 'Follows Vault key MY_VOICE_KEY', 'Change', 'warn',
+      'Vault key MY_VOICE_KEY cannot be used now. Omni’s copy is cleared if it stays that way.'],
+    ['link-changed', 'Omni link changed', 'Change', 'warn', 'Save again to send the key to this Omni.'],
   ])
-  assert.match(sent[0], /^Typed key sent to Omni .+\.$/)
-  assert.match(sent[1], /^Follows Vault key MY_VOICE_KEY\. Sent to Omni .+\.$/)
-  assert.equal(sent[2], 'Vault key MY_VOICE_KEY cannot be used now, so Omni’s copy was cleared.')
-  assert.equal(sent[3], 'Vault key MY_VOICE_KEY cannot be used now. Omni’s copy is cleared if it stays that way.')
-  assert.equal(sent[4], 'This Omni link changed. Save again to send the key to it.')
-  const other = await lines([
+  await assertRows([
     { key: KEYS[0], status: 'unconfirmed', at: null },
     { key: KEYS[1], status: 'record-damaged' },
-    ...KEYS.slice(2).map(key => ({ key, status: 'untouched' })),
-  ])
-  assert.deepEqual(other, [
-    ...Array(2).fill('Omni did not confirm. Try again.'),
-    ...Array(3).fill('Not saved here. Omni keeps its own setting.'),
+    { key: KEYS[2], status: 'unknown' },
+    ...KEYS.slice(3).map(key => ({ key, status: 'untouched' })),
+  ], [
+    ...Array(3).fill(['unconfirmed', 'Save unconfirmed', 'Change']),
+    ...Array(2).fill(['untouched', 'Omni’s own setting', 'Set key']),
   ])
 })
 
-test('the five cards follow Your channels and clear the field for Save, switch, and unmount', async (t) => {
+test('the five rows follow Your channels and clear the field for Save, switch, close, and unmount', async (t) => {
   const run = await page(t, { viewer: { version: 1, role: 'owner' } })
   let tree = run.draw()
+  const hidden = tree => all(tree, 'oc-mk-editor').map(editor => editor.props.hidden)
   assert.deepEqual(ofType(tree, 'h2').map(text), ['Your channels', 'Model keys'])
-  assert.deepEqual(all(tree, 'oc-seg-static').map(card => text(ofType(card, 'strong')[0])),
+  assert.deepEqual(all(tree, 'oc-mk-row').map(row => text(ofType(row, 'strong')[0])),
     ['OpenAI', 'ElevenLabs', 'Gemini', 'Groq', 'DeepSeek'])
+  assert.deepEqual(hidden(tree), Array(5).fill(true))
   assert.deepEqual(ofType(tree, 'input').map(input => input.props.type), Array(5).fill('password'))
   assert.equal(field(tree).props.autoComplete, 'off')
+  button(tree, 'Set key').props.onClick()
+  tree = run.draw()
+  assert.deepEqual(hidden(tree), [false, true, true, true, true])
+  assert.equal(button(tree, 'Close').props['aria-expanded'], true)
+  const switchedInput = run.type('SYNTH-UNSAVED-UI')
+  all(run.draw(), 'oc-mk-act')[1].props.onClick()
+  tree = run.draw()
+  assert.deepEqual(hidden(tree), [true, false, true, true, true])
+  assert.equal(switchedInput.value, '')
+  button(tree, 'Set key').props.onClick()
   const input = run.type('SYNTH-OPENAI-UI')
   await button(run.draw(), 'Save').props.onClick()
   assert.equal(input.value, '')
   tree = run.draw()
   assert.match(text(tree), /Saved\./)
   run.type('SYNTH-UNSAVED-UI')
-  button(run.draw(), 'Use a Vault key name instead').props.onClick()
+  button(run.draw(), 'Use a Vault key name').props.onClick()
   assert.equal(input.value, '')
   tree = run.draw()
   assert.equal(field(tree).props.type, 'text')
   assert.equal(field(tree).props.spellCheck, false)
   assert.equal(field(tree).props.autoComplete, 'off')
+  assert.equal(button(tree, 'Use a Vault key name').props['aria-checked'], true)
   run.type('MY_VOICE_KEY')
   await button(run.draw(), 'Save').props.onClick()
   assert.equal(input.value, '')
   run.type('DRAFT_VAULT_NAME')
+  button(run.draw(), 'Close').props.onClick()
+  assert.deepEqual(hidden(run.draw()), Array(5).fill(true))
+  assert.equal(input.value, '')
+  button(run.draw(), 'Set key').props.onClick()
+  run.draw()
+  assert.equal(field(run.draw()).props.type, 'password')
+  run.type('SYNTH-UNSAVED-UI')
   run.unmount()
   assert.equal(input.value, '')
   assert.deepEqual(run.calls, [
@@ -186,25 +222,30 @@ test('read-only, limited and remote links keep status visible with disabled cont
     const run = await page(t, { status: { revision: null, [state]: line } })
     const tree = run.draw()
     assert.ok(text(tree).includes(line))
-    assert.equal(all(tree, 'oc-seg-static').length, 5)
+    assert.equal(all(tree, 'oc-mk-row').length, 5)
     assert.ok(ofType(tree, 'input').every(control => control.props.disabled))
     assert.equal(button(tree, 'Save').props.disabled, true)
+    assert.ok(all(tree, 'oc-mk-act').every(control => control.props.disabled))
   }
 })
 
 test('an older host allows typed keys and shows the update line only in name mode', async (t) => {
   const run = await page(t, { status: { vaultSupported: false } })
+  button(run.draw(), 'Set key').props.onClick()
+  run.draw()
   assert.equal(field(run.draw()).props.disabled, false)
-  button(run.draw(), 'Use a Vault key name instead').props.onClick()
+  button(run.draw(), 'Use a Vault key name').props.onClick()
   assert.equal(field(run.draw()).props.disabled, true)
   assert.match(text(run.draw()), /Update Automagik to use Vault key names here\./)
-  button(run.draw(), 'Type the key instead').props.onClick()
+  button(run.draw(), 'Type the key').props.onClick()
   assert.equal(field(run.draw()).props.disabled, false)
 })
 
 test('a refused Vault name clears the field and gives the translated reason', async (t) => {
   const run = await page(t, { saveIssue: TRANSLATED, translate: true })
-  button(run.draw(), 'Use a Vault key name instead').props.onClick()
+  button(run.draw(), 'Set key').props.onClick()
+  run.draw()
+  button(run.draw(), 'Use a Vault key name').props.onClick()
   const input = run.type('MISSING_KEY')
   await button(run.draw(), 'Save').props.onClick()
   assert.equal(input.value, '')

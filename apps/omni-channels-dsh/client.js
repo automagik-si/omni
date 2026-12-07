@@ -13793,40 +13793,63 @@ function ChannelSettings({ channel, writable, request = call, refresh = () => re
 
 // src/client/model-keys.js
 var import_react8 = require("react");
+var { ChevronRightIcon: ChevronRightIcon2 } = icons;
 var providers = [
-  ["openai.api_key", "OpenAI", () => t("Turns voice notes into text by default, and OpenAI voice and images when Omni is set to use them.")],
-  ["elevenlabs.api_key", "ElevenLabs", () => t("Omni’s default voice for spoken replies.")],
-  ["gemini.api_key", "Gemini", () => t("Reads images, videos and scanned PDFs, and runs Omni’s default reply filter.")],
-  ["groq.api_key", "Groq", () => t("Turns voice notes into text when Omni is set to use Groq.")],
+  ["openai.api_key", "OpenAI", () => t("Default voice transcription. Optional voice and image features.")],
+  ["elevenlabs.api_key", "ElevenLabs", () => t("Default voice for spoken replies.")],
+  ["gemini.api_key", "Gemini", () => t("Reads images, videos, and scanned PDFs. Default reply filter.")],
+  ["groq.api_key", "Groq", () => t("Voice transcription when Omni is set to use Groq.")],
   ["deepseek.api_key", "DeepSeek", () => t("Reads images when Omni is set to use DeepSeek.")]
 ];
-function statusLine({ status, at: at2, name }) {
+function keyStatus({ status, at: at2, name }) {
+  const sent = () => t("Sent to Omni {when}.", { when: relativeShort(at2) });
+  const vaultName = () => ({ name: (0, import_react8.createElement)("code", null, name) });
   switch (status) {
     case "untouched":
-      return t("Not saved here. Omni keeps its own setting.");
+      return { status, label: t("Omni’s own setting") };
     case "direct":
-      return t("Typed key sent to Omni {when}.", { when: relativeShort(at2) });
+      return { status, label: t("Saved · typed"), tone: "ok", title: sent() };
     case "vault":
-      return t("Follows Vault key {name}. Sent to Omni {when}.", { name, when: relativeShort(at2) });
+      return { status, label: rich("Follows Vault key {name}", vaultName()), title: sent() };
     case "cleared":
-      return t("Vault key {name} cannot be used now, so Omni’s copy was cleared.", { name });
+      return {
+        status,
+        label: t("Omni’s copy cleared"),
+        tone: "warn",
+        note: rich("Vault key {name} is unavailable.", vaultName())
+      };
     case "pending-clear":
-      return t("Vault key {name} cannot be used now. Omni’s copy is cleared if it stays that way.", { name });
+      return {
+        status,
+        label: rich("Follows Vault key {name}", vaultName()),
+        tone: "warn",
+        note: t("Vault key {name} cannot be used now. Omni’s copy is cleared if it stays that way.", { name })
+      };
     case "link-changed":
-      return t("This Omni link changed. Save again to send the key to it.");
+      return {
+        status,
+        label: t("Omni link changed"),
+        tone: "warn",
+        note: t("Save again to send the key to this Omni.")
+      };
     default:
-      return t("Omni did not confirm. Try again.");
+      return { status: "unconfirmed", label: t("Save unconfirmed") };
   }
 }
-function ModelKey({ row, provider, use, view, refresh }) {
-  const [named, setNamed] = (0, import_react8.useState)(row.name !== void 0);
+function ModelKey({ row, provider, use, view, refresh, open, onToggle }) {
+  const [picked, setPicked] = (0, import_react8.useState)(null);
+  const named = picked ?? row.name !== void 0;
   const [hasInput, setHasInput] = (0, import_react8.useState)(false);
   const [issue, setIssue] = (0, import_react8.useState)("");
   const [saved, setSaved] = (0, import_react8.useState)(false);
   const [busy, setBusy] = (0, import_react8.useState)(false);
   const input = (0, import_react8.useRef)(null);
+  const group = (0, import_react8.useRef)(null);
   const pending = (0, import_react8.useRef)(false);
   const active = (0, import_react8.useRef)(false);
+  const shown = (0, import_react8.useRef)(open);
+  const focusAfterSave = (0, import_react8.useRef)(false);
+  shown.current = open;
   (0, import_react8.useEffect)(() => {
     const field = input.current;
     active.current = true;
@@ -13843,6 +13866,27 @@ function ModelKey({ row, provider, use, view, refresh }) {
     setIssue("");
     setSaved(false);
   };
+  (0, import_react8.useEffect)(() => {
+    clear();
+    setPicked(null);
+    if (open) group.current?.querySelector?.("[aria-checked=true]")?.focus();
+  }, [open]);
+  (0, import_react8.useEffect)(() => {
+    if (!busy && focusAfterSave.current) {
+      focusAfterSave.current = false;
+      if (shown.current) input.current?.focus?.();
+    }
+  }, [busy]);
+  function pickMode(next) {
+    clear();
+    setPicked(next);
+  }
+  function moveMode(event) {
+    if (disabled || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    pickMode(!named);
+    group.current?.querySelector?.("[aria-checked=false]")?.focus();
+  }
   async function save() {
     const text = input.current?.value;
     if (!text || disabled || unsupported || pending.current) return;
@@ -13851,56 +13895,112 @@ function ModelKey({ row, provider, use, view, refresh }) {
     setBusy(true);
     try {
       await call("omni-model-keys-save", { key: row.key, revision: view.revision, ...named ? { vaultName: text } : { value: text } });
-      if (active.current) setSaved(true);
+      if (active.current && shown.current) setSaved(true);
     } catch (error) {
-      if (active.current) {
+      if (active.current && shown.current) {
         const noKey = "No usable Vault key named {name}.";
-        setIssue(named && [noKey, t(noKey)].includes(error.message) ? t(noKey, { name: text }) : hostText(error.message || "Omni did not confirm. Try again."));
+        const unconfirmed = "Omni did not confirm. Try again.";
+        const message = error.message || unconfirmed;
+        if (named && [noKey, t(noKey)].includes(message)) setIssue(t(noKey, { name: text }));
+        else if (!named && [unconfirmed, t(unconfirmed)].includes(message)) setIssue(t("Omni did not confirm. Re-enter the key and try again."));
+        else setIssue(hostText(message));
       }
     } finally {
       await refresh();
       pending.current = false;
-      if (active.current) setBusy(false);
+      if (active.current) {
+        focusAfterSave.current = shown.current;
+        setBusy(false);
+      }
     }
   }
+  const id = `oc-mk-${row.key}`;
+  const pill = keyStatus(row);
+  const action2 = open ? t("Close") : row.status === "untouched" ? t("Set key") : t("Change");
+  const describedBy = [named && !unsupported ? `${id}-hint` : null, issue ? `${id}-issue` : null].filter(Boolean).join(" ");
   return (0, import_react8.createElement)(
     "div",
-    { className: "oc-seg-opt oc-seg-static" },
-    (0, import_react8.createElement)("strong", null, provider),
-    (0, import_react8.createElement)("span", null, use()),
-    (0, import_react8.createElement)("p", { className: "oc-fine" }, statusLine(row)),
+    { className: "oc-mk-row" },
     (0, import_react8.createElement)(
       "div",
-      { className: "oc-fix" },
+      { className: "oc-mk-top" },
+      (0, import_react8.createElement)("div", { className: "oc-mk-who" }, (0, import_react8.createElement)("strong", { id: `${id}-name` }, provider), (0, import_react8.createElement)("span", null, use())),
+      (0, import_react8.createElement)("span", { className: "oc-pill oc-mk-pill", "data-status": pill.status, "data-tone": pill.tone, title: pill.title }, pill.label),
+      (0, import_react8.createElement)("button", {
+        type: "button",
+        className: "oc-secondary oc-mk-act",
+        "aria-expanded": open,
+        "aria-controls": `${id}-editor`,
+        "aria-label": `${action2} · ${provider}`,
+        disabled: busy || !view.revision && !open,
+        onClick: onToggle
+      }, action2)
+    ),
+    pill.note ? (0, import_react8.createElement)("p", { className: "oc-problem oc-mk-note" }, pill.note) : null,
+    (0, import_react8.createElement)(
+      "div",
+      { className: "oc-mk-editor", id: `${id}-editor`, role: "group", "aria-labelledby": `${id}-name`, hidden: !open },
+      (0, import_react8.createElement)(
+        "div",
+        {
+          ref: group,
+          className: "oc-seg oc-seg-slim",
+          role: "radiogroup",
+          "aria-label": `${t("Key source")} · ${provider}`,
+          onKeyDown: moveMode
+        },
+        [false, true].map((mode) => (0, import_react8.createElement)(
+          "button",
+          {
+            key: String(mode),
+            type: "button",
+            className: "oc-seg-opt",
+            role: "radio",
+            "aria-checked": named === mode,
+            tabIndex: named === mode ? 0 : -1,
+            disabled,
+            onClick: () => {
+              if (named !== mode) pickMode(mode);
+            }
+          },
+          (0, import_react8.createElement)("strong", null, mode ? t("Use a Vault key name") : t("Type the key"))
+        ))
+      ),
       (0, import_react8.createElement)(
         "label",
         { className: "oc-field" },
-        (0, import_react8.createElement)("span", null, named ? t("Vault key name") : t("Key")),
+        (0, import_react8.createElement)("span", null, named ? t("Vault key name") : t("{provider} API key", { provider })),
         (0, import_react8.createElement)("input", {
           ref: input,
+          className: "oc-mono",
           type: named ? "text" : "password",
           autoComplete: "off",
-          spellCheck: named ? false : void 0,
+          spellCheck: false,
+          autoCapitalize: "off",
           disabled: disabled || unsupported,
-          onChange: (event) => setHasInput(event.target.value.length > 0),
+          placeholder: named ? row.name : row.key === "openai.api_key" ? "sk-proj-…" : void 0,
+          "aria-describedby": describedBy || void 0,
+          "aria-invalid": issue ? true : void 0,
+          onChange: (event) => {
+            setHasInput(event.target.value.length > 0);
+            setIssue("");
+            setSaved(false);
+          },
           onKeyDown: (event) => {
             if (event.key === "Enter") void save();
           }
         })
       ),
-      (0, import_react8.createElement)("button", { type: "button", className: "oc-primary", disabled: disabled || unsupported || !hasInput, onClick: save }, t("Save"))
-    ),
-    (0, import_react8.createElement)(
-      "button",
-      { type: "button", className: "oc-link", disabled, onClick: () => {
-        clear();
-        setNamed(!named);
-      } },
-      named ? t("Type the key instead") : t("Use a Vault key name instead")
-    ),
-    unsupported ? (0, import_react8.createElement)("p", { className: "oc-problem" }, t("Update Automagik to use Vault key names here.")) : null,
-    issue ? (0, import_react8.createElement)("p", { className: "oc-problem", role: "alert" }, issue) : null,
-    saved ? (0, import_react8.createElement)("p", { className: "oc-fine", role: "status" }, t("Saved.")) : null
+      named && !unsupported ? (0, import_react8.createElement)("p", { className: "oc-fine", id: `${id}-hint` }, t("Start with A–Z. Use up to 64 characters from A–Z, 0–9, or _.")) : null,
+      unsupported ? (0, import_react8.createElement)("p", { className: "oc-problem" }, t("Update Automagik to use Vault key names here.")) : null,
+      issue ? (0, import_react8.createElement)("p", { className: "oc-problem", id: `${id}-issue`, "data-kind": "error", role: "alert" }, issue) : null,
+      (0, import_react8.createElement)(
+        "div",
+        { className: "oc-row" },
+        (0, import_react8.createElement)("button", { type: "button", className: "oc-primary", disabled: disabled || unsupported || !hasInput, onClick: save }, t("Save")),
+        saved ? (0, import_react8.createElement)("p", { className: "oc-fine", role: "status" }, t("Saved.")) : null
+      )
+    )
   );
 }
 var hasName = (row) => typeof row.name === "string" && row.name.length > 0;
@@ -13923,6 +14023,7 @@ function usableView(answer) {
 }
 function OwnerModelKeys() {
   const [view, setView] = (0, import_react8.useState)(null);
+  const [openKey, setOpenKey] = (0, import_react8.useState)(null);
   const active = (0, import_react8.useRef)(false);
   const sequence = (0, import_react8.useRef)(0);
   async function refresh() {
@@ -13944,16 +14045,42 @@ function OwnerModelKeys() {
   }, []);
   if (!view) return null;
   return (0, import_react8.createElement)(
-    import_react8.Fragment,
-    null,
-    (0, import_react8.createElement)("h2", { className: "oc-section" }, t("Model keys")),
-    (0, import_react8.createElement)("p", { className: "oc-fine" }, t("Keys Omni uses for voice notes, images and other media. A key you do not save here stays as Omni has it.")),
+    "div",
+    { className: "oc-mk" },
+    (0, import_react8.createElement)(
+      "div",
+      { className: "oc-mk-head" },
+      (0, import_react8.createElement)(
+        "div",
+        null,
+        (0, import_react8.createElement)("h2", { className: "oc-section" }, t("Model keys")),
+        (0, import_react8.createElement)("p", null, t("Keys Omni uses for voice, images, and other media."))
+      ),
+      (0, import_react8.createElement)(
+        "details",
+        { className: "oc-help" },
+        (0, import_react8.createElement)("summary", null, (0, import_react8.createElement)(ChevronRightIcon2), t("How keys work")),
+        (0, import_react8.createElement)("p", { className: "oc-fine" }, t("A typed key goes straight to Omni. A Vault key name follows the latest value of an existing secret."))
+      )
+    ),
     view.readOnly || view.issue ? (0, import_react8.createElement)(
       "p",
-      { className: "oc-problem", role: "status" },
+      { className: "oc-problem", role: "status", "data-kind": view.readOnly ? "neutral" : void 0 },
       view.readOnly ? hostText(view.readOnly) : t(view.issue)
     ) : null,
-    (0, import_react8.createElement)("div", { className: "oc-cards" }, providers.map(([key, provider, use], index) => (0, import_react8.createElement)(ModelKey, { key, row: view.rows[index], provider, use, view, refresh })))
+    (0, import_react8.createElement)("div", { className: "oc-mk-list" }, providers.map(([key, provider, use], index) => {
+      const open = openKey === key;
+      return (0, import_react8.createElement)(ModelKey, {
+        key,
+        row: view.rows[index],
+        provider,
+        use,
+        view,
+        refresh,
+        open,
+        onToggle: () => setOpenKey(open ? null : key)
+      });
+    }))
   );
 }
 function ModelKeys() {
@@ -13964,7 +14091,7 @@ function ModelKeys() {
 
 // src/client/channels.js
 var import_react9 = require("react");
-var { ArrowUpIcon, CheckIcon, ChevronLeftIcon: ChevronLeftIcon2, ChevronRightIcon: ChevronRightIcon2, ClockIcon, InfoIcon, PlusIcon, SmileIcon } = icons;
+var { ArrowUpIcon, CheckIcon, ChevronLeftIcon: ChevronLeftIcon2, ChevronRightIcon: ChevronRightIcon3, ClockIcon, InfoIcon, PlusIcon, SmileIcon } = icons;
 var useOmni = () => (0, import_react9.useSyncExternalStore)(omniStore.subscribe, omniStore.getSnapshot, omniStore.getSnapshot);
 var useActions = (actions) => (0, import_react9.useMemo)(() => omniActions((id) => actions.selectPanel(id), call), [actions]);
 var stroke = { fill: "none", stroke: "currentColor", strokeWidth: 1.9, strokeLinecap: "round", strokeLinejoin: "round" };
@@ -14413,7 +14540,7 @@ function Overview({ state, omni: omni3 }) {
         (0, import_react9.createElement)("strong", null, t("{name} needs attention", { name: `${typeOf(channel.type).label} · ${channel.name}` })),
         (0, import_react9.createElement)("span", null, channelProblem(channel))
       ),
-      (0, import_react9.createElement)("span", { className: "oc-callout-go" }, t("Fix now"), (0, import_react9.createElement)(ChevronRightIcon2))
+      (0, import_react9.createElement)("span", { className: "oc-callout-go" }, t("Fix now"), (0, import_react9.createElement)(ChevronRightIcon3))
     )),
     (0, import_react9.createElement)(
       "div",
@@ -15077,6 +15204,37 @@ body[data-ds-dark-theme] .oc-tick[data-status=failed]{color:color-mix(in srgb,va
 .oc-code span[data-dash]{width:14px;border:0;background:none;color:var(--bt-ink-3)}
 .oc-fix{display:flex;align-items:flex-end;gap:10px}
 .oc-fix .oc-field{flex:1}
+.oc-mk{container:oc-mk/inline-size;display:flex;flex-direction:column;gap:12px}
+.oc-mk-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.oc-mk-head>div{min-width:0}
+.oc-mk-head>div>p{margin:5px 0 0;font-size:13px;color:var(--bt-ink-2)}
+.oc-mk-head .oc-help{flex:none;width:auto;max-width:42%}
+.oc-mk-head .oc-help p{margin:6px 0 0}
+.oc-mk .oc-problem{margin:0}
+.oc-mk .oc-problem[data-kind=neutral]{color:var(--bt-ink-2);background:var(--bt-hover)}
+.oc-mk .oc-problem[data-kind=error]{color:color-mix(in srgb,var(--bt-danger) 80%,var(--bt-ink));background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.oc-mk code{font:.94em ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.oc-mk-list{overflow:hidden;border:1px solid var(--bt-line-2);border-radius:12px;background:var(--bt-card)}
+.oc-mk-row+.oc-mk-row{border-top:1px solid var(--bt-line-2)}
+.oc-mk-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,218px) 80px;align-items:center;gap:12px;padding:13px 15px}
+.oc-mk-who{display:flex;flex-direction:column;gap:2px;min-width:0}
+.oc-mk-who strong{font-size:15px;line-height:20px;font-weight:600}
+.oc-mk-who span{font-size:13px;line-height:18px;color:var(--bt-ink-2)}
+.oc-mk-pill{display:inline-block;justify-self:start;box-sizing:border-box;max-width:100%;height:auto;padding:3px 10px;line-height:18px;white-space:normal;overflow-wrap:anywhere}
+.oc-mk-pill:not([data-tone]){--oc-tone:var(--bt-ink)}
+.oc-mk-pill[data-status=vault]{--oc-tone:var(--bt-accent)}
+.oc-mk-pill[data-status=unconfirmed]{--oc-tone:var(--bt-danger)}
+.oc-mk-act{height:34px;padding:0 10px;font-size:13px}
+.oc-mk-act[aria-expanded=true]{border-color:var(--bt-accent);color:var(--bt-accent)}
+.oc-mk-act:disabled{opacity:.6;cursor:default;background:var(--bt-card)}
+.oc-mk .oc-mk-note{margin:0 15px 12px}
+.oc-mk-editor{display:grid;gap:10px;padding:14px 15px 16px;border-top:1px solid var(--bt-line-2);background:var(--st-raised,var(--bt-hover))}
+.oc-mk-editor[hidden]{display:none}
+.oc-mk-editor .oc-seg-opt:disabled{opacity:.6;cursor:default}
+.oc-mk-editor .oc-field input:disabled{background:var(--bt-hover)}
+.oc-mk-editor .oc-field input[aria-invalid=true]{border-color:var(--bt-danger)}
+@container oc-mk (max-width:650px){.oc-mk-top{grid-template-columns:minmax(0,1fr) auto 75px;gap:8px}}
+@container oc-mk (max-width:520px){.oc-mk-head{flex-wrap:wrap;gap:5px}.oc-mk-head .oc-help{max-width:100%}.oc-mk-top{grid-template-columns:minmax(0,1fr) 75px}.oc-mk-who{grid-column:1/-1}}
 .oc-pane-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%}
 .oc-ext{font-size:12.5px;font-weight:500;white-space:nowrap;text-underline-offset:3px}
 .oc-ext::after{content:" ↗"}
@@ -18551,7 +18709,7 @@ var OUTSIDE_CHECK_CSS = `
 
 // src/client/omni-tree.js
 var import_react23 = require("react");
-var { ChevronRightIcon: ChevronRightIcon3, CloseIcon, DotsIcon, PlusIcon: PlusIcon3, SparkIcon } = icons;
+var { ChevronRightIcon: ChevronRightIcon4, CloseIcon, DotsIcon, PlusIcon: PlusIcon3, SparkIcon } = icons;
 var OPEN_KEY = "omni.tree.open";
 var SEARCH_DELAY_MS = 250;
 var OMNI_OUTDATED = "Adding a chat needs a newer Omni. Update it first.";
@@ -19076,7 +19234,7 @@ function ChannelItem({ channel, state, roster, rowProps, actions, omni: omni3, p
           title: `${type.label} · ${channel.name}`,
           onClick: onToggle
         },
-        (0, import_react23.createElement)("span", { className: "ot-chevron", "aria-hidden": true }, (0, import_react23.createElement)(ChevronRightIcon3)),
+        (0, import_react23.createElement)("span", { className: "ot-chevron", "aria-hidden": true }, (0, import_react23.createElement)(ChevronRightIcon4)),
         (0, import_react23.createElement)(Tile, { type: channel.type, size: 18 }),
         (0, import_react23.createElement)("span", { className: "ot-channel-name" }, channel.name),
         unread > 0 ? (0, import_react23.createElement)("span", { className: "ot-count", "aria-label": t("{n} unread", { n: unread }) }, unread) : (0, import_react23.createElement)(StatusDot, { status: channel.status })
@@ -20833,29 +20991,38 @@ var STRINGS = {
   "Give the pattern a prefix, so that ordinary words never go to the outside check.": "请为格式设置前缀，这样普通词语永远不会发送到外部核对。",
   // Provider keys on the Channels page.
   "Model keys": "模型密钥",
-  "Keys Omni uses for voice notes, images and other media. A key you do not save here stays as Omni has it.": "Omni 处理语音消息、图片和其他媒体时使用的密钥。未在此保存的密钥会沿用 Omni 的现有设置。",
-  "Turns voice notes into text by default, and OpenAI voice and images when Omni is set to use them.": "默认将语音消息转为文字。Omni 配置为使用 OpenAI 语音和图片功能时，也会用到此密钥。",
-  "Omni’s default voice for spoken replies.": "Omni 默认用它朗读回复。",
-  "Reads images, videos and scanned PDFs, and runs Omni’s default reply filter.": "用于读取图片、视频和扫描版 PDF，并运行 Omni 的默认回复过滤器。",
-  "Turns voice notes into text when Omni is set to use Groq.": "Omni 配置为使用 Groq 时，用它将语音消息转为文字。",
+  "Keys Omni uses for voice, images, and other media.": "Omni 处理语音、图片和其他媒体时使用的密钥。",
+  "How keys work": "密钥如何工作",
+  "A typed key goes straight to Omni. A Vault key name follows the latest value of an existing secret.": "输入的密钥会直接发送给 Omni。保险库密钥名称会跟随现有机密的最新值。",
+  "Default voice transcription. Optional voice and image features.": "默认用于语音转文字。也可用于语音和图片功能。",
+  "Default voice for spoken replies.": "语音回复的默认声音。",
+  "Reads images, videos, and scanned PDFs. Default reply filter.": "读取图片、视频和扫描版 PDF。默认回复过滤器。",
+  "Voice transcription when Omni is set to use Groq.": "Omni 配置为使用 Groq 时用于语音转文字。",
   "Reads images when Omni is set to use DeepSeek.": "Omni 配置为使用 DeepSeek 时，用它读取图片。",
-  "Key": "密钥",
+  "Set key": "设置密钥",
+  "Key source": "密钥来源",
+  "Type the key": "输入密钥",
+  "Use a Vault key name": "使用保险库密钥名称",
   "Vault key name": "保险库密钥名称",
-  "Use a Vault key name instead": "改用保险库密钥名称",
-  "Type the key instead": "改为输入密钥",
-  "Not saved here. Omni keeps its own setting.": "未在此保存。Omni 会沿用自己的设置。",
-  "Typed key sent to Omni {when}.": "已于{when}将输入的密钥发送给 Omni。",
-  "Follows Vault key {name}. Sent to Omni {when}.": "跟随保险库密钥 {name}。已于{when}发送给 Omni。",
-  "Vault key {name} cannot be used now, so Omni’s copy was cleared.": "保险库密钥 {name} 目前不可用，已清除 Omni 中的副本。",
+  "Start with A–Z. Use up to 64 characters from A–Z, 0–9, or _.": "以 A–Z 开头。最多 64 个字符，可使用 A–Z、0–9 或 _。",
+  "Omni’s own setting": "Omni 自己的设置",
+  "Saved · typed": "已保存 · 输入",
+  "Follows Vault key {name}": "跟随保险库密钥 {name}",
+  "Sent to Omni {when}.": "已于{when}发送给 Omni。",
+  "Omni’s copy cleared": "已清除 Omni 中的副本",
+  "Vault key {name} is unavailable.": "保险库密钥 {name} 不可用。",
   "Vault key {name} cannot be used now. Omni’s copy is cleared if it stays that way.": "保险库密钥 {name} 目前不可用。如果持续不可用，将清除 Omni 中的副本。",
-  "This Omni link changed. Save again to send the key to it.": "Omni 的连接已更改。请重新保存以发送密钥。",
+  "Omni link changed": "Omni 连接已更改",
+  "Save again to send the key to this Omni.": "请重新保存，将密钥发送给此 Omni。",
+  "Save unconfirmed": "保存未确认",
   "Automagik only hands keys to an Omni on this computer.": "Automagik 只会将密钥发送给本机上的 Omni。",
   "Omni does not keep this setting as a secret, so nothing was sent.": "Omni 未将此设置标记为机密，因此未发送密钥。",
   "Omni changed while this page was open. Check the keys and save again.": "打开此页面期间 Omni 已更改。请检查密钥后重新保存。",
   "No usable Vault key named {name}.": "没有名为 {name} 的可用保险库密钥。",
-  "Vault key names use capital letters, digits and _, and start with a letter.": "保险库密钥名称必须以字母开头，只能包含大写字母、数字和下划线。",
+  "Vault key names start with A–Z and use up to 64 characters from A–Z, 0–9, or _.": "保险库密钥名称以 A–Z 开头，最多 64 个字符，可使用 A–Z、0–9 或 _。",
   "Update Automagik to use Vault key names here.": "请更新 Automagik，以在这里使用保险库密钥名称。",
   "Omni did not confirm. Try again.": "Omni 未确认。请重试。",
+  "Omni did not confirm. Re-enter the key and try again.": "Omni 未确认。请重新输入密钥后重试。",
   "Vault is off. Your keys are kept but cannot be used until you turn Vault on.": "保险库已关闭。密钥仍然保留，重新开启保险库后才能使用。"
 };
 
