@@ -635,11 +635,11 @@ async function sendTextMessage(
 
   // Response parts are already parsed before chunking. Direct sends still
   // need marker extraction, using the actual text sender's button support.
-  const reply =
-    preparedReply ??
-    extractAgentOptions(sanitized, {
-      buttonsSupported: rendersAgentOptionButtons(channel, plugin.capabilities?.canSendButtons),
-    });
+  const reply = preparedReply
+    ? { ...preparedReply, text: sanitized }
+    : extractAgentOptions(sanitized, {
+        buttonsSupported: rendersAgentOptionButtons(channel, plugin.capabilities?.canSendButtons),
+      });
 
   const sendResult = await plugin.sendMessage(instanceId, {
     to: chatId,
@@ -1730,6 +1730,8 @@ async function sendResponseParts(
   );
   const allChunks: AgentOptionsParse[] = replyParts
     .flatMap((part) => chunkText(part, messageLimit))
+    // A split can move a mid-line routing header to a chunk start; strip it before the choices attach.
+    .map((chunk) => sanitizeOutboundText(chunk))
     .filter(Boolean)
     .map((text) => ({ text }));
   // The choices belong to the reply's final send, once, after all its text.

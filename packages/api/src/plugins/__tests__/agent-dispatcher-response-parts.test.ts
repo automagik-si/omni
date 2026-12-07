@@ -140,6 +140,33 @@ describe('agent option delivery', () => {
     expect(sends[0]?.metadata).toMatchObject({ partIndex: 0, partCount: 1 });
   });
 
+  describe('a routing header that chunking moves to the start of a chunk', () => {
+    const header = '[channel:telegram instance:abc chat:private]';
+    const body = 'x'.repeat(4095);
+
+    it('is stripped from every chunk', async () => {
+      await send([`${body} ${header} Visible answer`], 'telegram');
+
+      expect(sends.map((s) => s.content.text)).toEqual([body, 'Visible answer']);
+    });
+
+    it('is stripped while the options stay once on the last send', async () => {
+      // A body over 1024 characters keeps its options as text lines, never native buttons.
+      await send([`${body} ${header} Visible answer [[opções: Sim | Não]]`], 'telegram');
+
+      expect(sends.map((s) => s.content.text)).toEqual([body, 'Visible answer\n\n• Sim\n• Não']);
+      expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
+    });
+
+    it('keeps the buttons on the last send when the final part is only the header', async () => {
+      await send(['Pick:', `[[opções: Sim | Não]] ${header}`], 'telegram');
+
+      expect(sends.map((s) => s.content.text)).toEqual(['Pick:']);
+      expect(sends[0]?.content.buttons).toEqual([{ text: 'Sim' }, { text: 'Não' }]);
+      expect(sends[0]?.metadata).toMatchObject({ partIndex: 0, partCount: 1 });
+    });
+  });
+
   it('attaches a marker-only part to the preceding reply body once', async () => {
     await send(['First paragraph', 'Pick:', '[[options: First | Second]]'], 'telegram');
 
