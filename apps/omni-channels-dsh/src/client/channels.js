@@ -8,6 +8,7 @@ import { AddGrid, LiveConnectFlow } from './channel-connect-live.js'
 import { ORDER } from './channel-add.js'
 import { ChannelSettings } from './channel-settings.js'
 import { SlackTokenFix } from './slack-token-connect.js'
+import { ModelKeys } from './model-keys.js'
 import {
   CHANNEL_TYPES, CHANNELS_PANEL, STATUS, canSend, canWrite, channelOf, chatOf, healthSummary, omniActions, omniStore, startLive, typeOf, unreadOf, visibleChats,
 } from './omni-store.js'
@@ -446,7 +447,8 @@ function Overview({ state, omni }) {
     h('h2', { className: 'oc-section' }, t('Your channels')),
     state.channels.length === 0
       ? h('div', { className: 'oc-empty' }, t('No channels yet. Add one to start.'))
-      : h('div', { className: 'oc-cards' }, state.channels.map(channel => h(ChannelCard, { key: channel.id, channel, state, omni }))))
+      : h('div', { className: 'oc-cards' }, state.channels.map(channel => h(ChannelCard, { key: channel.id, channel, state, omni }))),
+    !state.preview && state.source.kind === 'live' ? h(ModelKeys) : null)
 }
 
 const Stat = ({ value, label, tone }) => h('div', { className: 'oc-stat', 'data-tone': tone }, h('strong', null, value), h('span', null, label))
@@ -997,6 +999,37 @@ body[data-ds-dark-theme] .oc-tick[data-status=failed]{color:color-mix(in srgb,va
 .oc-code span[data-dash]{width:14px;border:0;background:none;color:var(--bt-ink-3)}
 .oc-fix{display:flex;align-items:flex-end;gap:10px}
 .oc-fix .oc-field{flex:1}
+.oc-mk{container:oc-mk/inline-size;display:flex;flex-direction:column;gap:12px}
+.oc-mk-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.oc-mk-head>div{min-width:0}
+.oc-mk-head>div>p{margin:5px 0 0;font-size:13px;color:var(--bt-ink-2)}
+.oc-mk-head .oc-help{flex:none;width:auto;max-width:42%}
+.oc-mk-head .oc-help p{margin:6px 0 0}
+.oc-mk .oc-problem{margin:0}
+.oc-mk .oc-problem[data-kind=neutral]{color:var(--bt-ink-2);background:var(--bt-hover)}
+.oc-mk .oc-problem[data-kind=error]{color:color-mix(in srgb,var(--bt-danger) 80%,var(--bt-ink));background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.oc-mk code{font:.94em ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.oc-mk-list{overflow:hidden;border:1px solid var(--bt-line-2);border-radius:12px;background:var(--bt-card)}
+.oc-mk-row+.oc-mk-row{border-top:1px solid var(--bt-line-2)}
+.oc-mk-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,218px) 80px;align-items:center;gap:12px;padding:13px 15px}
+.oc-mk-who{display:flex;flex-direction:column;gap:2px;min-width:0}
+.oc-mk-who strong{font-size:15px;line-height:20px;font-weight:600}
+.oc-mk-who span{font-size:13px;line-height:18px;color:var(--bt-ink-2)}
+.oc-mk-pill{display:inline-block;justify-self:start;box-sizing:border-box;max-width:100%;height:auto;padding:3px 10px;line-height:18px;white-space:normal;overflow-wrap:anywhere}
+.oc-mk-pill:not([data-tone]){--oc-tone:var(--bt-ink)}
+.oc-mk-pill[data-status=vault]{--oc-tone:var(--bt-accent)}
+.oc-mk-pill[data-status=unconfirmed]{--oc-tone:var(--bt-danger)}
+.oc-mk-act{height:34px;padding:0 10px;font-size:13px}
+.oc-mk-act[aria-expanded=true]{border-color:var(--bt-accent);color:var(--bt-accent)}
+.oc-mk-act:disabled{opacity:.6;cursor:default;background:var(--bt-card)}
+.oc-mk .oc-mk-note{margin:0 15px 12px}
+.oc-mk-editor{display:grid;gap:10px;padding:14px 15px 16px;border-top:1px solid var(--bt-line-2);background:var(--st-raised,var(--bt-hover))}
+.oc-mk-editor[hidden]{display:none}
+.oc-mk-editor .oc-seg-opt:disabled{opacity:.6;cursor:default}
+.oc-mk-editor .oc-field input:disabled{background:var(--bt-hover)}
+.oc-mk-editor .oc-field input[aria-invalid=true]{border-color:var(--bt-danger)}
+@container oc-mk (max-width:650px){.oc-mk-top{grid-template-columns:minmax(0,1fr) minmax(0,218px) 75px;gap:8px}}
+@container oc-mk (max-width:520px){.oc-mk-head{flex-wrap:wrap;gap:5px}.oc-mk-head .oc-help{max-width:100%}.oc-mk-top{grid-template-columns:minmax(0,1fr) 75px}.oc-mk-who{grid-column:1/-1}}
 .oc-pane-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%}
 .oc-ext{font-size:12.5px;font-weight:500;white-space:nowrap;text-underline-offset:3px}
 .oc-ext::after{content:" ↗"}

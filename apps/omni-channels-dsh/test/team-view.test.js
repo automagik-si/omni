@@ -390,6 +390,9 @@ test('apply registers its listeners, tools and effects after the team\'s, in a f
     'tool list_commitments',
     'effect omni-channels: review_commitment',
     'effect omni-channels: omni-commitments',
+    'effect omni-channels: omni-model-keys',
+    'effect omni-channels: omni-model-keys-save',
+    'effect omni-channels: model keys poll',
     'provide omniChannels',
   ])
   assert.ok(!own.includes('on llm/stream'))
