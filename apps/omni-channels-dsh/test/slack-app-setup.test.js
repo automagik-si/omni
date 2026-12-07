@@ -359,7 +359,7 @@ test('Slack displays remaining credential names and hides Finish reset when they
   await button(ui, 'Finish reset').props.onClick()
   assert.equal(button(ui, 'Finish reset'), undefined)
   assert.match(text(ui.draw()), /Omni still finds these credentials after the reset: Client ID/)
-  assert.equal(value(ui, 'clientId').props.placeholder, undefined)
+  assert.equal(value(ui, 'clientId').props.placeholder, '1234567890.1234567890')
 })
 
 test('an interrupted Slack reset with a new revision and all credentials still present has an uncertain result', async t => {

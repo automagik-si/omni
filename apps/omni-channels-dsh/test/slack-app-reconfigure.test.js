@@ -32,9 +32,9 @@ const PARTIAL = 'Slack setup was only partly reset. Finish the reset, or enter a
 const FAILED = 'Slack app reset did not finish. Nothing was removed.'
 const AMBIGUOUS_RESET = 'Slack setup may have been reset. Check setup before trying again.'
 const AMBIGUOUS_SAVE = 'Slack settings may have been saved. Check setup before trying again.'
-const WARNING = 'This changes the app used when approving in Slack. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.'
-const SIGN_IN = 'A Slack sign-in that is in progress may need to be started again.'
-const REMOVAL = 'Removes the four Slack app credentials saved in Omni. Approving in Slack needs a Slack app set up again.'
+const WARNING = 'New approvals use this app. Existing channels keep their credentials.'
+const SIGN_IN = 'You may need to restart a Slack approval in progress.'
+const REMOVAL = 'This removes four saved credentials from Omni. Set up a Slack app again to use Approve in Slack.'
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
 const manifest = redirectUrl => 'https://api.slack.com/apps?' + new URLSearchParams({
   new_app: '1', manifest_json: JSON.stringify({ settings: { socket_mode_enabled: true }, oauth_config: { redirect_urls: [redirectUrl] } }),
@@ -206,9 +206,9 @@ test('configured owner can change, reset and set up a Slack app again', async t 
   shows(ui, 'How should Omni join your workspace?')
   click(ui, CHANGE)
   shows(ui, WARNING)
-  shows(ui, SIGN_IN)
   noDraft(ui)
-  assert.ok(Object.keys(FIELDS).every(field => ui.input(field).props.placeholder === undefined))
+  assert.deepEqual(Object.keys(FIELDS).map(field => ui.input(field).props.placeholder),
+    ['1234567890.1234567890', 'a1b2c3d4e5f6…', '9f8e7d6c5b4a…', 'xapp-…'])
   assert.equal(ui.checkbox(), undefined)
   assert.equal(ui.link('Create Slack App')?.props.href, manifest(BASE + CALLBACK))
   assert.ok(ui.button('Back to join options'))
@@ -227,7 +227,8 @@ test('configured owner can change, reset and set up a Slack app again', async t 
   assert.ok(new URL(started.authorizeUrl).searchParams.get('client_id') === B.clientId)
   click(ui, CHANGE)
   armReset(ui)
-  for (const line of [WARNING, SIGN_IN, REMOVAL, `The saved public URL stays: ${BASE}`, 'Nothing is revoked or uninstalled in Slack.']) shows(ui, line)
+  for (const line of [REMOVAL, 'Existing channels keep their saved credentials.', SIGN_IN,
+    `The public URL stays ${BASE}.`, 'The Slack app stays installed.']) shows(ui, line)
   click(ui, 'Cancel')
   assert.deepEqual(fixture.deleted(), [])
   armReset(ui)

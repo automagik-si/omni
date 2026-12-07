@@ -1,6 +1,9 @@
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
-import { call, t } from './core.js'
+import { call, icons, t } from './core.js'
+import { rich } from './omni-update.js'
 
+const { ChevronRightIcon } = icons
+export const SLACK_APPS = 'https://api.slack.com/apps'
 const CALLBACK = '/api/v2/slack/oauth/callback'
 const URL_ERROR = 'Enter an HTTPS public URL containing only the host and optional port.'
 const CHANGED = 'Slack setup changed. Check setup before trying again.'
@@ -9,11 +12,13 @@ const RESET_AMBIGUOUS = 'Slack setup may have been reset. Check setup before try
 const CHECK_FAILED = 'Could not read Slack setup from Omni. Check for updates and try again.'
 const FORBIDDEN = 'This Omni link cannot change Omni’s global settings.'
 const UPDATE_OMNI = 'To change the Slack app from here, update Omni first.'
+const APP_CREDENTIALS = 'Basic Information → App Credentials'
+const APP_LEVEL_TOKENS = 'Basic Information → App-Level Tokens'
 const FIELDS = {
-  clientId: ['slack.app.client_id', 'Client ID', 'Enter the Slack Client ID.'],
-  clientSecret: ['slack.app.client_secret', 'Client Secret', 'Paste the Slack Client Secret.'],
-  signingSecret: ['slack.app.signing_secret', 'Signing Secret', 'Paste the Slack Signing Secret.'],
-  appToken: ['slack.app.app_token', 'App-Level Token', 'Paste an app-level token that starts with xapp-.'],
+  clientId: ['slack.app.client_id', 'Client ID', 'Enter the Slack Client ID.', '1234567890.1234567890', APP_CREDENTIALS],
+  clientSecret: ['slack.app.client_secret', 'Client Secret', 'Paste the Slack Client Secret.', 'a1b2c3d4e5f6…', APP_CREDENTIALS],
+  signingSecret: ['slack.app.signing_secret', 'Signing Secret', 'Paste the Slack Signing Secret.', '9f8e7d6c5b4a…', APP_CREDENTIALS],
+  appToken: ['slack.app.app_token', 'App-Level Token', 'Paste an app-level token that starts with xapp-.', 'xapp-…', APP_LEVEL_TOKENS],
 }
 
 const BEFORE_SAVE = [
@@ -28,9 +33,15 @@ const matches = (message, key) => message === key || message === t(key)
 const presentFields = app => Object.values(FIELDS).filter(([key]) => !app.missing.includes(key))
 const presentKeys = app => presentFields(app).map(([key]) => key).sort().join(',')
 const resetResult = (app, priorRevision) => ({ complete: app.resetComplete, present: presentKeys(app), unchanged: app.setupRevision === priorRevision })
-const changeWarning = () => t('This changes the app used when approving in Slack. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.')
-const signInWarning = () => t('A Slack sign-in that is in progress may need to be started again.')
-const resetDescription = () => t('Removes the four Slack app credentials saved in Omni. Approving in Slack needs a Slack app set up again.')
+
+export function SlackAppSettingsLink() {
+  return h('a', { className: 'oc-ext', href: SLACK_APPS, target: '_blank', rel: 'noopener noreferrer' }, t('Slack app settings'))
+}
+
+export function Help({ title, children }) {
+  return h('details', { className: 'oc-help' },
+    h('summary', null, h(ChevronRightIcon), title), children)
+}
 
 export function slackStatusInput() {
   const origin = typeof window === 'undefined' ? undefined : window?.location?.origin
@@ -54,7 +65,7 @@ function validCredential(field, value) {
   return value.length <= max && /^[^\s\p{Cc}]+$/u.test(value) && !/^(?:[*•●]+|\.{3,}|…+|\[?(?:redacted|masked)\]?)$/iu.test(value)
 }
 
-export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change = false, onLeave }) {
+export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change = false, onLeave, onTokens }) {
   const confirmed = confirmedBase(app)
   const present = presentFields(app)
   const partial = !app.configured && present.length > 0
@@ -167,58 +178,86 @@ export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change 
     else resetNotice = lastReset.unchanged ? t('Slack app reset did not finish. Nothing was removed.') : t(RESET_AMBIGUOUS)
   }
 
-  return h(Fragment, null,
-    h('h2', null, change ? t('Change Slack app') : t('Set up your Slack app')),
-    change ? h(Fragment, null, h('p', null, changeWarning()), h('p', { className: 'oc-fine' }, signInWarning())) : null,
-    h('p', null, t('Use the public HTTPS address for this Omni. Changing it also changes the public address used by other integrations.')),
-    h('label', { className: 'oc-field' }, h('span', null, t('Omni public URL')),
-      h('input', { type: 'text', inputMode: 'url', name: 'publicUrl', value: publicUrl, disabled: saving || checkNeeded,
-        'aria-invalid': Boolean(errors.publicUrl), onChange: event => { setPublicUrl(event.target.value); setErrors({ ...errors, publicUrl: null }) } }),
-      h(Problem, { text: errors.publicUrl && t(errors.publicUrl) })),
-    callback ? h('label', { className: 'oc-field' },
-      h('span', null, dirty ? t('Slack redirect URL preview') : t('Slack redirect URL')),
-      h('input', { type: 'text', readOnly: true, value: callback, onFocus: event => event.target.select() })) : null,
-    h('div', { className: 'oc-row' },
-      dirty ? h('button', { type: 'button', className: 'oc-secondary', disabled: saving || checkNeeded, onClick: () => submit('public-url') }, t('Use this public URL')) : null,
-      !dirty && app.manifestUrl && !checkNeeded && !saving ? h('a', { className: 'oc-secondary', href: app.manifestUrl, target: '_blank', rel: 'noopener noreferrer',
-        onClick: () => { if (partial) setReplaceApp(true) } }, t('Create Slack App')) : null),
-    h('p', { className: 'oc-fine' }, t('In Slack, find these values under Basic Information in App Credentials and App-Level Tokens. Give the app-level token connections:write and authorizations:read.')),
+  const urlInput = h('input', { className: 'oc-mono', type: 'text', inputMode: 'url', name: 'publicUrl', value: publicUrl,
+    placeholder: 'https://omni.example.com', disabled: saving || checkNeeded, 'aria-label': change ? t('Omni public URL') : undefined,
+    'aria-invalid': Boolean(errors.publicUrl), onChange: event => { setPublicUrl(event.target.value); setErrors({ ...errors, publicUrl: null }) } })
+  const urlProblem = h(Problem, { text: errors.publicUrl && t(errors.publicUrl) })
+  const urlAction = dirty
+    ? h('button', { type: 'button', className: 'oc-secondary', disabled: saving || checkNeeded, onClick: () => submit('public-url') }, t('Use this public URL'))
+    : app.manifestUrl && !checkNeeded && !saving ? h('a', { className: change ? 'oc-secondary' : 'oc-secondary oc-ext',
+      href: app.manifestUrl, target: '_blank', rel: 'noopener noreferrer', onClick: () => { if (partial) setReplaceApp(true) } }, t('Create Slack App')) : null
+  const urlFields = change
+    ? h('div', { className: 'oc-field' }, h('span', null, t('Omni public URL')),
+      h('div', { className: 'oc-url-row' }, urlInput, urlAction), urlProblem,
+      callback ? h('p', { className: 'oc-fine' }, rich('Redirect: {url}', { url: h('code', null, callback) })) : null)
+    : h(Fragment, null,
+      h('label', { className: 'oc-field' }, h('span', null, t('Omni public URL')), urlInput, urlProblem,
+        h('p', { className: 'oc-fine' }, t('Also used by other Omni integrations.'))),
+      callback ? h('label', { className: 'oc-field' },
+        h('span', null, dirty ? t('Slack redirect URL preview') : t('Slack redirect URL')),
+        h('input', { className: 'oc-mono', type: 'text', readOnly: true, value: callback, onFocus: event => event.target.select() })) : null,
+      h('div', { className: 'oc-row' }, urlAction), h('div', { className: 'oc-divider' }))
+  const setupForm = h(change ? 'div' : Fragment, change ? { className: armed ? 'oc-stack oc-muted' : 'oc-stack' } : null,
+    h('div', { className: 'oc-pane-head' }, h('h2', null, change ? t('Change Slack app') : t('Set up your Slack app')), h(SlackAppSettingsLink)),
+    change ? h('p', { className: 'oc-fine' }, t('New approvals use this app. Existing channels keep their credentials.')) : null,
+    urlFields,
     partial && !change ? h('div', null,
       h('label', null, h('input', { type: 'checkbox', checked: replaceApp, disabled: saving || checkNeeded, onChange: event => {
         setReplaceApp(event.target.checked)
         if (!event.target.checked && !missing(FIELDS.clientId[0])) setValues({ ...values, clientId: '' })
       } }), ' ', t('Replace the Slack app'))) : null,
     replacing ? h('p', { className: 'oc-fine' }, t('Enter all four credentials from the same Slack app.')) : null,
-    h('form', { className: 'oc-field', onSubmit: event => { event.preventDefault(); return submit('credentials') } },
-      Object.entries(FIELDS).map(([name, [key, label]]) => h('label', { key, className: 'oc-field' },
+    h('form', { className: 'oc-field oc-stack', onSubmit: event => { event.preventDefault(); return submit('credentials') } },
+      Object.entries(FIELDS).map(([name, [key, label, , example, path]]) => h('label', { key, className: 'oc-field' },
         h('span', null, t(label)),
-        h('input', { name, type: name === 'clientId' ? 'text' : 'password', value: values[name] ?? '', autoComplete: 'off',
+        h('input', { className: 'oc-mono', name, type: name === 'clientId' ? 'text' : 'password', value: values[name] ?? '', autoComplete: 'off',
           disabled: saving || checkNeeded, 'aria-invalid': Boolean(errors[name]),
-          placeholder: !missing(key) && !replacing ? t('Already set. Leave blank to keep it.') : undefined,
+          placeholder: !missing(key) && !replacing ? t('Already set. Leave blank to keep it.') : example,
           onChange: event => {
             const value = event.target.value
             if (name === 'clientId' && !missing(key) && value.trim()) setReplaceApp(true)
             setValues({ ...values, [name]: value })
             setErrors({ ...errors, [name]: null })
           } }),
-        h(Problem, { text: errors[name] && t(errors[name]) }))),
+        h(Problem, { text: errors[name] && t(errors[name]) }),
+        h('p', { className: 'oc-fine' }, path))),
+      h(Help, { title: t('Where do I find these in Slack?') },
+        h('ol', { className: 'oc-numbered' },
+          h('li', null, h('span', null, rich('Save your public URL, then click {create} (pre-fills the manifest) or open {slack}.', {
+            create: h('strong', null, t('Create Slack App')),
+            slack: h('a', { href: SLACK_APPS, target: '_blank', rel: 'noopener noreferrer' }, t('Slack’s app settings')),
+          }))),
+          h('li', null, h('span', null, rich('Under {place}, turn Socket Mode on.', { place: h('strong', null, 'Socket Mode') }))),
+          h('li', null, h('span', null, rich('Under {place}, copy {id}, {secret}, and {signing}.', {
+            place: h('strong', null, APP_CREDENTIALS), id: h('strong', null, 'Client ID'),
+            secret: h('strong', null, 'Client Secret'), signing: h('strong', null, 'Signing Secret'),
+          }))),
+          h('li', null, h('span', null, rich('Under {place}, generate a token with {write} and {read}.', {
+            place: h('strong', null, APP_LEVEL_TOKENS), write: h('code', null, 'connections:write'), read: h('code', null, 'authorizations:read'),
+          }))))),
       h('div', { className: 'oc-row' },
         checkNeeded ? h('button', { type: 'button', className: 'oc-secondary', disabled: saving, onClick: recheck }, t('Check Slack setup'))
           : h('button', { type: 'submit', className: 'oc-primary', disabled: saving }, t('Save and continue')),
-        change ? h('button', { type: 'button', className: 'oc-link', disabled: saving, onClick: () => { setValues({}); onLeave() } }, t('Back to join options')) : null),
-      saving ? h(Spinner, { text: t('Checking Slack setup…') }) : null),
-    capable && present.length > 0 && !envHeld ? h('section', { className: 'oc-danger', 'aria-label': resetLabel },
-      h('div', null,
-        h('strong', null, armed ? t('Reset the Slack app on this Omni?') : resetLabel),
-        armed ? h(Fragment, null,
-          h('span', null, changeWarning()), h('span', null, signInWarning()), h('span', null, resetDescription()),
-          confirmed ? h('span', null, t('The saved public URL stays: {url}', { url: confirmed })) : null,
-          h('span', null, t('Nothing is revoked or uninstalled in Slack.')))
-          : h('span', null, allCredentialsPresent ? resetDescription() : t('Omni still has these Slack app credentials: {names}', { names }))),
+        change ? h('button', { type: 'button', className: 'oc-link', disabled: saving, onClick: () => { setValues({}); onLeave() } }, t('Back to join options'))
+          : h('p', { className: 'oc-fine' }, rich('No public address? {link}', {
+            link: h('button', { type: 'button', className: 'oc-link', onClick: onTokens }, t('Paste the tokens')),
+          }))),
+      saving ? h(Spinner, { text: t('Checking Slack setup…') }) : null))
+  const removal = t('This removes four saved credentials from Omni. Set up a Slack app again to use Approve in Slack.')
+  return h(Fragment, null,
+    setupForm,
+    capable && present.length > 0 && !envHeld ? h('section', { className: 'oc-danger oc-danger-stack', 'aria-label': resetLabel },
+      h('strong', null, armed ? t('Reset the Slack app on this Omni?') : resetLabel),
+      h('p', null, armed || allCredentialsPresent ? removal : t('Omni still has these Slack app credentials: {names}', { names })),
       armed ? h(Fragment, null,
+        h('p', null, t('Existing channels keep their saved credentials.')),
+        h('p', null, t('You may need to restart a Slack approval in progress.')),
+        confirmed ? h('p', null, t('The public URL stays {url}.', { url: confirmed })) : null,
+        h('p', null, t('The Slack app stays installed.'))) : null,
+      h('div', { className: 'oc-row' }, armed ? h(Fragment, null,
         h('button', { type: 'button', className: 'oc-secondary', disabled: saving || checkNeeded, onClick: () => setArmed(false) }, t('Cancel')),
         h('button', { type: 'button', className: 'oc-danger-go oc-danger-armed', disabled: saving || checkNeeded, onClick: reset }, saving ? t('Resetting Slack app…') : resetLabel))
-        : h('button', { type: 'button', className: 'oc-danger-go', disabled: saving || checkNeeded, onClick: () => setArmed(true) }, resetLabel)) : null,
+        : h('button', { type: 'button', className: 'oc-danger-go', disabled: saving || checkNeeded, onClick: () => setArmed(true) }, resetLabel))) : null,
     h(Problem, { text: resetNotice }),
     h(Problem, { text: problem }))
 }
