@@ -74,6 +74,37 @@ describe('MessageDebouncer', () => {
     debouncer?.clear();
   });
 
+  it('flushes messages from separate threads as separate reply batches', async () => {
+    const batches: BufferedMessage[][] = [];
+    debouncer = new MessageDebouncer(async (_key, messages) => {
+      batches.push(messages);
+    });
+    const first = makeMessage('first question');
+    first.payload.rawPayload = { threadId: '100.001' };
+    const second = makeMessage('second question');
+    second.payload.rawPayload = { threadId: '100.002' };
+    second.payload.from = 'user-2';
+
+    debouncer.buffer('inst-1', 'chat-1', first, fixedConfig);
+    debouncer.buffer('inst-1', 'chat-1', second, fixedConfig);
+    await debouncer.flushAll();
+
+    expect(batches.map((messages) => messages.map((message) => message.payload.content.text))).toEqual([
+      ['first question'],
+      ['second question'],
+    ]);
+  });
+
+  it('does not mark a reply stale because another thread has pending input', () => {
+    debouncer = new MessageDebouncer(async () => {});
+    const pending = makeMessage('other thread');
+    pending.payload.rawPayload = { threadId: '100.002' };
+    debouncer.buffer('inst-1', 'chat-1', pending, fixedConfig);
+
+    expect(debouncer.hasPending('inst-1', 'chat-1', { threadId: '100.001' })).toBe(false);
+    expect(debouncer.hasPending('inst-1', 'chat-1', { threadId: '100.002' })).toBe(true);
+  });
+
   describe('fixed mode — in-flight hold-back', () => {
     it('messages arriving during in-flight processing are not lost', async () => {
       const flushCalls: { chatKey: string; messages: BufferedMessage[] }[] = [];

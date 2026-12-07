@@ -80,6 +80,41 @@ describe('TelegramStreamSender', () => {
     sender = new TelegramStreamSender(mockBot.bot, '12345');
   });
 
+  test('requests fallback when an error removes a partial reply', async () => {
+    await sender.onContentDelta({ phase: 'content', content: 'Partial reply' });
+    expect(mockBot.sent).toHaveLength(1);
+
+    const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+    expect(mockBot.deleted).toHaveLength(1);
+    expect(retained).toBe(false);
+  });
+
+  test('keeps the partial reply as the answer when its delete fails', async () => {
+    await sender.onContentDelta({ phase: 'content', content: 'Partial reply' });
+    mockBot.bot.api.deleteMessage = mock(async () => {
+      throw new Error('message can not be deleted');
+    }) as typeof mockBot.bot.api.deleteMessage;
+
+    const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+    expect(retained).toBe(true);
+  });
+
+  test('asks for the fallback when only a thinking placeholder was shown and its delete fails', async () => {
+    await sender.onThinkingDelta({ phase: 'thinking', thinking: 'Looking', thinkingElapsedMs: 0 });
+    (sender as unknown as { thinkingStartMs: number }).thinkingStartMs = Date.now() - 60_000;
+    await sender.onThinkingDelta({ phase: 'thinking', thinking: 'Looking up', thinkingElapsedMs: 60_000 });
+    expect(mockBot.sent).toHaveLength(1);
+    mockBot.bot.api.deleteMessage = mock(async () => {
+      throw new Error('message can not be deleted');
+    }) as typeof mockBot.bot.api.deleteMessage;
+
+    const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+    expect(retained).toBe(false);
+  });
+
   test('onFinal sends content as plain text when no thinking', async () => {
     const delta: StreamDelta & { phase: 'final' } = {
       phase: 'final',

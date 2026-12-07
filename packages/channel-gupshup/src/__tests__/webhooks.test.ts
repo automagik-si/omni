@@ -420,6 +420,59 @@ function findMetricLogs(logs: HandlerLogCall[]) {
 }
 
 describe('handleGupshupWebhook — event_type routing against real fixtures (#503, #505)', () => {
+  it('does not log the inbound webhook body', async () => {
+    const { plugin, logs } = makeHandlerHarness();
+    const payload = makePayload(
+      { id: 'message-id', type: 'text', from: 'sender-id', timestamp: 1, text: 'private text' },
+      {
+        sender: 'sender-id',
+      },
+    );
+    await handleGupshupWebhook(
+      makeWebhookRequest(payload),
+      plugin,
+      'instance-id',
+      undefined,
+      createInboundDedupeCache(),
+    );
+
+    const rawLog = logs.find((entry) => entry.message === '[gupshup] raw webhook received');
+    expect(JSON.stringify(rawLog)).not.toContain('private text');
+    expect(JSON.stringify(rawLog)).not.toContain('sender-id');
+  });
+
+  it('does not log unrecognized or malformed webhook content', async () => {
+    for (const body of ['{"message":"private text"}', '{"message":"private text"']) {
+      const { plugin, logs } = makeHandlerHarness();
+      await handleGupshupWebhook(
+        makeWebhookRequest(body),
+        plugin,
+        'instance-id',
+        undefined,
+        createInboundDedupeCache(),
+      );
+      expect(JSON.stringify(logs)).not.toContain('private text');
+    }
+  });
+
+  it('retries an inbound message after publication fails', async () => {
+    const { plugin, received } = makeHandlerHarness();
+    const original = plugin.handleMessageReceived.bind(plugin);
+    let attempt = 0;
+    plugin.handleMessageReceived = async (params) => {
+      if (attempt++ === 0) throw new Error('bus down');
+      return original(params);
+    };
+    const cache = createInboundDedupeCache();
+    const body = loadFixtureText('async_response-text.json');
+    await expect(
+      handleGupshupWebhook(makeWebhookRequest(body), plugin, 'retry-instance', undefined, cache),
+    ).rejects.toThrow('bus down');
+    await handleGupshupWebhook(makeWebhookRequest(body), plugin, 'retry-instance', undefined, cache);
+    expect(received).toHaveLength(1);
+    cache.dispose();
+  });
+
   it('processes async_response text message end-to-end (post-2026-04-22 cutover)', async () => {
     const { plugin, logs, received } = makeHandlerHarness();
     const dedupeCache = createInboundDedupeCache();

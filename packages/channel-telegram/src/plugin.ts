@@ -195,7 +195,7 @@ async function dispatchLocation(
 // NonStreamingSender — sends single final message when stream mode is 'off'
 // ============================================================================
 
-class NonStreamingSender implements StreamSender {
+export class NonStreamingSender implements StreamSender {
   constructor(
     private readonly bot: TelegramBotLike,
     private readonly chatId: string,
@@ -225,8 +225,9 @@ class NonStreamingSender implements StreamSender {
     }
   }
 
-  async onError(_delta: StreamDelta & { phase: 'error' }): Promise<void> {
-    // Nothing to clean up — no messages were sent
+  async onError(_delta: StreamDelta & { phase: 'error' }): Promise<boolean> {
+    // Nothing was sent: the buffered content goes only on final, so ask for the fallback.
+    return false;
   }
 
   async abort(): Promise<void> {

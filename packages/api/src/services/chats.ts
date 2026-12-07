@@ -1051,8 +1051,8 @@ export class ChatService {
   /**
    * Update participant's last seen time and increment message count
    */
-  async recordParticipantActivity(chatId: string, platformUserId: string): Promise<void> {
-    await this.db
+  async recordParticipantActivity(chatId: string, platformUserId: string, db: Database = this.db): Promise<void> {
+    await db
       .update(chatParticipants)
       .set({
         lastSeenAt: new Date(),

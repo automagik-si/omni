@@ -96,6 +96,16 @@ export interface MessageDebouncerOptions {
 // MessageDebouncer
 // ============================================================================
 
+export function getMessageDebounceKey(
+  instanceId: string,
+  chatId: string,
+  rawPayload?: Record<string, unknown>,
+): string {
+  const threadId = rawPayload?.threadId ?? rawPayload?.cancelThreadId ?? rawPayload?.threadTs;
+  const chatKey = `${instanceId}:${chatId}`;
+  return typeof threadId === 'string' && threadId ? `${chatKey}:${JSON.stringify(threadId)}` : chatKey;
+}
+
 export class MessageDebouncer {
   private buffers: Map<string, BufferedMessage[]> = new Map();
   private timers: Map<string, ReturnType<typeof setTimeout>> = new Map();
@@ -133,12 +143,8 @@ export class MessageDebouncer {
     this.options = options;
   }
 
-  private getChatKey(instanceId: string, chatId: string): string {
-    return `${instanceId}:${chatId}`;
-  }
-
   buffer(instanceId: string, chatId: string, message: BufferedMessage, config: DebounceConfig): void {
-    const chatKey = this.getChatKey(instanceId, chatId);
+    const chatKey = getMessageDebounceKey(instanceId, chatId, message.payload.rawPayload);
     const buffer = this.buffers.get(chatKey) ?? [];
     buffer.push(message);
     this.buffers.set(chatKey, buffer);
@@ -182,20 +188,18 @@ export class MessageDebouncer {
    * snapshot (newer inbound exists) and may discard it; the finally-block
    * re-flush then answers everything with full context.
    */
-  hasPending(instanceId: string, chatId: string): boolean {
-    return (this.buffers.get(this.getChatKey(instanceId, chatId))?.length ?? 0) > 0;
+  hasPending(instanceId: string, chatId: string, rawPayload?: Record<string, unknown>): boolean {
+    return (this.buffers.get(getMessageDebounceKey(instanceId, chatId, rawPayload))?.length ?? 0) > 0;
   }
 
   onUserTyping(instanceId: string, chatId: string, config: DebounceConfig): void {
-    const chatKey = this.getChatKey(instanceId, chatId);
-    // Don't restart the timer if this chat is currently being flushed — the
-    // finally-block re-flush will pick up any pending messages.  Restarting
-    // here would race with that re-flush and could cause a double-dispatch.
-    if (this.inFlight.has(chatKey)) return;
-    // 'presence' mode is sugar for fixed + restartOnTyping + a max-wait cap, so
-    // typing always restarts its window regardless of the restartOnTyping flag.
     const restarts = config.restartOnTyping || config.mode === 'presence';
-    if (restarts && this.buffers.has(chatKey)) {
+    if (!restarts) return;
+    // Typing events are chat-scoped, so extend every buffered thread in that chat.
+    for (const [chatKey, messages] of this.buffers) {
+      const first = messages[0];
+      if (first?.metadata.instanceId !== instanceId || first.payload.chatId !== chatId) continue;
+      if (this.inFlight.has(chatKey)) continue;
       log.debug('Restarting debounce timer on user typing', { chatKey });
       this.restartTimer(chatKey, config, true);
     }

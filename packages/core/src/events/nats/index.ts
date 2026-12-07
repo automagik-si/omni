@@ -59,6 +59,7 @@ export {
   createSubscription,
   createValidatedSubscription,
   ValidationError as EventValidationError,
+  RetryLaterError,
   SubscriptionManager,
 } from './subscription';
 export type { SubscriptionWrapperOptions, ValidatedSubscriptionOptions, BatchProcessOptions } from './subscription';

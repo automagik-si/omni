@@ -245,6 +245,9 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
 
       // Inject NATS stream sequence into event metadata for offset tracking
       event.metadata.streamSequence = msg.info.streamSequence;
+      // Which delivery this is, counted from 1, so a handler can retry a condition
+      // that may clear (a target row not yet written) and give up before dead letter.
+      event.metadata.deliveryAttempt = msg.info.deliveryCount;
 
       // Hydrate trace context from inbound message headers (group 2.2 of
       // observability-hub) so any spans created by the handler attach as
@@ -271,13 +274,16 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
     const attempt = msg.info.deliveryCount;
     const retriesUsed = attempt - 1;
 
-    log.error('Handler error', {
+    // An expected wait (RetryLaterError) is not a failure: keep it out of the error log.
+    const failure = {
       subscriptionId,
       eventType: event.type,
       attempt,
       maxAttempts: maxRetries + 1,
       error: error.message,
-    });
+    };
+    if (error instanceof RetryLaterError) log.debug('Handler asked to retry later', failure);
+    else log.error('Handler error', failure);
 
     if (retriesUsed < maxRetries) {
       // Schedule retry with backoff
@@ -439,6 +445,19 @@ export function createValidatedSubscription<T>(options: ValidatedSubscriptionOpt
 }
 
 /**
+ * Thrown by a handler when the event cannot apply yet but may on a later delivery,
+ * for example a delete whose target row another subscription has not written yet.
+ * It is retried with the normal backoff and logged at debug, not error. The handler
+ * decides when to stop throwing it (see `OmniEvent.metadata.deliveryAttempt`).
+ */
+export class RetryLaterError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RetryLaterError';
+  }
+}
+
+/**
  * Validation error class for identifying validation failures
  */
 export class ValidationError extends Error {
@@ -471,6 +490,12 @@ export class SubscriptionManager {
    * Add a subscription to track
    */
   add(subscription: Subscription): void {
+    const unsubscribe = subscription.unsubscribe.bind(subscription);
+    let stopping: Promise<void> | undefined;
+    subscription.unsubscribe = () => {
+      stopping ??= unsubscribe().finally(() => this.remove(subscription.id));
+      return stopping;
+    };
     this.subscriptions.set(subscription.id, subscription);
   }
 
