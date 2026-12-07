@@ -7,8 +7,11 @@
 
 import type { OutgoingContent } from '@omni/channel-sdk';
 
-/** `[[opções: …]]` / `[[options: …]]`, case-insensitive, no nested brackets inside. */
-const OPTIONS_BLOCK = /\[\[\s*(?:op[cç][õo]es|options)\s*:\s*([^[\]]*?)\s*\]\]/iu;
+/**
+ * `[[opções: …]]` / `[[options: …]]`, case-insensitive, no nested brackets inside.
+ * One greedy capture keeps an unclosed marker linear; cleanOption trims each label.
+ */
+const OPTIONS_BLOCK = /\[\[\s*(?:op[cç][õo]es|options)\s*:([^[\]]*)\]\]/iu;
 
 const MIN_OPTIONS = 2;
 const MAX_INLINE_BUTTONS = 3;

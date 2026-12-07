@@ -92,4 +92,19 @@ describe('extractAgentOptions', () => {
 
     expect(parsed.buttons?.map((button) => button.text)).toEqual(['-10°C', '-5%', 'a', 'b', 'c']);
   });
+
+  it('rejects an unclosed marker with long whitespace in linear time', () => {
+    const text = `[[options:${' '.repeat(3200)}A`;
+    const start = performance.now();
+    expect(extractAgentOptions(text, supported)).toEqual({ text });
+    expect(performance.now() - start).toBeLessThan(50);
+  });
+
+  it('trims long whitespace runs around a closed marker and its labels', () => {
+    const pad = ' '.repeat(500);
+    const parsed = extractAgentOptions(`Pick: [[${pad}options${pad}:${pad}A${pad}|${pad}B${pad}]] end`, supported);
+
+    expect(parsed.buttons).toEqual([{ text: 'A' }, { text: 'B' }]);
+    expect(parsed.text).toBe('Pick:  end');
+  });
 });
