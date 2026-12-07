@@ -17,7 +17,8 @@
  * - Preserves existing debouncing for message events
  */
 
-import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -108,6 +109,24 @@ import { isPersonlessChannel } from '../utils/canonical-handle';
 import { fetchMediaUrl } from '../utils/safe-media-fetch';
 import { AgentDispatchLimiter, loadAgentDispatchLimiterConfig } from './agent-dispatch-limiter';
 import { type AgentOptionsParse, extractAgentOptions, extractAgentReplyOptions } from './agent-options';
+import {
+  DispatcherLeadership,
+  JOURNAL_MAX_DELIVERY_ATTEMPTS,
+  JOURNAL_REPLAY_HORIZON_MS,
+  type JournalDelivery,
+  JournalDeliverySchema,
+  type JournalRow,
+  type LeadershipTimings,
+  admitToJournal,
+  countJournalDeliveryAttempt,
+  finishJournal,
+  hasNewerSentReply,
+  listUnfinishedJournal,
+  markJournalChunksSent,
+  purgeJournal,
+  saveJournalDelivery,
+  sealJournal,
+} from './agent-turn-journal';
 import { getPlugin } from './loader';
 import {
   type BufferedMessage,
@@ -1752,46 +1771,49 @@ async function sendResponseParts(
   const lastChunk = allChunks.at(-1);
   if (lastChunk) Object.assign(lastChunk, options);
 
+  const delivery: JournalDelivery = {
+    channel,
+    instanceId,
+    chatId,
+    chunks: allChunks,
+    messageFormatMode,
+    replyTo,
+    correlationId,
+    senderAgentId,
+    outboundPacing: outboundPacing ?? null,
+  };
+  // The batch's journal row, when this send answers a journaled batch: the
+  // chunks are stored before the first send, so a crash mid-delivery resends
+  // the rest without calling the agent again.
+  const scope = journalScope.getStore();
+  const tracked = scope ? await storeJournalDelivery(scope, delivery) : false;
+  await deliverChunks(delivery, splitConfig, 0, tracked ? scope : undefined);
+}
+
+/**
+ * Send the chunks of one reply from `startAt`, in order. With a journal scope a
+ * refused send throws {@link ChannelDeliveryError} (the row stays `replied` for
+ * another attempt), each confirmed chunk of a multi-chunk reply is recorded,
+ * and the row is closed once the last chunk went out. Without a scope a refused
+ * send is only logged, as before the journal.
+ */
+async function deliverChunks(
+  delivery: JournalDelivery,
+  splitConfig: SplitDelayConfig,
+  startAt: number,
+  scope?: JournalTurnScope,
+): Promise<void> {
+  const channel = delivery.channel as ChannelType;
+  const { instanceId, chatId, chunks } = delivery;
   // Slack needs thread_ts on every message to stay in thread.
   // WhatsApp/Discord senders only quote the first chunk internally,
   // so passing replyTo on subsequent chunks creates unwanted extra replies.
   const isSlack = channel === 'slack';
 
-  for (const [index, chunk] of allChunks.entries()) {
-    const chunkReplyTo = isSlack || index === 0 ? replyTo : undefined;
-    try {
-      await sendTextMessage(
-        channel,
-        instanceId,
-        chatId,
-        chunk.text,
-        messageFormatMode,
-        chunkReplyTo,
-        correlationId,
-        senderAgentId,
-        undefined,
-        // ONE agent reply, many sends. Every channel but one wants exactly that;
-        // asc-flow needs to know where the reply ENDS, because its transport
-        // carries a single answer per polled turn.
-        { index, count: allChunks.length },
-        outboundPacing,
-        chunk,
-      );
-    } catch (sendError) {
-      if (sendError instanceof OutboundDeliveryError) {
-        throw sendError;
-      }
-      throw new OutboundDeliveryError(sendError instanceof Error ? sendError.message : String(sendError), {
-        channel,
-        instanceId,
-        chatId,
-        deliveredCount: index,
-        failedPartIndex: index,
-        totalParts: allChunks.length,
-        cause: sendError,
-      });
-    }
-    const isLastChunk = index === allChunks.length - 1;
+  for (let index = startAt; index < chunks.length; index++) {
+    const chunkReplyTo = isSlack || index === 0 ? delivery.replyTo : undefined;
+    await deliverOneChunk(delivery, index, chunkReplyTo, scope);
+    const isLastChunk = index === chunks.length - 1;
     if (!isLastChunk) {
       const delay = calculateSplitDelay(splitConfig);
       if (delay > 0) {
@@ -1801,6 +1823,162 @@ async function sendResponseParts(
     }
   }
   void sendTypingPresence(channel, instanceId, chatId, 'paused');
+  if (scope) {
+    scope.delivered = true;
+    await finishJournal(scope.db, scope.journalId, 'sent').catch((error) =>
+      log.error('agent_turn_journal_finish_failed', { journalId: scope.journalId, error: String(error) }),
+    );
+  }
+}
+
+/**
+ * One chunk of a reply. With a journal scope: refuse to send without the lease,
+ * turn a refused or thrown send into {@link ChannelDeliveryError}, and record
+ * the progress of a multi-chunk reply.
+ */
+async function deliverOneChunk(
+  delivery: JournalDelivery,
+  index: number,
+  replyTo: string | undefined,
+  scope: JournalTurnScope | undefined,
+): Promise<void> {
+  const channel = delivery.channel as ChannelType;
+  const { instanceId, chatId, chunks } = delivery;
+  // A process that lost the lease must not send: the new leader replays the row.
+  if (scope && !journalFence()) throw new ChannelDeliveryError(channel, 'not_leader');
+  const chunk = chunks[index] ?? { text: '' };
+  try {
+    await sendTextMessage(
+      channel,
+      instanceId,
+      chatId,
+      chunk.text,
+      delivery.messageFormatMode,
+      replyTo,
+      delivery.correlationId,
+      delivery.senderAgentId,
+      undefined,
+      // ONE agent reply, many sends. Every channel but one wants exactly that;
+      // asc-flow needs to know where the reply ENDS, because its transport
+      // carries a single answer per polled turn.
+      { index, count: chunks.length },
+      delivery.outboundPacing,
+      chunk,
+    );
+  } catch (sendError) {
+    // Journaled: a refused or thrown send keeps the stored reply for the delivery retry.
+    if (scope) {
+      log.warn('agent_reply_send_refused', { journalId: scope.journalId, channel, error: String(sendError) });
+      throw new ChannelDeliveryError(
+        channel,
+        sendError instanceof OutboundDeliveryError ? 'send_refused' : 'send_threw',
+      );
+    }
+    if (sendError instanceof OutboundDeliveryError) throw sendError;
+    throw new OutboundDeliveryError(sendError instanceof Error ? sendError.message : String(sendError), {
+      channel,
+      instanceId,
+      chatId,
+      deliveredCount: index,
+      failedPartIndex: index,
+      totalParts: chunks.length,
+      cause: sendError,
+    });
+  }
+  if (scope && index < chunks.length - 1) {
+    await markJournalChunksSent(scope.db, scope.journalId, index + 1).catch((error) =>
+      log.warn('agent_turn_journal_progress_failed', { journalId: scope.journalId, error: String(error) }),
+    );
+  }
+}
+
+// ============================================================================
+// Agent turn journal (durable turns)
+// ============================================================================
+
+/** Close the current batch's row with `outcome` and stop tracking the rest of this turn. */
+async function untrackJournalTurn(outcome: string): Promise<void> {
+  const scope = journalScope.getStore();
+  if (!scope || scope.delivered) return;
+  scope.delivered = true;
+  await finishJournal(scope.db, scope.journalId, outcome).catch((error) =>
+    log.error('agent_turn_journal_finish_failed', { journalId: scope.journalId, error: String(error) }),
+  );
+}
+
+/** Whether this process may still deliver journaled replies (it holds the dispatcher lease). */
+let journalFence: () => boolean = () => true;
+
+/** The journal row of the batch being dispatched, carried through one flush's async call chain. */
+interface JournalTurnScope {
+  db: Database;
+  journalId: string;
+  /** Set once the stored reply was fully delivered and the row closed. */
+  delivered: boolean;
+  /** Set when a channel refused a send: the row stays `replied` for the delivery retry. */
+  deliveryFailed: boolean;
+  /** Set by the dispatch-failure path (the user got the built-in fallback or a handoff). */
+  failure?: string;
+}
+
+const journalScope = new AsyncLocalStorage<JournalTurnScope>();
+
+/** A channel answered a send with success:false. The stored reply stays for another attempt. */
+class ChannelDeliveryError extends Error {
+  constructor(
+    readonly channel: string,
+    readonly errorCode?: string,
+  ) {
+    // No code or digits in the message: the transient-retry patterns must not
+    // turn a refused send into a second agent call.
+    super('channel refused the reply');
+    this.name = 'ChannelDeliveryError';
+  }
+}
+
+/**
+ * Store the reply's chunks on the batch row. False (send untracked) when the
+ * row is no longer sealed: a second reply of the same turn. A failed write
+ * sends nothing: the row stays sealed and the orphan sweep dispatches it again
+ * (the agent returns the reply it stored).
+ */
+async function storeJournalDelivery(scope: JournalTurnScope, delivery: JournalDelivery): Promise<boolean> {
+  try {
+    return await saveJournalDelivery(scope.db, scope.journalId, delivery);
+  } catch (error) {
+    log.error('agent_turn_journal_reply_store_failed', { journalId: scope.journalId, error: String(error) });
+    throw new ChannelDeliveryError(delivery.channel, 'journal_unavailable');
+  }
+}
+
+/** Run `fn` with the journal row of the batch as the active scope (a fresh scope per flush, never inherited). */
+function withJournalScope<T>(db: Database | null, journalId: string | undefined, fn: () => Promise<T>): Promise<T> {
+  if (!db || !journalId) return journalScope.exit(fn);
+  return journalScope.run({ db, journalId, delivered: false, deliveryFailed: false }, fn);
+}
+
+const NO_SPLIT_DELAY: SplitDelayConfig = { mode: 'disabled', fixedMs: 0, minMs: 0, maxMs: 0 };
+
+/** Resend the rest of a stored reply (a new leader, or the sweep). Never calls the agent. True when delivered or closed. */
+async function resendJournalDelivery(db: Database, row: JournalRow): Promise<boolean> {
+  const parsed = JournalDeliverySchema.safeParse(row.delivery);
+  if (!parsed.success) {
+    log.error('agent_turn_journal_delivery_unreadable', { journalId: row.id });
+    await finishJournal(db, row.id, 'failed:unreadable');
+    return true;
+  }
+  const scope: JournalTurnScope = { db, journalId: row.id, delivered: false, deliveryFailed: false };
+  try {
+    await deliverChunks(parsed.data, NO_SPLIT_DELAY, Math.min(row.chunksSent, parsed.data.chunks.length), scope);
+    log.info('agent_turn_journal_reply_resent', { journalId: row.id, fromChunk: row.chunksSent });
+    return true;
+  } catch (error) {
+    const attempts = await countJournalDeliveryAttempt(db, row.id).catch(() => 0);
+    log.error('agent_reply_delivery_failed', { journalId: row.id, attempts, error: String(error) });
+    if (attempts < JOURNAL_MAX_DELIVERY_ATTEMPTS) return false;
+    await finishJournal(db, row.id, 'failed:delivery');
+    return true;
+  }
 }
 
 // ============================================================================
@@ -2671,6 +2849,11 @@ async function resolveStreamingCapabilities(
     return null;
   }
 
+  // A streamed reply goes out piece by piece through the channel's own sender,
+  // outside the stored-reply delivery. Replaying it after a crash would repeat
+  // what was already shown, so the batch leaves the journal here: a streamed
+  // turn keeps the guarantees it had before the journal.
+  await untrackJournalTurn('untracked:stream');
   return {
     provider: provider as StreamCapabilities['provider'],
     createSender: plugin.createStreamSender.bind(plugin),
@@ -4612,6 +4795,9 @@ async function dispatchToAgent(
       );
     }
   } catch (providerError) {
+    // The agent answered and the channel refused the stored reply: the row
+    // keeps it for the delivery retry. The legacy path would ask again.
+    if (providerError instanceof ChannelDeliveryError) throw providerError;
     // Outbound delivery failed AFTER the provider already produced a reply
     // (and possibly delivered earlier chunks). Surface the delivery failure
     // directly without falling back to legacy, which would re-run the agent
@@ -4987,16 +5173,45 @@ async function processAgentResponse(
       }
     });
   } catch (error) {
-    log.error('agent_dispatch_failed_after_retries', {
-      instanceId: instance.id,
+    await handleTurnError(
+      services,
+      db,
+      channel,
+      instance,
       chatId,
-      error: String(error),
       traceId,
-    });
-    await handleDispatchFailure(services, db, channel, instance, chatId, error, firstMessage.metadata.trustedTenantId);
+      error,
+      firstMessage.metadata.trustedTenantId,
+    );
   } finally {
     ackHandle.remove();
   }
+}
+
+/**
+ * A turn that failed after its retries. A channel that refused the stored reply
+ * leaves the batch for the delivery retry (no agent call, no fallback text);
+ * any other failure runs the dispatch-failure path, as before the journal.
+ */
+async function handleTurnError(
+  services: Services,
+  db: Database,
+  channel: ChannelType,
+  instance: DispatchInstance,
+  chatId: string,
+  traceId: string,
+  error: unknown,
+  trustedTenantId: string | undefined,
+): Promise<void> {
+  const scope = journalScope.getStore();
+  if (error instanceof ChannelDeliveryError) {
+    if (scope) scope.deliveryFailed = true;
+    log.error('agent_reply_delivery_failed', { instanceId: instance.id, chatId, errorCode: error.errorCode, traceId });
+    return;
+  }
+  if (scope) scope.failure = 'dispatch';
+  log.error('agent_dispatch_failed_after_retries', { instanceId: instance.id, chatId, error: String(error), traceId });
+  await handleDispatchFailure(services, db, channel, instance, chatId, error, trustedTenantId);
 }
 
 // ============================================================================
@@ -6455,6 +6670,77 @@ async function shouldProcessReaction(
  */
 export type DispatcherCleanup = () => Promise<void>;
 
+export interface AgentDispatcherOptions {
+  /**
+   * Keep every inbound batch in the agent turn journal and consume inbound
+   * events only while this process holds the dispatcher lease. The server
+   * always sets it (index.ts); it is an injection point for tests, not a switch.
+   */
+  durableTurns?: { owner?: string; timings?: LeadershipTimings };
+}
+
+/** Sweep of refused replies and orphaned batches, while leading. */
+const JOURNAL_DELIVERY_RETRY_MS = 60_000;
+/** A batch row untouched this long, and not held by this process, is an orphan the sweep recovers. */
+const JOURNAL_ORPHAN_AGE_MS = 2 * 60_000;
+/** How long a sealed row id is remembered against late admissions. */
+const JOURNAL_SEALED_MEMORY_MS = 10 * 60_000;
+/** Purge of old done journal rows, while leading. */
+const JOURNAL_PURGE_INTERVAL_MS = 60 * 60_000;
+
+const StoredBufferedMessageSchema = z.object({
+  payload: z.object({ chatId: z.string() }).passthrough(),
+  metadata: z.object({ instanceId: z.string(), traceId: z.string() }).passthrough(),
+  timestamp: z.number(),
+});
+
+/** What the journal keeps of a buffered message: everything but the resolved instance (re-resolved on replay). */
+function serializeForJournal(message: BufferedMessage): unknown {
+  const { resolvedInstance: _resolved, journalId: _journal, recovered: _recovered, ...metadata } = message.metadata;
+  return { payload: message.payload, metadata, timestamp: message.timestamp };
+}
+
+function parseStoredMessage(raw: unknown, journalId: string): BufferedMessage | null {
+  const parsed = StoredBufferedMessageSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const message = parsed.data as unknown as BufferedMessage;
+  return { ...message, metadata: { ...message.metadata, journalId } };
+}
+
+/**
+ * The batch to dispatch: the sealed row is the source of truth. When it holds
+ * exactly the buffered messages, keep the in-memory copies (they carry the
+ * resolved instance); otherwise (a message admitted while the flush began, or a
+ * replay) dispatch the stored batch.
+ */
+function batchFromJournal(buffered: BufferedMessage[], stored: unknown[], journalId: string): BufferedMessage[] {
+  const storedMessages = stored
+    .map((raw) => parseStoredMessage(raw, journalId))
+    .filter((m): m is BufferedMessage => m !== null);
+  const key = (list: BufferedMessage[]) => list.map((m) => m.metadata.eventId ?? '').join('|');
+  if (storedMessages.length === 0 || key(storedMessages) === key(buffered)) return buffered;
+  const inMemory = new Map(buffered.map((m) => [m.metadata.eventId, m]));
+  return storedMessages.map((m) => inMemory.get(m.metadata.eventId) ?? m);
+}
+
+/**
+ * The inbound handler's error path: a failed journal admission is rethrown so
+ * NATS delivers the event again; anything else is logged and the event dropped,
+ * as before the journal.
+ */
+function reportInboundError(error: unknown, instanceId: string | undefined): void {
+  if (error instanceof JournalAdmissionError) throw error.original;
+  log.error('Error processing message for dispatch', { instanceId, error: String(error) });
+}
+
+/** A journal admission failed: the inbound handler must fail so NATS delivers the event again. */
+class JournalAdmissionError extends Error {
+  constructor(readonly original: unknown) {
+    super(`journal admission failed: ${String(original)}`);
+    this.name = 'JournalAdmissionError';
+  }
+}
+
 // ============================================================================
 // Smart Response Gate (LLM pre-filter)
 // ============================================================================
@@ -6587,7 +6873,23 @@ export async function setupAgentDispatcher(
   eventBus: EventBus,
   services: Services,
   db: Database,
+  options: AgentDispatcherOptions = {},
 ): Promise<DispatcherCleanup> {
+  // Durable turns (journal + leader lease). The server always passes it; unit
+  // tests with a fake database omit it and keep the in-memory dispatcher.
+  const journalDb: Database | null = options.durableTurns ? db : null;
+  /** Journal rows with a flush running in this process; the delivery retry leaves them alone. */
+  const activeJournalIds = new Set<string>();
+  /**
+   * Rows sealed lately, with when. An admission that answers after the seal
+   * read its row is already in the sealed batch and must not be buffered again.
+   */
+  const recentlySealed = new Map<string, number>();
+  const rememberSealed = (journalId: string): void => {
+    const now = Date.now();
+    for (const [id, at] of recentlySealed) if (now - at > JOURNAL_SEALED_MEMORY_MS) recentlySealed.delete(id);
+    recentlySealed.set(journalId, now);
+  };
   const agentRunner = services.agentRunner;
   const accessService = services.access;
   const reactionDedup = new ReactionDedup();
@@ -6608,7 +6910,59 @@ export async function setupAgentDispatcher(
   // Create debouncer for message events
   // (registered module-wide so dispatch paths can consult pending buffers
   //  for the stale-reply gate — see isReplySuperseded)
-  const onDebouncedFlush = async (chatKey: string, messages: BufferedMessage[]) => {
+  /**
+   * A flush of a journaled batch: seal the row, dispatch the stored batch with
+   * the row as the active scope, then close the row with its outcome unless the
+   * reply was delivered (closed by the send) or is waiting for a delivery retry.
+   */
+  const onDebouncedFlush = async (chatKey: string, buffered: BufferedMessage[]): Promise<void> => {
+    const journalId = journalDb ? buffered[0]?.metadata.journalId : undefined;
+    if (!journalDb || !journalId) {
+      await withJournalScope(null, undefined, () => runDebouncedFlush(chatKey, buffered));
+      return;
+    }
+    let sealed: unknown[] | null;
+    try {
+      sealed = await sealJournal(journalDb, journalId);
+    } catch (error) {
+      // Nothing is dispatched untracked: the row keeps the messages and the
+      // orphan sweep flushes it again once the database answers.
+      log.error('agent_turn_journal_seal_failed', { journalId, error: String(error) });
+      takeQueuedAck(chatKey)?.remove();
+      return;
+    }
+    rememberSealed(journalId);
+    const dropped = debouncer.dropJournal(journalId);
+    if (dropped > 0) log.info('agent_turn_journal_sealed_copies_dropped', { journalId, dropped });
+    if (sealed === null) {
+      log.info('agent_turn_journal_batch_already_handled', { journalId });
+      takeQueuedAck(chatKey)?.remove();
+      return;
+    }
+    const batch = batchFromJournal(buffered, sealed, journalId);
+    activeJournalIds.add(journalId);
+    try {
+      await withJournalScope(journalDb, journalId, async () => {
+        const scope = journalScope.getStore();
+        let outcome: string;
+        try {
+          outcome = await runDebouncedFlush(chatKey, batch);
+        } catch (error) {
+          await finishJournal(journalDb, journalId, 'failed:exception').catch(() => {});
+          throw error;
+        }
+        if (!scope || scope.delivered || scope.deliveryFailed) return;
+        const final = scope.failure ? `failed:${scope.failure}` : outcome;
+        await finishJournal(journalDb, journalId, final).catch((error) =>
+          log.error('agent_turn_journal_finish_failed', { journalId, error: String(error) }),
+        );
+      });
+    } finally {
+      activeJournalIds.delete(journalId);
+    }
+  };
+
+  const runDebouncedFlush = async (chatKey: string, messages: BufferedMessage[]): Promise<string> => {
     // #920: the enqueue-time ack for this chat, if any. Settled on every exit:
     // release() when the batch reaches dispatch (processAgentResponse's own ack
     // takes over the reaction — its skip branches and finally-block remove it),
@@ -6618,7 +6972,7 @@ export async function setupAgentDispatcher(
     const firstMsg = messages[0];
     if (!firstMsg) {
       queuedAck?.remove();
-      return;
+      return 'skipped:empty';
     }
 
     const instanceId = firstMsg.metadata.instanceId;
@@ -6638,7 +6992,7 @@ export async function setupAgentDispatcher(
       if (!baseInstance) {
         log.warn('Instance not found for debounced messages', { instanceId });
         queuedAck?.remove();
-        return;
+        return 'skipped:instance_missing';
       }
       const externalChatId = firstMsg.payload.chatId;
       const chat = await runDispatchDb(db, firstMsg.metadata.trustedTenantId, () =>
@@ -6654,7 +7008,7 @@ export async function setupAgentDispatcher(
       );
       if (resolved.status === 'skipped') {
         queuedAck?.remove();
-        return;
+        return 'skipped:route';
       }
       instance = resolved.instance;
     }
@@ -6665,7 +7019,7 @@ export async function setupAgentDispatcher(
     if (await shouldSkipViaGate(triggerType, firstMsg, instance, messages, services)) {
       // The agent deliberately won't answer this batch — drop its queue ack too.
       queuedAck?.remove();
-      return;
+      return 'skipped:gate';
     }
 
     // #384: No inbound rate limiter. The debouncer already collapses conversational
@@ -6695,6 +7049,8 @@ export async function setupAgentDispatcher(
       { correlationId: lastMsg.metadata.correlationId, causationId: lastMsg.metadata.eventId },
       () => processAgentResponse(services, instance, messages, triggerType, db, eventBus),
     );
+    // Reached without a delivered reply: suppressed, paused, filtered or empty.
+    return 'skipped:no_reply';
   };
   const debouncer = new MessageDebouncer(onDebouncedFlush, Date.now, {
     // #920: a message queued behind an active run can wait many minutes with
@@ -6713,7 +7069,35 @@ export async function setupAgentDispatcher(
   // for example on a slow idempotency claim, and buffer after the final flush;
   // shutdown waits for these so that message still reaches the agent.
   const runningInbound = new Set<Promise<void>>();
-  const subscribeInbound: EventBus['subscribe'] = (eventType, handler, options) =>
+  type InboundSubscription = Awaited<ReturnType<EventBus['subscribe']>>;
+  /** The inbound triggers, recorded at setup and opened only while this process may consume them. */
+  const inboundOpeners: Array<() => Promise<InboundSubscription>> = [];
+  let inboundOpen = false;
+  const subscribeInbound: EventBus['subscribe'] = async (eventType, handler, options) => {
+    inboundOpeners.push(() => subscribeInboundNow(eventType, handler, options));
+    return {
+      id: `inbound:${eventType}`,
+      pattern: eventType,
+      unsubscribe: async () => {},
+    } as unknown as InboundSubscription;
+  };
+  const openInbound = async (): Promise<void> => {
+    if (inboundOpen) return;
+    inboundOpen = true;
+    for (const open of inboundOpeners) inboundSubscriptions.push(await open());
+  };
+  const closeInbound = async (): Promise<void> => {
+    inboundOpen = false;
+    const open = inboundSubscriptions.splice(0);
+    await Promise.all(
+      open.map((subscription) =>
+        subscription.unsubscribe().catch((error: unknown) => {
+          log.warn('Failed to stop an inbound dispatcher subscription', { error: String(error) });
+        }),
+      ),
+    );
+  };
+  const subscribeInboundNow: EventBus['subscribe'] = (eventType, handler, options) =>
     eventBus.subscribe(
       eventType,
       (event) => {
@@ -6726,11 +7110,167 @@ export async function setupAgentDispatcher(
       options,
     );
 
+  /**
+   * The claim of an inbound event. Without the journal: today's processed_events
+   * claim around the whole handler. With it: the claim and the batch append are
+   * one statement at the point the message is buffered (see admitToJournal), so
+   * an acked message is always in the journal.
+   */
+  const claimInbound = async (
+    eventId: string,
+    body: (admit: (message: BufferedMessage, chatKey: string) => Promise<BufferedMessage | null>) => Promise<void>,
+  ): Promise<void> => {
+    if (!journalDb) {
+      await withIdempotency(db, eventId, 'agent-dispatcher-msg', () => body(async (message) => message));
+      return;
+    }
+    await body(async (message, chatKey) => {
+      let admitted: { journalId: string } | 'duplicate';
+      try {
+        admitted = await admitToJournal(journalDb, {
+          // No event id cannot be deduplicated; it still must not collide with another.
+          eventId: eventId || `missing:${randomUUID()}`,
+          instanceId: message.metadata.instanceId,
+          chatKey,
+          message: serializeForJournal(message),
+        });
+      } catch (error) {
+        log.error('agent_turn_journal_admission_failed', {
+          instanceId: message.metadata.instanceId,
+          error: String(error),
+        });
+        throw new JournalAdmissionError(error);
+      }
+      if (admitted === 'duplicate') {
+        log.info('idempotency: skipping replay', { eventId, handler: 'agent-dispatcher-msg' });
+        return null;
+      }
+      if (recentlySealed.has(admitted.journalId)) {
+        log.info('agent_turn_journal_admitted_into_sealed_batch', { journalId: admitted.journalId });
+        return null;
+      }
+      return { ...message, metadata: { ...message.metadata, journalId: admitted.journalId } };
+    });
+  };
+
+  const REPLAY_DEBOUNCE: DebounceConfig = {
+    mode: 'disabled',
+    minMs: 0,
+    maxMs: 0,
+    restartOnTyping: false,
+    groupMs: null,
+    maxWaitMs: null,
+  };
+
+  /** Put an unfinished batch back through the normal flush (same messages, same first message id). */
+  const rebufferRow = async (db: Database, row: JournalRow): Promise<void> => {
+    const messages = row.messages
+      .map((raw) => parseStoredMessage(raw, row.id))
+      .filter((m): m is BufferedMessage => m !== null);
+    if (messages.length === 0) {
+      await finishJournal(db, row.id, 'skipped:empty');
+      return;
+    }
+    // Only the last message flushes: the whole row goes out as one batch.
+    messages.forEach((message, index) => {
+      const replayed = { ...message, metadata: { ...message.metadata, recovered: index === messages.length - 1 } };
+      debouncer.buffer(message.metadata.instanceId, message.payload.chatId, replayed, REPLAY_DEBOUNCE);
+    });
+  };
+
+  /**
+   * Recover unfinished rows, oldest first. Stored replies are resent unless a
+   * later batch of the chat already answered (then the old reply would arrive
+   * out of order: closed as superseded). Batches go back through the flush.
+   * Once a chat has a row that could not be delivered, its later rows wait for
+   * the next sweep, so a chat never gets its replies out of order.
+   * `orphansOnly`: the periodic sweep, which leaves alone what this process is
+   * still handling and rows touched in the last JOURNAL_ORPHAN_AGE_MS.
+   */
+  const recoverJournal = async (orphansOnly: boolean): Promise<void> => {
+    if (!journalDb) return;
+    const rows = await listUnfinishedJournal(journalDb);
+    const blockedChats = new Set<string>();
+    let recovered = 0;
+    for (const row of rows) {
+      if (blockedChats.has(row.chatKey)) continue;
+      if (orphansOnly && !isOrphan(row)) {
+        blockedChats.add(row.chatKey);
+        continue;
+      }
+      recovered += 1;
+      if ((await recoverRow(journalDb, row)) === 'wait') blockedChats.add(row.chatKey);
+    }
+    if (recovered > 0) log.info('agent_turn_journal_recovered', { rows: recovered, sweep: orphansOnly });
+  };
+
+  /** Not handled by this process and untouched for a while: nobody else will finish it. */
+  const isOrphan = (row: JournalRow): boolean =>
+    !activeJournalIds.has(row.id) &&
+    !debouncer.holdsJournal(row.id) &&
+    Date.now() - row.updatedAt.getTime() >= JOURNAL_ORPHAN_AGE_MS;
+
+  /** Recover one row. 'wait': the chat's later rows must wait for this one. */
+  const recoverRow = async (db: Database, row: JournalRow): Promise<'next' | 'wait'> => {
+    if (Date.now() - row.createdAt.getTime() > JOURNAL_REPLAY_HORIZON_MS) {
+      log.error('agent_turn_expired', { journalId: row.id, state: row.state });
+      await finishJournal(db, row.id, 'expired');
+      return 'next';
+    }
+    if (row.state !== 'replied') {
+      await rebufferRow(db, row);
+      // The rebuffered batch must be answered before the chat's next row.
+      return 'wait';
+    }
+    if (await hasNewerSentReply(db, row)) {
+      log.warn('agent_turn_journal_reply_superseded', { journalId: row.id });
+      await finishJournal(db, row.id, 'superseded');
+      return 'next';
+    }
+    return (await resendJournalDelivery(db, row)) ? 'next' : 'wait';
+  };
+
+  let sweeping = false;
+  /** The periodic recovery while leading: refused replies and orphaned batches. */
+  const sweepJournal = async (): Promise<void> => {
+    if (sweeping) return;
+    sweeping = true;
+    try {
+      await recoverJournal(true);
+    } catch (error) {
+      log.warn('agent_turn_journal_sweep_failed', { error: String(error) });
+    } finally {
+      sweeping = false;
+    }
+  };
+
+  let journalTimers: Array<ReturnType<typeof setInterval>> = [];
+  const startJournalTimers = (): void => {
+    if (!journalDb) return;
+    const purgeDb = journalDb;
+    journalTimers = [
+      setInterval(() => void sweepJournal(), JOURNAL_DELIVERY_RETRY_MS),
+      setInterval(
+        () =>
+          void purgeJournal(purgeDb).catch((error) =>
+            log.warn('agent_turn_journal_purge_failed', { error: String(error) }),
+          ),
+        JOURNAL_PURGE_INTERVAL_MS,
+      ),
+    ];
+  };
+  const stopJournalTimers = (): void => {
+    for (const timer of journalTimers) clearInterval(timer);
+    journalTimers = [];
+  };
+
+  let leadership: DispatcherLeadership | null = null;
+
   try {
     // ========================================
     // Subscribe to message.received
     // ========================================
-    const messageTrigger = await subscribeInbound(
+    await subscribeInbound(
       'message.received',
       async (event) => {
         const payload = event.payload as MessageReceivedPayload;
@@ -6739,7 +7279,7 @@ export async function setupAgentDispatcher(
         // Idempotency guard (#411): NATS at-least-once + PM2 SIGKILL caused
         // the same message.received to be re-buffered, producing duplicate
         // agent dispatches on the customer side.
-        await withIdempotency(db, event.id, 'agent-dispatcher-msg', async () => {
+        await claimInbound(event.id, async (admit) => {
           try {
             // Envelope-derived trusted tenant (G5, ADR-0008): stamped from
             // producer metadata, never the payload; undefined for legacy
@@ -6806,9 +7346,7 @@ export async function setupAgentDispatcher(
                   }
                 : debounceConfig;
 
-            debouncer.buffer(
-              instance.id,
-              payload.chatId,
+            const admitted = await admit(
               {
                 payload,
                 metadata: {
@@ -6830,13 +7368,12 @@ export async function setupAgentDispatcher(
                 },
                 timestamp: event.timestamp,
               },
-              effectiveDebounceConfig,
+              getMessageDebounceKey(instance.id, payload.chatId, payload.rawPayload),
             );
+            if (!admitted) return;
+            debouncer.buffer(instance.id, payload.chatId, admitted, effectiveDebounceConfig);
           } catch (error) {
-            log.error('Error processing message for dispatch', {
-              instanceId: metadata.instanceId,
-              error: String(error),
-            });
+            reportInboundError(error, metadata.instanceId);
           }
         });
       },
@@ -6858,12 +7395,11 @@ export async function setupAgentDispatcher(
         batchSize: 10,
       },
     );
-    inboundSubscriptions.push(messageTrigger);
 
     // ========================================
     // Subscribe to reaction.received
     // ========================================
-    const reactionTrigger = await subscribeInbound(
+    await subscribeInbound(
       'reaction.received',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6926,12 +7462,11 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): reaction trigger add/remove must apply in order
       },
     );
-    inboundSubscriptions.push(reactionTrigger);
 
     // ========================================
     // Subscribe to reaction.removed
     // ========================================
-    const reactionRemovedTrigger = await subscribeInbound(
+    await subscribeInbound(
       'reaction.removed',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6993,12 +7528,11 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): reaction trigger add/remove must apply in order
       },
     );
-    inboundSubscriptions.push(reactionRemovedTrigger);
 
     // ========================================
     // Subscribe to presence.typing (for debounce)
     // ========================================
-    const typingTrigger = await subscribeInbound(
+    await subscribeInbound(
       'presence.typing',
       async (event) => {
         const payload = event.payload as { chatId: string; from: string };
@@ -7051,7 +7585,6 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): typing start/stop must apply in order to extend debounce correctly
       },
     );
-    inboundSubscriptions.push(typingTrigger);
 
     // ========================================
     // Subscribe to media.processed (event-driven media wait)
@@ -7149,10 +7682,39 @@ export async function setupAgentDispatcher(
       { startFrom: 'new' },
     );
 
+    if (journalDb) {
+      // Consume inbound events only while holding the dispatcher lease: replay
+      // what the previous leader left, then subscribe. Never blocks boot.
+      leadership = new DispatcherLeadership(
+        journalDb,
+        options.durableTurns?.owner ?? `dispatcher-${randomUUID()}`,
+        {
+          onAcquired: async () => {
+            await recoverJournal(false);
+            // The lease may have been lost during a long recovery: never consume then.
+            if (!leadership?.isLeader) return;
+            await openInbound();
+            startJournalTimers();
+          },
+          onLost: async () => {
+            stopJournalTimers();
+            await closeInbound();
+          },
+        },
+        options.durableTurns?.timings,
+      );
+      const lead = leadership;
+      journalFence = () => lead.isLeader;
+      leadership.start();
+    } else {
+      await openInbound();
+    }
+
     log.info('Agent dispatcher initialized (message + reaction + reaction-removed + media + cancel triggers)');
   } catch (error) {
     log.error('Failed to set up agent dispatcher', { error: String(error) });
     clearInterval(mediaCleanupInterval);
+    await leadership?.stop({ release: true });
     // Do not leave the triggers opened so far consuming into a dispatcher that failed.
     await Promise.all(inboundSubscriptions.map((subscription) => subscription.unsubscribe().catch(() => {})));
     debouncer.clear();
@@ -7180,16 +7742,12 @@ export async function setupAgentDispatcher(
   return async () => {
     log.info('Shutting down agent dispatcher');
     clearInterval(mediaCleanupInterval);
+    stopJournalTimers();
     // Stop taking inbound messages first. The subscriptions give running handlers
     // a grace period and hand back what they had not started, so what this process
-    // accepted is in the debouncer when it flushes.
-    await Promise.all(
-      inboundSubscriptions.map((subscription) =>
-        subscription.unsubscribe().catch((error: unknown) => {
-          log.warn('Failed to stop an inbound dispatcher subscription', { error: String(error) });
-        }),
-      ),
-    );
+    // accepted is in the debouncer when it flushes. The lease keeps renewing
+    // through the drain, so no other process replays these batches meanwhile.
+    await closeInbound();
     // flushAll (not clear) so a burst buffered right before shutdown is
     // delivered as a final turn instead of silently dropped. Meanwhile wait for
     // handlers that outlived the grace: the draining debouncer dispatches what
@@ -7237,6 +7795,11 @@ export async function setupAgentDispatcher(
     }
 
     providerCache.clear();
+
+    // Drained: let the next process lead at once. On a force exit this line is
+    // never reached and the lease expires instead, so turns still running here
+    // can never overlap a replay.
+    await leadership?.stop({ release: true });
 
     log.info('Agent dispatcher shutdown complete');
   };

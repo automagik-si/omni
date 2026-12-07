@@ -631,7 +631,10 @@ async function setupEventBusServices(
 
   // Agent dispatcher (AI agent responses — multi-event, multi-provider)
   try {
-    globalDispatcherCleanup = await setupAgentResponder(eventBus, services, db);
+    // Durable turns: inbound batches survive a crash or a deploy, and only the
+    // lease holder dispatches (the old and the new process of a deploy never
+    // answer one chat at the same time).
+    globalDispatcherCleanup = await setupAgentResponder(eventBus, services, db, { durableTurns: {} });
   } catch (error) {
     log.error('Failed to set up agent dispatcher', { error: String(error) });
   }

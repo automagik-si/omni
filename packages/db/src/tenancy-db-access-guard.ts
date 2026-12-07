@@ -543,11 +543,14 @@ export const PENDING_G4_CEILING = 7;
 // 14 after #1032: the channel ingress idempotency claim in `plugins/context.ts`
 // is a genuinely new `omni_events` write reached from a channel socket
 // callback on the ambient pool — the same G6 gate as `idempotency.ts`.
+// 15 after durable agent turns: the dispatcher's inbound claim is a new
+// `processed_events` write site in `agent-turn-journal.ts` (the claim now
+// commits with the journal batch) — the same G6 gate as `idempotency.ts`.
 // Router-removal follow-up: the owner retired the unmounted router and its
 // package export. References to that edge in the G5 audit history below are
 // resolved. Existing classifications/ceilings remain conservative until their
 // own boundary verification; this removal does not change the guard policy.
-export const PENDING_G5_CEILING = 14;
+export const PENDING_G5_CEILING = 15;
 
 /**
  * Ceiling on `pending-G4-conversion` + `pending-G5-conversion` combined.
@@ -621,7 +624,9 @@ export const PENDING_G5_CEILING = 14;
 // `automation-actions.ts` (see PENDING_G5_CEILING). Nothing was reclassified.
 // 21 after #1032 (6 + 14): ONE new G6-gated `omni_events` claim site in
 // `plugins/context.ts` (see PENDING_G5_CEILING). Nothing was reclassified.
-export const TOTAL_PENDING_CEILING = 21;
+// 22 after durable agent turns (6 + 15): ONE new G6-gated `processed_events`
+// claim site in `plugins/agent-turn-journal.ts`. Nothing was reclassified.
+export const TOTAL_PENDING_CEILING = 22;
 
 /**
  * Committed inventory of every database access site in the repository.
@@ -848,6 +853,18 @@ export const REGISTERED_DB_ACCESS: readonly RegisteredDbAccess[] = [
       'Reached only from an eventBus/NATS consumer callback, which has no HTTP request and therefore no credential ' +
       'to derive a tenant from. Establishing tenant context for a consumer requires the async message-context ' +
       'propagation ADR-0008 assigns to G5.',
+  },
+  {
+    // Durable agent turns: the dispatcher's inbound claim (formerly withIdempotency in idempotency.ts) is
+    // written in the same statement as the journal batch append, so the claim and the stored batch commit
+    // together. Same (event_id, handler) PK row and the same G6 gate as idempotency.ts.
+    file: 'packages/api/src/plugins/agent-turn-journal.ts',
+    table: 'processed_events',
+    class: 'pending-G5-conversion',
+    justification:
+      'Reached only from the agent dispatcher NATS consumer callback, which has no HTTP request and therefore no ' +
+      'credential to derive a tenant from. Establishing tenant context for a consumer requires the async message-context ' +
+      'propagation ADR-0008 assigns to G5. Same processed_events claim as packages/api/src/lib/idempotency.ts.',
   },
   {
     // G5-CONVERTED (leg C2). The per-thread init marker (check/mark pair) runs

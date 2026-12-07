@@ -1,3 +1,5 @@
+import { AsyncResource } from 'node:async_hooks';
+
 const DEFAULT_AGENT_DISPATCH_CONCURRENCY = 8;
 const DEFAULT_AGENT_DISPATCH_QUEUE_MAX_DEPTH = 100;
 // #738 — raised 60s → 600s so legitimately long agent runs (multi-tool loops,
@@ -127,7 +129,11 @@ export class AgentDispatchLimiter {
     private readonly logger?: LoggerLike,
   ) {}
 
-  run<T>(context: AgentDispatchContext, run: () => Promise<T>): Promise<T> {
+  run<T>(context: AgentDispatchContext, callback: () => Promise<T>): Promise<T> {
+    // A queued item starts from another item's completion; bind it to the async
+    // context of its caller, or it runs with the finishing item's context
+    // (AsyncLocalStorage: journal scope, trace) instead of its own.
+    const run = AsyncResource.bind(callback);
     const queue = this.getQueue(context.instanceId);
     if (this.canStart(queue, context)) {
       return new Promise<T>((resolve, reject) => {
