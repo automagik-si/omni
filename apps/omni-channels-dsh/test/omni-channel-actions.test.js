@@ -652,3 +652,60 @@ test('the Kapso test message goes only to the typed number, through Omni', async
   assert.deepEqual(calls[0].body, { instanceId: CHANNEL, to: '+15550000001', text: 'Omni test message: this WhatsApp Business number is connected.' })
   await assert.rejects(run('omni-kapso-test', { id: CHANNEL, phone: '12' }), { code: 'bot/invalid' })
 })
+
+const SLACK_TOKEN_CONNECT = 'omni-slack-token-connect'
+const SLACK_TOKEN_REPAIR = 'omni-slack-token-repair'
+const SLACK_TOKENS = { botToken: 'xoxb-synthetic-unit-bot', appToken: 'xapp-synthetic-unit-app' }
+const TOKEN_INSTANCE = { data: { id: CHANNEL, channel: 'slack', slackConnectionMethod: null, slackAuthMode: null } }
+const SLACK_CONNECT_PATH = `/instances/${CHANNEL}/connect`
+
+test('Slack token actions validate their inputs and only send credentials on connect', async () => {
+  const { rt, run, calls } = host({
+    'POST /instances': created,
+    [`GET /instances/${CHANNEL}`]: () => [200, TOKEN_INSTANCE],
+    [`POST ${SLACK_CONNECT_PATH}`]: () => [200, { private: SLACK_TOKENS }],
+  }, { omniLink: () => ({ url: PUBLIC, key: KEY }) })
+  for (const [endpoint, input] of [
+    [SLACK_TOKEN_CONNECT, { ...SLACK_TOKENS, force: true }],
+    [SLACK_TOKEN_CONNECT, { ...SLACK_TOKENS, botToken: 'xoxb-' + 'a'.repeat(4096) }],
+    [SLACK_TOKEN_CONNECT, { ...SLACK_TOKENS, appToken: 'xoxb-invalid-app' }],
+    [SLACK_TOKEN_REPAIR, { ...SLACK_TOKENS, id: 'bad-id' }],
+  ]) await assert.rejects(run(endpoint, input), { code: 'bot/invalid' })
+  assert.deepEqual(calls, [])
+  assert.equal(rt.extended.endpointOf(SLACK_TOKEN_CONNECT).read, false)
+  assert.equal(rt.extended.endpointOf(SLACK_TOKEN_REPAIR).read, false)
+  assert.deepEqual(await run(SLACK_TOKEN_CONNECT, SLACK_TOKENS), { id: CHANNEL, name: 'Slack', type: 'slack' })
+  assert.deepEqual(await run(SLACK_TOKEN_REPAIR, { id: CHANNEL, botToken: SLACK_TOKENS.botToken }), { ok: true })
+  assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
+    ['POST', '/instances'], ['POST', SLACK_CONNECT_PATH], ['GET', `/instances/${CHANNEL}`], ['POST', SLACK_CONNECT_PATH],
+  ])
+  assert.deepEqual(calls[0].body, { name: 'Slack', channel: 'slack' })
+  assert.ok(calls[1].body.token === SLACK_TOKENS.botToken && calls[1].body.slackAppToken === SLACK_TOKENS.appToken)
+  assert.ok(calls[3].body.token === SLACK_TOKENS.botToken && !Object.hasOwn(calls[3].body, 'slackAppToken'))
+  assert.ok(calls.every(call => call.redirect === 'manual' && call.url === PUBLIC))
+})
+
+test('Slack token actions use fixed refusal lines and clean up only a new instance', async () => {
+  const failed = 'Could not connect Slack. Check the tokens and try again.'
+  const repairFailed = 'Could not reconnect. Check both tokens and try again.'
+  const refused = 'Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.'
+  const inUse = 'This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.'
+  for (const [status, code, connectLine, repairLine] of [
+    [403, 'FORBIDDEN', FORBIDDEN_CHANGE, FORBIDDEN_CHANGE],
+    [409, 'SLACK_APP_TOKEN_IN_USE', inUse, inUse],
+    [500, 'CONNECTION_FAILED', refused, repairFailed],
+    [502, 'BAD_GATEWAY', failed, repairFailed],
+  ]) {
+    const { run, calls } = host({
+      'POST /instances': created,
+      [`GET /instances/${CHANNEL}`]: () => [200, TOKEN_INSTANCE],
+      [`POST ${SLACK_CONNECT_PATH}`]: () => [status, { error: { code, message: Object.values(SLACK_TOKENS).join(' ') } }],
+      [`DELETE /instances/${CHANNEL}`]: () => [200, { success: true }],
+    }, { omniLink: () => ({ url: PUBLIC, key: KEY }) })
+    await assert.rejects(run(SLACK_TOKEN_CONNECT, SLACK_TOKENS), { message: connectLine })
+    await assert.rejects(run(SLACK_TOKEN_REPAIR, { id: CHANNEL, ...SLACK_TOKENS }), { message: repairLine })
+    assert.deepEqual(calls.map(call => call.method), ['POST', 'POST', 'DELETE', 'GET', 'POST'])
+    assert.equal(calls[2].path, `/instances/${CHANNEL}`)
+    assert.equal(calls[2].redirect, 'manual')
+  }
+})

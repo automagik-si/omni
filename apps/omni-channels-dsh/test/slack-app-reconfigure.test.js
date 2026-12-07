@@ -32,9 +32,9 @@ const PARTIAL = 'Slack setup was only partly reset. Finish the reset, or enter a
 const FAILED = 'Slack app reset did not finish. Nothing was removed.'
 const AMBIGUOUS_RESET = 'Slack setup may have been reset. Check setup before trying again.'
 const AMBIGUOUS_SAVE = 'Slack settings may have been saved. Check setup before trying again.'
-const WARNING = 'This changes the app used for future Slack connections. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.'
+const WARNING = 'This changes the app used when approving in Slack. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.'
 const SIGN_IN = 'A Slack sign-in that is in progress may need to be started again.'
-const REMOVAL = 'Removes the four Slack app credentials saved in Omni. New Slack connections need a Slack app set up again.'
+const REMOVAL = 'Removes the four Slack app credentials saved in Omni. Approving in Slack needs a Slack app set up again.'
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status })
 const manifest = redirectUrl => 'https://api.slack.com/apps?' + new URLSearchParams({
   new_app: '1', manifest_json: JSON.stringify({ settings: { socket_mode_enabled: true }, oauth_config: { redirect_urls: [redirectUrl] } }),
@@ -138,6 +138,11 @@ async function open(t, fixture) {
   ui.draw()
   await settle()
   const element = (tag, match) => nodes(ui.draw()).find(node => node.type === tag && match(node))
+  const approval = element('button', node => node.props.role === 'radio' &&
+    node.children.some(child => child?.type === 'strong' && text(child) === 'Approve in Slack'))
+  assert.ok(approval)
+  approval.props.onClick()
+  await settle()
   return {
     draw: ui.draw, replies, logs, rpc, pages,
     button: label => element('button', node => text(node) === label),

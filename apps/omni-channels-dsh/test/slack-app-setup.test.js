@@ -48,6 +48,13 @@ function view(t, initial = { page: { type: 'slack' } }, actions = {}) {
 }
 const el = (ui, tag, match) => nodes(ui.draw()).find(node => node.type === tag && match(node))
 const button = (ui, label) => el(ui, 'button', node => text(node).startsWith(label))
+const radio = (ui, label) => el(ui, 'button', node => node.props.role === 'radio' &&
+  node.children.some(child => child?.type === 'strong' && text(child) === label))
+const approve = ui => {
+  const choice = radio(ui, 'Approve in Slack')
+  assert.ok(choice)
+  choice.props.onClick()
+}
 const link = (ui, label) => el(ui, 'a', node => text(node) === label)
 const value = (ui, name) => el(ui, 'input', node => node.props.name === name)
 const field = (ui, name, input) => value(ui, name).props.onChange({ target: { value: input } })
@@ -65,6 +72,7 @@ test('Slack waits for the setup read and retries failures before permitting an i
   let finish
   answer = () => new Promise((_, reject) => { finish = reject })
   const ui = view(t)
+  approve(ui)
   assert.match(text(ui.draw()), /Checking Slack setup/)
   assert.equal(button(ui, 'Connect with Slack'), undefined)
   finish(new Error('private status failure'))
@@ -78,6 +86,7 @@ test('Slack waits for the setup read and retries failures before permitting an i
 test('Slack prepares an origin before showing the manifest, hides it for edits, and activates in place', async (t) => {
   answer = name => name === 'omni-slack-app' ? setup() : name === 'omni-slack-app-save' ? prepared : null
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   assert.equal(calls.filter(([name]) => name === 'omni-slack-app-save').length, 0)
   assert.equal(el(ui, 'input', node => node.props.readOnly).props.value, REDIRECT)
@@ -101,6 +110,7 @@ test('Slack prepares an origin before showing the manifest, hides it for edits, 
 test('Slack keeps good fields on validation errors and clears secrets after an ambiguous save', async (t) => {
   answer = () => prepared
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   fill(ui, { ...CREDENTIALS, appToken: 'typo' })
   await submit(ui)
@@ -126,6 +136,7 @@ test('Slack keeps good fields on validation errors and clears secrets after an a
 test('a partial Slack setup shows replacement before a submit and requires all credentials', async (t) => {
   answer = () => ({ ...prepared, missing: KEYS.slice(1) })
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   assert.equal(value(ui, 'clientId').props.placeholder, 'Already set. Leave blank to keep it.')
   link(ui, 'Create Slack App').props.onClick()
@@ -138,11 +149,13 @@ test('a partial Slack setup shows replacement before a submit and requires all c
   assert.equal(calls.at(-1)[1].replaceApp, true)
 })
 
-test('Slack shows a notice for legacy incomplete status and guards a configured read-only install', async (t) => {
+test('Slack refuses read-only installs before requesting Slack status', async (t) => {
   answer = () => ({ configured: false })
   const ui = view(t, { page: { type: 'slack' }, source: { kind: 'live', origin: BASE }, abilities: { changeChannels: false } })
   await draw(ui)
-  assert.match(text(ui.draw()), /settings or CLI/)
+  assert.match(text(ui.draw()), /key can't change channels/)
+  assert.equal(radio(ui, 'Approve in Slack'), undefined)
+  assert.equal(radio(ui, 'Paste the tokens'), undefined)
   assert.equal(value(ui, 'clientSecret'), undefined)
   assert.equal(link(ui, 'Create Slack App'), undefined)
   answer = () => ({ configured: true })
@@ -150,12 +163,16 @@ test('Slack shows a notice for legacy incomplete status and guards a configured 
   await draw(ui)
   assert.match(text(ui.draw()), /key can't change channels/)
   assert.equal(button(ui, 'Connect with Slack'), undefined)
+  assert.equal(radio(ui, 'Approve in Slack'), undefined)
+  assert.equal(radio(ui, 'Paste the tokens'), undefined)
+  assert.ok(calls.every(([name]) => name === 'omni-channel-types'))
 })
 
 test('Slack rereads setup when start reports the app is now incomplete', async (t) => {
   let reads = 0
   answer = name => name === 'omni-slack-app' && ++reads === 1 ? { configured: true } : name === 'omni-slack-start' ? { configured: false } : prepared
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   await button(ui, 'Connect with Slack').props.onClick()
   assert.ok(link(ui, 'Create Slack App'))
@@ -168,6 +185,7 @@ for (const mode of ['bot', 'user']) test('Slack polling proceeds with the popup 
     ? { configured: true, authorizeUrl: AUTHORIZE, nonce: 'fixture-nonce', expiresAt: new Date(clock + 300_000).toISOString() }
     : { status: 'done', id: 'fixture-instance' }
   const ui = view(t, undefined, { finishConnect: (...args) => health.push(args) })
+  approve(ui)
   await draw(ui)
   if (mode === 'user') button(ui, 'As yourself').props.onClick()
   await button(ui, 'Connect with Slack').props.onClick()
@@ -189,6 +207,7 @@ test('Slack performs a final poll at expiry and leaves a start action when still
     return { status: 'pending' }
   }
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   await button(ui, 'Connect with Slack').props.onClick()
   assert.ok(link(ui, 'Open Slack again'))
@@ -209,6 +228,7 @@ test('starting over ignores an outstanding poll response', async (t) => {
     return new Promise(resolve => { finish = resolve })
   }
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   await button(ui, 'Connect with Slack').props.onClick()
   assert.ok(link(ui, 'Open Slack again'))
@@ -227,6 +247,7 @@ test('Slack ignores a late start after Back and mounts a fresh form on a differe
   answer = name => name === 'omni-slack-app' ? { configured: true } : new Promise(resolve => { complete = resolve })
   const pages = []
   const ui = view(t, first, { showPage: page => pages.push(plain(page)) })
+  approve(ui)
   await draw(ui)
   const waiting = button(ui, 'Connect with Slack').props.onClick()
   button(ui, 'All channels').props.onClick()
@@ -236,6 +257,7 @@ test('Slack ignores a late start after Back and mounts a fresh form on a differe
   assert.equal(opened.length, 0)
   answer = () => prepared
   ui.state({ ...first, source: { kind: 'live', origin: 'https://different.example' } })
+  approve(ui)
   await draw(ui)
   assert.equal(value(ui, 'clientSecret').props.value, '')
 })
@@ -245,15 +267,18 @@ test('Slack hides entered secrets after Back and resets them when the linked Omn
   let ui
   const first = { page: { type: 'slack' }, source: { kind: 'live', origin: BASE } }
   ui = view(t, first, { showPage: page => ui.state({ ...first, page }) })
+  approve(ui)
   await draw(ui)
   fill(ui, CREDENTIALS)
   button(ui, 'All channels').props.onClick()
   assert.equal(value(ui, 'clientSecret'), undefined)
   ui.state({ ...first, source: { kind: 'live', origin: 'https://another.example' } })
+  approve(ui)
   await draw(ui)
   assert.equal(value(ui, 'clientSecret').props.value, '')
   fill(ui, CREDENTIALS)
   ui.state({ ...first, source: { kind: 'live', origin: 'https://third.example' } })
+  approve(ui)
   await draw(ui)
   assert.equal(value(ui, 'clientSecret').props.value, '')
   assert.equal(value(ui, 'appToken').props.value, '')
@@ -266,6 +291,7 @@ test('Slack only exposes Change Slack app for a capable owner with a revision', 
   ]) {
     answer = () => ({ ...configured, ...overrides })
     const ui = view(t)
+    approve(ui)
     await draw(ui)
     assert.equal(Boolean(button(ui, 'Change Slack app')), canChange)
     assert.equal(text(ui.draw()).includes('To change the Slack app from here, update Omni first.'), overrides.change === 'update-omni')
@@ -275,6 +301,7 @@ test('Slack only exposes Change Slack app for a capable owner with a revision', 
 test('Slack change clears drafts on Back, stays after URL save, and leaves after credential save', async t => {
   answer = () => configured
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   button(ui, 'Change Slack app').props.onClick()
   fill(ui, CREDENTIALS)
@@ -323,6 +350,7 @@ test('Slack displays remaining credential names and hides Finish reset when they
   const partial = { ...prepared, change: 'available', missing: KEYS.slice(1) }
   answer = () => partial
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   assert.ok(button(ui, 'Finish reset'))
   assert.match(text(ui.draw()), /Omni still has these Slack app credentials: Client ID/)
@@ -337,6 +365,7 @@ test('Slack displays remaining credential names and hides Finish reset when they
 test('an interrupted Slack reset with a new revision and all credentials still present has an uncertain result', async t => {
   answer = () => configured
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   button(ui, 'Change Slack app').props.onClick()
   button(ui, 'Reset Slack app').props.onClick()
@@ -353,6 +382,7 @@ for (const [code, message] of [
 ]) test(`Slack change scrubs credentials and forces a recheck after ${message}`, async t => {
   answer = () => configured
   const ui = view(t)
+  approve(ui)
   await draw(ui)
   button(ui, 'Change Slack app').props.onClick()
   fill(ui, CREDENTIALS)

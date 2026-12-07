@@ -25,6 +25,20 @@ test('an instance becomes a channel with its owner number, problem, and health t
   assert.equal(broken.answeredBy, 'You')
 })
 
+test('manual Slack attention exposes repair and projects exact revocation codes', () => {
+  const instance = { id: 'i1', name: 'Slack', channel: 'slack', profileName: 'Workspace', slackConnectionMethod: null, slackAuthMode: null }
+  for (const [message, code] of [['token_revoked', 'slack_tokens_revoked'], ['app_uninstalled', 'slack_tokens_revoked'], ['token_revoked: provider detail', 'not_connected']]) {
+    const channel = channelOf(instance, { state: 'disconnected', message })
+    assert.equal(channel.tokenFix, true)
+    assert.equal(channel.problemCode, code)
+    assert.equal(channel.problem, undefined)
+    assert.equal(channel.detail, 'Workspace')
+  }
+  assert.equal(channelOf(instance, { state: 'connected', message: 'token_revoked' }).problemCode, undefined)
+  assert.equal(channelOf({ ...instance, slackConnectionMethod: 'oauth' }, {}).tokenFix, undefined)
+  assert.equal(channelOf({ ...instance, slackAuthMode: 'user' }, {}).tokenFix, undefined)
+})
+
 test('chats keep their unread count and mark previews the user sent', () => {
   const chat = chatOf({ id: 'c1', instanceId: 'i1', name: 'Marina Lopes', chatType: 'dm', lastMessagePreview: 'ok\nthanks', lastMessageFromMe: true, lastMessageAt: '2026-10-20T06:00:00.000Z', unreadCount: 3 })
   assert.deepEqual({ ...chat }, { id: 'c1', channelId: 'i1', name: 'Marina Lopes', initials: 'ML', kind: 'direct', preview: 'You: ok thanks', at: Date.parse('2026-10-20T06:00:00.000Z'), unread: 3, avatarUrl: null })

@@ -42,6 +42,7 @@ test('every card has a time, an action and steps, and the page has no CLI text l
     assert.ok(ADD[type].time && ADD[type].how && ADD[type].steps.length >= 2, type)
     assert.equal(CHANNEL_TYPES[type].cli, undefined, `${type} still names CLI commands`)
   }
+  assert.equal(ADD.slack.how, 'Approve in Slack or paste tokens')
 })
 
 test('the grid offers what the Omni has loaded, or everything when it cannot say', async () => {
