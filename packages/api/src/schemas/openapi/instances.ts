@@ -114,6 +114,23 @@ export const ZenviaHandoffRoutingSchema = z
     }
   });
 
+const ZENVIA_MEDIA_HOST_LABEL = '(?!-)[a-z0-9-]{1,63}(?<!-)';
+const ZENVIA_MEDIA_HOST_PATTERN = new RegExp(`^${ZENVIA_MEDIA_HOST_LABEL}(?:\\.${ZENVIA_MEDIA_HOST_LABEL})+$`);
+export const ZenviaMediaHostsSchema = z
+  .array(
+    z
+      .string()
+      .trim()
+      .toLowerCase()
+      .max(253)
+      .regex(
+        ZENVIA_MEDIA_HOST_PATTERN,
+        'must be a host name such as files.example.com, without scheme, port, path or wildcard',
+      )
+      .refine((host) => !/^\d+$/.test(host.slice(host.lastIndexOf('.') + 1)), 'must be a host name, not an address'),
+  )
+  .max(64);
+
 export const ZENVIA_HANDOFF_SOLUTIONS = ['conversion', 'zenvia_chat', 'nlu'] as const;
 export const ZENVIA_CONNECTOR_ENVS = ['homol', 'prod'] as const;
 export const ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES = 10_080;
@@ -181,6 +198,11 @@ const zenviaInstanceFields = {
     description:
       'Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it',
   }),
+  zenviaMediaHosts: ZenviaMediaHostsSchema.openapi({
+    description:
+      'Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it',
+    example: ['zenvia.com'],
+  }),
   webhookVerifyToken: z.string().openapi({
     description:
       'Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it',
@@ -205,6 +227,7 @@ const zenviaInstanceResponseShape = nullableOptional({
   zenviaHandoffGroupId: zenviaInstanceFields.zenviaHandoffGroupId,
   zenviaHandoffUserId: zenviaInstanceFields.zenviaHandoffUserId,
   zenviaHandoffRouting: zenviaInstanceFields.zenviaHandoffRouting,
+  zenviaMediaHosts: zenviaInstanceFields.zenviaMediaHosts,
   zenviaConnectorSlug: zenviaInstanceFields.zenviaConnectorSlug,
   zenviaConnectorIntegrationId: zenviaInstanceFields.zenviaConnectorIntegrationId,
   zenviaConnectorEnv: zenviaInstanceFields.zenviaConnectorEnv,

@@ -244,6 +244,7 @@ export function buildInstanceConnectOptions(instance: {
   zenviaHandoffGroupId?: string | null;
   zenviaHandoffUserId?: string | null;
   zenviaHandoffRouting?: ZenviaHandoffRouting | null;
+  zenviaMediaHosts?: string[] | null;
   zenviaConnectorSlug?: string | null;
   zenviaConnectorIntegrationId?: string | null;
   zenviaConnectorAccessToken?: string | null;
@@ -389,6 +390,7 @@ function applyZenviaOptions(
     zenviaHandoffGroupId?: string | null;
     zenviaHandoffUserId?: string | null;
     zenviaHandoffRouting?: ZenviaHandoffRouting | null;
+    zenviaMediaHosts?: string[] | null;
     zenviaConnectorSlug?: string | null;
     zenviaConnectorIntegrationId?: string | null;
     zenviaConnectorAccessToken?: string | null;
@@ -416,6 +418,7 @@ function applyZenviaOptions(
   if (instance.zenviaHandoffGroupId) options.zenviaHandoffGroupId = instance.zenviaHandoffGroupId;
   if (instance.zenviaHandoffUserId) options.zenviaHandoffUserId = instance.zenviaHandoffUserId;
   if (instance.zenviaHandoffRouting) options.zenviaHandoffRouting = instance.zenviaHandoffRouting;
+  if (instance.zenviaMediaHosts?.length) options.zenviaMediaHosts = instance.zenviaMediaHosts;
   if (instance.webhookVerifyToken) options.webhookVerifyToken = instance.webhookVerifyToken;
 }
 

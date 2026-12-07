@@ -34,6 +34,7 @@ import {
 import { handleZenviaConnectorWebhookRequest } from './handlers/connector-webhook';
 import { handleZenviaWebhookRequest } from './handlers/webhook';
 import { type HandoffRoutingMiss, parseHandoffRouting, resolveHandoffGroup } from './handoff-routing';
+import { parseMediaHosts } from './media-hosts';
 import { ZenviaSalesClient } from './sales-client';
 import {
   ZENVIA_HANDOFF_SOLUTIONS,
@@ -109,8 +110,8 @@ export class ZenviaPlugin extends BaseChannelPlugin {
   }
 
   async connect(instanceId: string, config: InstanceConfig): Promise<void> {
-    this.dropInstanceState(instanceId);
     const zenviaConfig = readZenviaConfig(config);
+    this.dropInstanceState(instanceId);
     if (zenviaConfig.connector) {
       await this.connectLiveChat(instanceId, config, zenviaConfig, zenviaConfig.connector);
       return;
@@ -118,7 +119,11 @@ export class ZenviaPlugin extends BaseChannelPlugin {
 
     this.logger.info('Connecting Zenvia instance', { instanceId, senderId: zenviaConfig.senderId });
 
-    const client = new ZenviaClient({ apiToken: zenviaConfig.apiToken, resolveHost: this.hostResolver });
+    const client = new ZenviaClient({
+      apiToken: zenviaConfig.apiToken,
+      resolveHost: this.hostResolver,
+      mediaHosts: zenviaConfig.mediaHosts,
+    });
 
     const reachable = await client.ping();
     if (!reachable) {
@@ -199,7 +204,11 @@ export class ZenviaPlugin extends BaseChannelPlugin {
     }
 
     const state: ZenviaInstanceState = {
-      client: new ZenviaClient({ apiToken: zenviaConfig.apiToken, resolveHost: this.hostResolver }),
+      client: new ZenviaClient({
+        apiToken: zenviaConfig.apiToken,
+        resolveHost: this.hostResolver,
+        mediaHosts: zenviaConfig.mediaHosts,
+      }),
       config: zenviaConfig,
       dedupeCache: createInboundDedupeCache(),
       sentRecipients: createThreadStarterCache<string>({
@@ -269,7 +278,9 @@ export class ZenviaPlugin extends BaseChannelPlugin {
         `Media send requires content.mediaUrl or content.localPath (type=${content.type})`,
       );
     }
-    const res = await state.client.downloadFile(content.mediaUrl);
+    // Outbound mediaUrl is operator/app-supplied, not an inbound Zenvia webhook URL;
+    // keep HTTPS + public-IP SSRF checks without applying the inbound zenviaMediaHosts list.
+    const res = await state.client.downloadFile(content.mediaUrl, { enforceMediaHosts: false });
     downloadGuard.checkResponse(res, this.logger, { instanceId, channel: 'zenvia' });
     const bytes = await res.arrayBuffer();
     downloadGuard.checkSize(bytes.byteLength, this.logger, { instanceId, channel: 'zenvia' });
@@ -1080,6 +1091,7 @@ function readZenviaConfig(config: InstanceConfig): ZenviaConfig {
   const handoffGroupId = pick('zenviaHandoffGroupId');
   const handoffUserId = pick('zenviaHandoffUserId');
   const handoffRouting = parseHandoffRouting(creds.zenviaHandoffRouting ?? opts.zenviaHandoffRouting);
+  const mediaHosts = parseMediaHosts(creds.zenviaMediaHosts ?? opts.zenviaMediaHosts);
 
   const connectorSlug = pick('zenviaConnectorSlug');
   if (connectorSlug) {
@@ -1094,6 +1106,7 @@ function readZenviaConfig(config: InstanceConfig): ZenviaConfig {
       webhookVerifyToken,
       handoffGroupId,
       handoffRouting,
+      mediaHosts,
     };
   }
 
@@ -1129,6 +1142,7 @@ function readZenviaConfig(config: InstanceConfig): ZenviaConfig {
     handoffGroupId,
     handoffUserId,
     handoffRouting,
+    mediaHosts,
   };
 }
 

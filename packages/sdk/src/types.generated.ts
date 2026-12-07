@@ -1401,7 +1401,7 @@ export interface paths {
         put?: never;
         /**
          * Close a contact
-         * @description Terminal close: logs the close in close_contact_logs, pauses the agent, sets closed (won/lost, or escalated after repeated soft closes) or a closeUntil cooldown (other outcomes, tunable per instance via closeContactConfig), and disarms follow-ups. Channels declaring canCloseContact send a native close with `text`. `text` is optional: without it the contact is classified/closed with no farewell — channels also declaring canCloseContactWithoutText still receive the native close event with empty text; other channels skip the channel send and only apply the side effects.
+         * @description Terminal close: logs the close in close_contact_logs, pauses the agent, sets closed (won/lost, or escalated after repeated soft closes) or a closeUntil cooldown (other outcomes, tunable per instance via closeContactConfig), and disarms follow-ups. With `keepReachable: true` the chat is neither closed nor paused: only closeOutcome and the closeUntil cooldown are written, so the contact can still reach the agent. Channels declaring canCloseContact send a native close with `text`. `text` is optional: without it the contact is classified/closed with no farewell — channels also declaring canCloseContactWithoutText still receive the native close event with empty text; other channels skip the channel send and only apply the side effects. On a channel without canCloseContact, a `lost` close (when `keepReachable` is not true) sends `text` as a plain message, because the paused agent reply is never delivered; if that send fails the close still applies and `messageId` is null. The other outcomes (and `keepReachable: true`) leave the farewell to the agent reply.
          */
         post: operations["sendCloseContact"];
         delete?: never;
@@ -2040,7 +2040,10 @@ export interface paths {
         };
         options?: never;
         head?: never;
-        /** Update a chat */
+        /**
+         * Update a chat
+         * @description `settings` is merged into the stored settings one level deep: keys in the body replace the stored ones (a nested object such as followUpConfig is replaced whole), keys left out are kept, and a key sent as null is stored as null. `settings: null` clears every setting.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -6666,6 +6669,13 @@ export interface components {
                     [key: string]: string;
                 };
             } | null;
+            /**
+             * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+             * @example [
+             *       "zenvia.com"
+             *     ]
+             */
+            zenviaMediaHosts?: string[] | null;
             /** @description Zenvia NLU Agent Connector account slug ({slug} in https://agent.altubots.com/altu-connector/{slug}/{integrationId}). Setting it runs the instance as a live chat behind a Zenvia NLU bot: the Channels API is not used and zenviaApiToken, zenviaSenderId and webhookVerifyToken become optional. Read by the plugin at connect: restart the instance after changing it */
             zenviaConnectorSlug?: string | null;
             /** @description Zenvia NLU live chat integration id ({integrationId} of the connector endpoint). Required in live chat mode. Read by the plugin at connect: restart the instance after changing it */
@@ -6931,6 +6941,13 @@ export interface components {
             zenviaConnectorEnv?: "homol" | "prod" | null;
             /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
             zenviaConnectorReopenExpirationMinutes?: number | null;
+            /**
+             * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+             * @example [
+             *       "zenvia.com"
+             *     ]
+             */
+            zenviaMediaHosts?: string[] | null;
             /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
             webhookVerifyToken?: string | null;
         };
@@ -7027,6 +7044,13 @@ export interface components {
             zenviaConnectorEnv?: "homol" | "prod";
             /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
             zenviaConnectorReopenExpirationMinutes?: number;
+            /**
+             * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+             * @example [
+             *       "zenvia.com"
+             *     ]
+             */
+            zenviaMediaHosts?: string[];
             /** @description Zenvia only. Replaces the stored webhook verify token and is persisted on a successful connect, so it can be rotated; omit it to keep the stored one. Sealed at rest and write-only: never returned. Ignored for other channels */
             webhookVerifyToken?: string;
         };
@@ -7533,6 +7557,8 @@ export interface components {
             closeFields?: {
                 [key: string]: unknown;
             };
+            /** @description Record the close without setting `closed` or `agentPaused` (an already-open, unpaused chat stays reachable; existing `closed` or handoff-paused flags are preserved). `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
+            keepReachable?: boolean;
         };
         Chat: {
             /**
@@ -13668,6 +13694,13 @@ export interface operations {
                     zenviaConnectorEnv?: "homol" | "prod" | null;
                     /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
                     zenviaConnectorReopenExpirationMinutes?: number | null;
+                    /**
+                     * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+                     * @example [
+                     *       "zenvia.com"
+                     *     ]
+                     */
+                    zenviaMediaHosts?: string[] | null;
                     /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
                     webhookVerifyToken?: string | null;
                 };
@@ -14081,6 +14114,13 @@ export interface operations {
                     zenviaConnectorEnv?: "homol" | "prod" | null;
                     /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
                     zenviaConnectorReopenExpirationMinutes?: number | null;
+                    /**
+                     * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+                     * @example [
+                     *       "zenvia.com"
+                     *     ]
+                     */
+                    zenviaMediaHosts?: string[] | null;
                     /** @description Shared secret the webhook of a Gupshup, ASC, ASC Flow or Zenvia instance checks. On Zenvia the subscription sends it as the x-webhook-token header or the token query parameter, and the instance does not connect without it (except in live chat mode, where a JWT authorizes the connector events). Sealed at rest and write-only: never returned. null clears it */
                     webhookVerifyToken?: string | null;
                     agentReplyFilter?: {
@@ -14638,6 +14678,13 @@ export interface operations {
                     zenviaConnectorEnv?: "homol" | "prod";
                     /** @description Live chat mode: minutes a REOPEN_CONVERSATION stays valid (its expirationTime), from 1 to 10080. Setting it lets a send to a contact whose live chat Zenvia NLU closed (inactivity or the contact) reopen it through the HSM template configured on the Zenvia NLU integration, with the text as the template variable message. Unset, such a send is refused. Never applies after a handoff close. Read by the plugin at connect: restart the instance after changing it. null clears it */
                     zenviaConnectorReopenExpirationMinutes?: number;
+                    /**
+                     * @description Hosts the inbound media of the instance may be downloaded from, each covering its subdomains (up to 64). A file URL or redirect outside the list is refused. Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it
+                     * @example [
+                     *       "zenvia.com"
+                     *     ]
+                     */
+                    zenviaMediaHosts?: string[];
                     /** @description Zenvia only. Replaces the stored webhook verify token and is persisted on a successful connect, so it can be rotated; omit it to keep the stored one. Sealed at rest and write-only: never returned. Ignored for other channels */
                     webhookVerifyToken?: string;
                 };
@@ -16807,6 +16854,8 @@ export interface operations {
                     closeFields?: {
                         [key: string]: unknown;
                     };
+                    /** @description Record the close without setting `closed` or `agentPaused` (an already-open, unpaused chat stays reachable; existing `closed` or handoff-paused flags are preserved). `closeOutcome` is written and `closeUntil` is set to now + the outcome cooldown (closeContactConfig), also for won/lost when the instance configures one. Default false. */
+                    keepReachable?: boolean;
                 };
             };
         };
@@ -16819,18 +16868,18 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: {
-                            /** @description Channel message ID (null when no native send happened) */
+                            /** @description Channel message ID (null when nothing was sent) */
                             messageId: string | null;
                             /** @enum {string} */
                             status: "closed";
-                            /** @description Hard terminal close (chat stays closed) */
+                            /** @description Hard terminal close (chat stays closed). Always false with keepReachable */
                             terminal: boolean;
                             /**
                              * Format: date-time
                              * @description Soft-close cooldown end (null when terminal)
                              */
                             closeUntil: string | null;
-                            /** @description Soft close auto-promoted to terminal by repetition */
+                            /** @description Soft close hit the repetition threshold, even when keepReachable keeps the chat open */
                             escalated: boolean;
                             /**
                              * @description Drives terminal/cooldown/escalation logic and BI/audit trail

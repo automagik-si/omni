@@ -39,6 +39,7 @@ import {
   ZENVIA_CONNECTOR_REOPEN_MAX_MINUTES,
   ZENVIA_HANDOFF_SOLUTIONS,
   ZenviaHandoffRoutingSchema,
+  ZenviaMediaHostsSchema,
 } from '../../schemas/openapi/instances';
 import type { Services } from '../../services';
 import { PairingRequestConsumedError, PairingRequestExpiredError } from '../../services/access';
@@ -331,6 +332,11 @@ const createInstanceSchema = z.object({
     .nullable()
     .describe(
       'Minutes a REOPEN_CONVERSATION stays valid; setting it lets a send to a closed live chat reopen it (live chat mode)',
+    ),
+  zenviaMediaHosts: ZenviaMediaHostsSchema.optional()
+    .nullable()
+    .describe(
+      'Hosts the inbound media may be downloaded from, each covering its subdomains (up to 64). Empty or null accepts any host that resolves only to public addresses. Read by the plugin at connect: restart the instance after changing it',
     ),
   ascFlowBaseUrl: z
     .string()
@@ -830,6 +836,7 @@ type InstanceConnectionOptionsInput = {
   zenviaHandoffGroupId?: string | null;
   zenviaHandoffUserId?: string | null;
   zenviaHandoffRouting?: ZenviaHandoffRouting | null;
+  zenviaMediaHosts?: string[] | null;
   zenviaConnectorSlug?: string | null;
   zenviaConnectorIntegrationId?: string | null;
   zenviaConnectorAccessToken?: string | null;
@@ -951,6 +958,7 @@ function applyZenviaConnectionOptions(
     zenviaHandoffGroupId?: string | null;
     zenviaHandoffUserId?: string | null;
     zenviaHandoffRouting?: ZenviaHandoffRouting | null;
+    zenviaMediaHosts?: string[] | null;
     zenviaConnectorSlug?: string | null;
     zenviaConnectorIntegrationId?: string | null;
     zenviaConnectorAccessToken?: string | null;
@@ -968,6 +976,7 @@ function applyZenviaConnectionOptions(
   if (input.zenviaHandoffGroupId) options.zenviaHandoffGroupId = input.zenviaHandoffGroupId;
   if (input.zenviaHandoffUserId) options.zenviaHandoffUserId = input.zenviaHandoffUserId;
   if (input.zenviaHandoffRouting) options.zenviaHandoffRouting = input.zenviaHandoffRouting;
+  if (input.zenviaMediaHosts?.length) options.zenviaMediaHosts = input.zenviaMediaHosts;
   applyZenviaConnectorOptions(options, input);
   if (input.webhookVerifyToken) options.webhookVerifyToken = input.webhookVerifyToken;
 }
@@ -1412,6 +1421,7 @@ instancesRoutes.post('/', zValidator('json', createInstanceSchema), async (c) =>
     zenviaHandoffGroupId: instance.zenviaHandoffGroupId,
     zenviaHandoffUserId: instance.zenviaHandoffUserId,
     zenviaHandoffRouting: instance.zenviaHandoffRouting,
+    zenviaMediaHosts: instance.zenviaMediaHosts,
     zenviaConnectorSlug: instance.zenviaConnectorSlug,
     zenviaConnectorIntegrationId: instance.zenviaConnectorIntegrationId,
     zenviaConnectorAccessToken: instance.zenviaConnectorAccessToken,
@@ -1999,6 +2009,9 @@ const connectInstanceSchema = z.object({
   zenviaHandoffRouting: ZenviaHandoffRoutingSchema.optional().describe(
     'Routes a handoff to a Zenvia group by the value of one handoffFields key (see POST /instances)',
   ),
+  zenviaMediaHosts: ZenviaMediaHostsSchema.optional().describe(
+    'Hosts the inbound media may be downloaded from (see POST /instances). Replaces the stored list and is persisted on a successful connect',
+  ),
   zenviaConnectorSlug: z
     .string()
     .max(128)
@@ -2136,7 +2149,7 @@ function mergeZenviaConnectorFields(
 
 function zenviaConnectPersistFields(
   instance: Parameters<typeof mergeZenviaFields>[0],
-  body: Parameters<typeof mergeZenviaFields>[1] & Pick<ConnectInstanceBody, 'webhookVerifyToken'>,
+  body: Parameters<typeof mergeZenviaFields>[1] & Pick<ConnectInstanceBody, 'webhookVerifyToken' | 'zenviaMediaHosts'>,
 ): Record<string, unknown> {
   const suppliedConnector = Object.fromEntries(
     ZENVIA_CONNECTOR_FIELDS.filter((field) => body[field] !== undefined).map((field) => [field, body[field]]),
@@ -2144,6 +2157,7 @@ function zenviaConnectPersistFields(
   return {
     ...mergeZenviaFields(instance, body),
     ...suppliedConnector,
+    ...(body.zenviaMediaHosts !== undefined ? { zenviaMediaHosts: body.zenviaMediaHosts } : {}),
     ...(body.webhookVerifyToken ? { webhookVerifyToken: body.webhookVerifyToken } : {}),
   };
 }
@@ -2154,6 +2168,25 @@ function connectWebhookVerifyToken(
 ): string | null {
   if (instance.channel !== 'zenvia') return instance.webhookVerifyToken;
   return body.webhookVerifyToken ?? instance.webhookVerifyToken;
+}
+
+function mergeHermesFields(
+  instance: Pick<
+    InstanceRecord,
+    'hermesBaseUrl' | 'hermesUsername' | 'hermesPassword' | 'hermesMediaId' | 'hermesTemplateNamespace'
+  >,
+  body: Pick<
+    ConnectInstanceBody,
+    'hermesBaseUrl' | 'hermesUsername' | 'hermesPassword' | 'hermesMediaId' | 'hermesTemplateNamespace'
+  >,
+) {
+  return {
+    hermesBaseUrl: body.hermesBaseUrl ?? instance.hermesBaseUrl,
+    hermesUsername: body.hermesUsername ?? instance.hermesUsername,
+    hermesPassword: body.hermesPassword ?? instance.hermesPassword,
+    hermesMediaId: body.hermesMediaId ?? instance.hermesMediaId,
+    hermesTemplateNamespace: body.hermesTemplateNamespace ?? instance.hermesTemplateNamespace,
+  };
 }
 
 function buildConnectConnectionOptions(
@@ -2186,16 +2219,13 @@ function buildConnectConnectionOptions(
     twilioStatusCallbackUrl: body.twilioStatusCallbackUrl ?? instance.twilioStatusCallbackUrl,
     twilioWebhookUrl: body.twilioWebhookUrl ?? instance.twilioWebhookUrl,
     twilioValidateSignature: body.twilioValidateSignature ?? instance.twilioValidateSignature,
-    hermesBaseUrl: body.hermesBaseUrl ?? instance.hermesBaseUrl,
-    hermesUsername: body.hermesUsername ?? instance.hermesUsername,
-    hermesPassword: body.hermesPassword ?? instance.hermesPassword,
-    hermesMediaId: body.hermesMediaId ?? instance.hermesMediaId,
-    hermesTemplateNamespace: body.hermesTemplateNamespace ?? instance.hermesTemplateNamespace,
+    ...mergeHermesFields(instance, body),
     ascBaseUrl: body.ascBaseUrl ?? instance.ascBaseUrl,
     ascToken: body.ascToken ?? instance.ascToken,
     ascOriginador: body.ascOriginador ?? instance.ascOriginador,
     ...mergeZenviaFields(instance, body),
     ...mergeZenviaConnectorFields(instance, body),
+    zenviaMediaHosts: body.zenviaMediaHosts ?? instance.zenviaMediaHosts,
     name: instance.name,
     metaAccessToken: instance.metaAccessToken,
     metaPhoneNumberId: instance.metaPhoneNumberId,

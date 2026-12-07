@@ -39,7 +39,7 @@ import { extname, join } from 'node:path';
 
 import { zValidator } from '@hono/zod-validator';
 import { sanitizeOutboundText } from '@omni/channel-sdk';
-import type { ChannelRegistry, OutgoingContent, OutgoingMessage } from '@omni/channel-sdk';
+import type { ChannelPlugin, ChannelRegistry, OutgoingContent, OutgoingMessage, SendResult } from '@omni/channel-sdk';
 import { buildFlowToken } from '@omni/channel-whatsapp-business';
 import {
   ERROR_CODES,
@@ -2321,6 +2321,33 @@ async function computeCloseContactTerminalState(
   return { terminal: false, escalated: false, closeUntil };
 }
 
+function planCloseContactChatState(
+  outcome: CloseContactOutcome,
+  computed: { terminal: boolean; closeUntil: Date | null },
+  keepReachable: boolean,
+  instanceOverrides: { closeContactConfig?: unknown } | null,
+): { terminal: boolean; closeUntil: Date | null; settings: Record<string, unknown> } {
+  if (keepReachable) {
+    const { cooldownMs } = resolveCloseContactConfig(outcome, instanceOverrides);
+    const closeUntil = computed.closeUntil ?? (cooldownMs !== null ? new Date(Date.now() + cooldownMs) : null);
+    return {
+      terminal: false,
+      closeUntil,
+      settings: { closeUntil: closeUntil?.toISOString() ?? null, closeOutcome: outcome },
+    };
+  }
+  return {
+    terminal: computed.terminal,
+    closeUntil: computed.closeUntil,
+    settings: {
+      ...(outcome === 'lost' ? { agentPaused: true } : {}),
+      closed: computed.terminal,
+      closeUntil: computed.closeUntil?.toISOString() ?? null,
+      closeOutcome: outcome,
+    },
+  };
+}
+
 /**
  * Decide what the close-contact route sends to the channel.
  *
@@ -2332,12 +2359,59 @@ async function computeCloseContactTerminalState(
 function planCloseContactSend(
   text: string | undefined,
   capabilities: { canCloseContact?: boolean; canCloseContactWithoutText?: boolean } | undefined,
-): { hasNativeClose: boolean; sendNativeClose: boolean; farewellText: string; withoutFarewell: boolean } {
+  pausesAgent: boolean,
+): {
+  hasNativeClose: boolean;
+  sendNativeClose: boolean;
+  sendFarewellAsText: boolean;
+  farewellText: string;
+  withoutFarewell: boolean;
+} {
   const hasNativeClose = capabilities?.canCloseContact === true;
   const farewellText = text?.trim() ? text : '';
   const withoutFarewell = farewellText === '';
   const sendNativeClose = hasNativeClose && (!withoutFarewell || capabilities?.canCloseContactWithoutText === true);
-  return { hasNativeClose, sendNativeClose, farewellText, withoutFarewell };
+  const sendFarewellAsText = !hasNativeClose && pausesAgent && !withoutFarewell;
+  return { hasNativeClose, sendNativeClose, sendFarewellAsText, farewellText, withoutFarewell };
+}
+
+async function sendCloseFarewellAsText(
+  plugin: Pick<ChannelPlugin, 'sendMessage'>,
+  context: {
+    instanceId: string;
+    channelType: string;
+    to: string;
+    text: string;
+    messageFormatMode?: string | null;
+  },
+): Promise<SendResult | null> {
+  const sanitizedText = sanitizeOutboundText(context.text);
+  if (!sanitizedText) return null;
+  const formatMode =
+    context.messageFormatMode === 'passthrough' || context.messageFormatMode === 'convert'
+      ? context.messageFormatMode
+      : undefined;
+  try {
+    const result = await plugin.sendMessage(context.instanceId, {
+      to: context.to,
+      content: { type: 'text', text: sanitizedText },
+      ...(formatMode ? { metadata: { messageFormatMode: formatMode } } : {}),
+    });
+    if (result.success) return result;
+    log.warn('Close-contact farewell not delivered', {
+      instanceId: context.instanceId,
+      channelType: context.channelType,
+      error: result.error,
+      errorCode: result.errorCode,
+    });
+  } catch (error) {
+    log.warn('Close-contact farewell not delivered', {
+      instanceId: context.instanceId,
+      channelType: context.channelType,
+      error: String(error),
+    });
+  }
+  return null;
 }
 
 /**
@@ -2400,9 +2474,11 @@ messagesRoutes.post('/send/close-contact', zValidator('json', sendCloseContactSc
 
   const resolvedTo = await resolveRecipient(data.to, instance.channel, services);
   const outcome = data.outcome as CloseContactOutcome;
-  const { hasNativeClose, sendNativeClose, farewellText, withoutFarewell } = planCloseContactSend(
+  const pausesAgent = outcome === 'lost' && data.keepReachable !== true;
+  const { hasNativeClose, sendNativeClose, sendFarewellAsText, farewellText, withoutFarewell } = planCloseContactSend(
     data.text,
     plugin.capabilities,
+    pausesAgent,
   );
 
   // ── 1. Native channel send (Gupshup CLOSING msg_type) ────────────────────
@@ -2423,6 +2499,14 @@ messagesRoutes.post('/send/close-contact', zValidator('json', sendCloseContactSc
       channelType: instance.channel,
       instanceId: data.instanceId,
       operation: 'send close-contact',
+    });
+  } else if (sendFarewellAsText) {
+    channelSendResult = await sendCloseFarewellAsText(plugin, {
+      instanceId: data.instanceId,
+      channelType: instance.channel,
+      to: resolvedTo,
+      text: farewellText,
+      messageFormatMode: instance.messageFormatMode,
     });
   }
 
@@ -2447,18 +2531,19 @@ messagesRoutes.post('/send/close-contact', zValidator('json', sendCloseContactSc
         channelCloseSupported: hasNativeClose,
         channelCloseSent: sendNativeClose,
         withoutFarewell,
+        farewellSentAsText: sendFarewellAsText && channelSendResult !== null,
       },
     })
     .returning();
 
   // ── 3. Compute terminal state from outcome + recent history ──────────────
-  const { terminal, escalated, closeUntil } = await computeCloseContactTerminalState(
-    db,
-    data.chatId,
-    outcome,
-    auditRow?.id ?? null,
-    instance,
-  );
+  const computed = await computeCloseContactTerminalState(db, data.chatId, outcome, auditRow?.id ?? null, instance);
+  const { escalated } = computed;
+  const {
+    terminal,
+    closeUntil,
+    settings: closeSettings,
+  } = planCloseContactChatState(outcome, computed, data.keepReachable === true, instance);
 
   // ── 4. Update chat settings — emits chat.closed via chats service ────────
   //
@@ -2479,20 +2564,10 @@ messagesRoutes.post('/send/close-contact', zValidator('json', sendCloseContactSc
   //
   // The dispatcher's close-contact gate honours `closed === true` (hard
   // terminal) for skip and treats a pure soft cooldown as pass.
-  const shouldPauseAgent = outcome === 'lost';
   const closedAt = new Date();
-  // Merge into existing settings — replacing the whole JSONB column here would
-  // drop unrelated keys such as followUpConfig.
-  const closeChat = await services.chats.getById(data.chatId);
-  await services.chats.update(data.chatId, {
-    settings: {
-      ...((closeChat?.settings as Record<string, unknown>) ?? {}),
-      ...(shouldPauseAgent ? { agentPaused: true } : {}),
-      closed: terminal,
-      closeUntil: closeUntil?.toISOString() ?? null,
-      closeOutcome: outcome,
-    } as Record<string, unknown>,
-  });
+  // Atomically merge into existing settings — reading then writing here would
+  // race with concurrent settings updates (e.g., followUpConfig, closeUntil).
+  await services.chats.update(data.chatId, { settings: closeSettings }, { mergeSettings: true });
 
   // ── 5. Disarm inline (idempotent with the chat.closed → follow-up-hooks chain) ──
   await services.followUpLifecycle.disarm({
