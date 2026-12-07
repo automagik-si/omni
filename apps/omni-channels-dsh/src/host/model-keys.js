@@ -24,7 +24,7 @@ const LastRefusal = z.strictObject({
   targetId: TargetId,
 })
 const Entry = z.discriminatedUnion('mode', [
-  z.strictObject({ mode: z.literal('direct'), at: Timestamp.nullable() }),
+  z.strictObject({ mode: z.literal('direct'), targetId: TargetId.optional(), at: Timestamp.nullable() }),
   z.strictObject({
     mode: z.literal('vault'), name: NAME, targetId: TargetId, at: Timestamp,
     delivered: z.discriminatedUnion('kind', [
@@ -38,6 +38,8 @@ const Record = z.strictObject({ version: z.literal(1), keys: z.partialRecord(KEY
 const PROCESS_KEY = randomBytes(32)
 const POLL_MS = 5000
 const GRACE_MS = 30_000
+const RETRY_BASE_MS = GRACE_MS
+const RETRY_MAX_MS = 15 * 60_000
 
 export const LOCAL_ONLY = 'Automagik only hands keys to an Omni on this computer.'
 export const SECRET_REQUIRED = 'Omni does not keep this setting as a secret, so nothing was sent.'
@@ -80,6 +82,7 @@ export function install(rt) {
   const file = join(rt.home, 'omni-model-keys.json')
   const seen = new Map()
   const notUsableSince = new Map()
+  const retryAfter = new Map()
   let tail = Promise.resolve()
   let timer
   let ticking = false
@@ -191,7 +194,10 @@ export function install(rt) {
     if (record === null) return { key, status: 'record-damaged' }
     const entry = record.keys[key]
     if (!entry) return { key, status: 'untouched' }
-    if (entry.mode === 'direct') return { key, status: entry.at === null ? 'unconfirmed' : 'direct', at: entry.at }
+    if (entry.mode === 'direct') {
+      if (entry.targetId !== undefined && entry.targetId !== targetId) return { key, status: 'link-changed' }
+      return { key, status: entry.at === null ? 'unconfirmed' : 'direct', at: entry.at }
+    }
     const { name, at } = entry
     if (entry.targetId !== targetId) return { key, name, status: 'link-changed' }
     if (entry.delivered.kind === 'clear') return { key, name, status: 'cleared' }
@@ -215,6 +221,11 @@ export function install(rt) {
     } catch (error) {
       issue = error instanceof ModelKeyRefusal ? error.message : DID_NOT_CONFIRM
     }
+    if (!readOnly && !issue && targetId !== null) {
+      for (const [key, retry] of retryAfter) {
+        if (retry.code === 'scope' && retry.targetId === targetId) retryAfter.delete(key)
+      }
+    }
     const record = readRecord()
     return {
       revision: readOnly || issue || targetId === null ? null : revisionOf(targetId),
@@ -234,12 +245,6 @@ export function install(rt) {
     await ready
     try {
       if (disposed) throw refused(DID_NOT_CONFIRM)
-      const record = readRecord() ?? emptyRecord()
-      if (direct) {
-        await store(record, key, { mode: 'direct', at: null })
-        seen.delete(key)
-        notUsableSince.delete(key)
-      }
       requireWritable()
       const target = await rt.omniTarget()
       requireLocal(target)
@@ -247,9 +252,16 @@ export function install(rt) {
       const targetId = await rt.omniTargetId(target)
       if (revision !== revisionOf(targetId)) throw refused(LINK_CHANGED)
       await requireSecret(target, key)
+      const record = readRecord() ?? emptyRecord()
       if (direct) {
+        if (targetId !== await rt.omniTargetId()) throw refused(LINK_CHANGED)
+        requireWritable()
+        await store(record, key, { mode: 'direct', targetId, at: null })
+        seen.delete(key)
+        notUsableSince.delete(key)
+        retryAfter.delete(key)
         await putKey(target, targetId, key, parsed.data.value)
-        await store(record, key, { mode: 'direct', at: Date.now() })
+        await store(record, key, { mode: 'direct', targetId, at: Date.now() })
       } else {
         const name = parsed.data.vaultName
         const vault = vaultValue(rt, name)
@@ -260,6 +272,7 @@ export function install(rt) {
         })
         seen.set(key, hmac(vault.value))
         notUsableSince.delete(key)
+        retryAfter.delete(key)
       }
       return { saved: true }
     } catch (error) {
@@ -276,6 +289,7 @@ export function install(rt) {
     const targetId = await rt.omniTargetId(target)
     if (targetId !== entry.targetId) {
       notUsableSince.delete(key)
+      retryAfter.delete(key)
       return
     }
     requireLocal(target)
@@ -301,24 +315,33 @@ export function install(rt) {
         // After restart the persisted timestamp is the baseline. Seed the in-memory
         // comparison so changes that share a timestamp are visible on later ticks.
         seen.set(key, digest)
+        retryAfter.delete(key)
         return
       }
       delivered = { kind: 'value', vaultUpdatedAt: vault.updatedAt }
     }
     const { vaultUpdatedAt } = delivered
     const last = entry.lastRefusal
-    if (last?.vaultUpdatedAt === vaultUpdatedAt && last.targetId === targetId) return
+    const sameRefusal = last?.vaultUpdatedAt === vaultUpdatedAt && last.targetId === targetId
+    const retry = retryAfter.get(key)
+    if (sameRefusal && retry !== undefined && Date.now() < retry.at) return
     try {
       await requireScope(target)
       await requireSecret(target, key)
       await putKey(target, targetId, key, value)
     } catch (error) {
       if (error.refusal === 'scope' || error.refusal === 'secret') {
-        await store(record, key, { ...entry, lastRefusal: { code: error.refusal, vaultUpdatedAt, targetId } })
+        const sameCode = sameRefusal && last.code === error.refusal
+        const delay = sameCode && retry !== undefined ? Math.min(retry.delay * 2, RETRY_MAX_MS) : RETRY_BASE_MS
+        retryAfter.set(key, { code: error.refusal, targetId, at: Date.now() + delay, delay })
+        if (!sameCode) {
+          await store(record, key, { ...entry, lastRefusal: { code: error.refusal, vaultUpdatedAt, targetId } })
+        }
       }
       return
     }
     await store(record, key, { mode: 'vault', name: entry.name, targetId, delivered, at: Date.now() })
+    retryAfter.delete(key)
     if (digest === undefined) seen.delete(key)
     else seen.set(key, digest)
   }

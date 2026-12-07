@@ -10,7 +10,7 @@ const first = tree => all(tree, 'oc-mk-row')[0]
 const field = tree => ofType(first(tree), 'input')[0]
 const button = (tree, label) => ofType(first(tree), 'button').find(node => text(node) === label)
 
-async function page(t, { preview = false, viewer, readIssue, status = {}, saveIssue, translate, answer = view => view } = {}) {
+async function page(t, { preview = false, viewer, readIssue, status = {}, saveIssue, translate, answer = view => view, timers = {} } = {}) {
   const calls = []
   let reads = 0
   const view = { revision: 'fixture-revision', readOnly: null, issue: null, vaultSupported: true,
@@ -38,7 +38,7 @@ async function page(t, { preview = false, viewer, readIssue, status = {}, saveIs
   ], {
     team: { omni: { ...omni, call, t: tWord } },
     globals: { __AUTOMAGIK_VIEW__: viewer, URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval,
-      document: { body: { dataset: {} }, addEventListener() {}, removeEventListener() {} } },
+      document: { body: { dataset: {} }, addEventListener() {}, removeEventListener() {} }, ...timers },
   })
   if (!preview) ui.omniStore.set(state => ({ ...state, preview: false, source: { kind: 'live' }, channels: [], chats: [] }))
   const rendered = mount(() => react.createElement(ui.ChannelsPage, { actions: { selectPanel() {} } }), { refs: true })
@@ -251,4 +251,42 @@ test('a refused Vault name clears the field and gives the translated reason', as
   assert.equal(input.value, '')
   assert.ok(text(run.draw()).includes('没有名为 MISSING_KEY 的可用保险库密钥。'))
   assert.equal(run.calls.filter(call => call === 'omni-model-keys').length, 2)
+})
+
+test('the panel refreshes row status while Channels stays open and stops on unmount', async (t) => {
+  const scheduled = []
+  const cleared = []
+  let nextId = 1
+  const timers = {
+    setTimeout: (run, ms) => {
+      const id = nextId++
+      scheduled.push({ id, run, ms })
+      return id
+    },
+    clearTimeout: id => { cleared.push(id) },
+  }
+  const baseRows = KEYS.slice(1).map(key => ({ key, status: 'untouched' }))
+  const run = await page(t, {
+    timers,
+    answer: (view, read) => ({
+      ...view,
+      rows: [
+        read === 1
+          ? { key: KEYS[0], name: 'MY_VOICE_KEY', at: Date.now(), status: 'vault' }
+          : { key: KEYS[0], name: 'MY_VOICE_KEY', status: 'cleared' },
+        ...baseRows,
+      ],
+    }),
+  })
+  assert.equal(all(first(run.draw()), 'oc-mk-pill')[0].props['data-status'], 'vault')
+  assert.equal(scheduled.length, 1)
+  assert.equal(scheduled[0].ms, 15_000)
+  await scheduled[0].run()
+  await settle()
+  const row = first(run.draw())
+  assert.equal(all(row, 'oc-mk-pill')[0].props['data-status'], 'cleared')
+  assert.deepEqual(all(row, 'oc-mk-note').map(text), ['Vault key MY_VOICE_KEY is unavailable.'])
+  assert.equal(scheduled.length, 2)
+  run.unmount()
+  assert.ok(cleared.includes(scheduled[1].id))
 })

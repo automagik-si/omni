@@ -1028,7 +1028,7 @@ body[data-ds-dark-theme] .oc-tick[data-status=failed]{color:color-mix(in srgb,va
 .oc-mk-editor .oc-seg-opt:disabled{opacity:.6;cursor:default}
 .oc-mk-editor .oc-field input:disabled{background:var(--bt-hover)}
 .oc-mk-editor .oc-field input[aria-invalid=true]{border-color:var(--bt-danger)}
-@container oc-mk (max-width:650px){.oc-mk-top{grid-template-columns:minmax(0,1fr) auto 75px;gap:8px}}
+@container oc-mk (max-width:650px){.oc-mk-top{grid-template-columns:minmax(0,1fr) minmax(0,218px) 75px;gap:8px}}
 @container oc-mk (max-width:520px){.oc-mk-head{flex-wrap:wrap;gap:5px}.oc-mk-head .oc-help{max-width:100%}.oc-mk-top{grid-template-columns:minmax(0,1fr) 75px}.oc-mk-who{grid-column:1/-1}}
 .oc-pane-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%}
 .oc-ext{font-size:12.5px;font-weight:500;white-space:nowrap;text-underline-offset:3px}

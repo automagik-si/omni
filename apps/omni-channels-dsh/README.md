@@ -550,6 +550,10 @@ every five seconds and sends changes. If a Vault key stays unavailable for 30 se
 the host clears Omni’s copy once and sends the value again when it becomes available.
 Omni can fall back to its environment variable after a clear.
 
+Omni’s media processor reads saved OpenAI, Groq and Gemini keys only when Omni starts,
+and batch jobs cache them after first use. Restart Omni after saving or rotating one of
+these keys so those consumers pick up the new value.
+
 A different Omni link requires another Save. A restored Omni with the same URL and
 link key has the same identity. Following a key requires a running host that can reach
 the saved link. Omni controls its own logs and provider addresses. If a setting is

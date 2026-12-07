@@ -18,7 +18,7 @@ function host(t) {
   const calls = []
   const endpoints = new Map()
   const cleanups = []
-  const data = { target: { ...TARGET }, updatedAt: 1, value: VALUE, locked: false, scopes: ['settings:write'], secret: true }
+  const data = { target: { ...TARGET }, updatedAt: 1, value: VALUE, locked: false, scopes: ['settings:write'], secret: true, available: true }
   let poll
   let timers = 0
   let stopped = false
@@ -44,7 +44,7 @@ function host(t) {
     omniTarget: async () => data.target,
     omniTargetId: async (target = data.target) => targetId(target),
     secretSourcesPresent: () => true,
-    capabilitySecretAvailable: name => name === NAME,
+    capabilitySecretAvailable: name => data.available && name === NAME,
     secretsView: () => [{ name: NAME, updatedAt: data.updatedAt }],
     secretValue: () => data.value,
     omniRequest: async (method, path, options) => {
@@ -122,7 +122,7 @@ test('queued saves commit in order through a private record and consume no PUT r
   const second = run.save.run({ key: KEY, revision, vaultName: NAME })
   const results = Promise.all([first, second])
   try {
-    assert.deepEqual(run.record(), { version: 1, keys: { [KEY]: { mode: 'direct', at: null } } })
+    assert.deepEqual(run.record(), { version: 1, keys: { [KEY]: { mode: 'direct', targetId: targetId(TARGET), at: null } } })
     assert.equal(statSync(run.file).mode & 0o777, 0o600)
     assert.deepEqual(readdirSync(run.home), ['omni-model-keys.json'])
     assert.equal(puts, 1)
@@ -199,4 +199,76 @@ test('the preflight cannot authorize a later target or a host that became read-o
   run.data.duringPreflight = () => { run.data.locked = true }
   await assert.rejects(run.saveWith({ value: VALUE }), { message: 'This host is read-only.' })
   assert.equal(run.calls.filter(([method]) => method === 'PUT').length, 0)
+})
+
+test('a direct save that fails preflight keeps the Vault registration and an unconfirmed PUT blocks replay', async (t) => {
+  const run = host(t)
+  const { revision } = await run.read.run()
+  await run.save.run({ key: KEY, revision, vaultName: NAME })
+  const before = run.record()
+  await assert.rejects(run.save.run({ key: KEY, revision: 'stale', value: VALUE }), { message: LINK_CHANGED })
+  run.data.scopes = []
+  await assert.rejects(run.save.run({ key: KEY, revision, value: VALUE }), { message: SCOPE_REQUIRED })
+  run.data.scopes = ['settings:write']
+  run.data.secret = false
+  await assert.rejects(run.save.run({ key: KEY, revision, value: VALUE }), { message: SECRET_REQUIRED })
+  run.data.secret = true
+  assert.deepEqual(run.record(), before)
+  assert.equal(run.stopped(), false)
+  run.data.updatedAt = 2
+  await run.poll()
+  assert.equal(run.record().keys[KEY].delivered.vaultUpdatedAt, 2)
+  run.data.put = async () => new Response(null, { status: 500 })
+  await assert.rejects(run.save.run({ key: KEY, revision, value: VALUE }), { code: 'bot/refused' })
+  assert.deepEqual(run.record().keys[KEY], { mode: 'direct', targetId: targetId(TARGET), at: null })
+  assert.equal(run.stopped(), true)
+})
+
+test('a refused Vault delivery or clear is retried with bounded backoff when scope returns', async (t) => {
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  const run = host(t)
+  await run.saveWith({ vaultName: NAME })
+  run.data.updatedAt = 2
+  run.data.scopes = []
+  run.calls.length = 0
+  await run.poll()
+  assert.deepEqual(run.record().keys[KEY].lastRefusal, { code: 'scope', vaultUpdatedAt: 2, targetId: targetId(TARGET) })
+  await run.poll()
+  assert.deepEqual(run.calls, [['POST', '/auth/validate']])
+  now += 30_000
+  await run.poll()
+  assert.equal(run.calls.length, 2)
+  run.data.scopes = ['settings:write']
+  now += 30_000
+  await run.poll()
+  assert.equal(run.calls.length, 2)
+  now += 30_000
+  await run.poll()
+  assert.equal(run.record().keys[KEY].lastRefusal, undefined)
+  assert.equal(run.record().keys[KEY].delivered.vaultUpdatedAt, 2)
+  run.data.available = false
+  run.data.scopes = []
+  await run.poll()
+  now += 30_000
+  run.calls.length = 0
+  await run.poll()
+  assert.deepEqual(run.record().keys[KEY].lastRefusal, { code: 'scope', vaultUpdatedAt: null, targetId: targetId(TARGET) })
+  await run.poll()
+  assert.deepEqual(run.calls, [['POST', '/auth/validate']])
+  run.data.scopes = ['settings:write']
+  now += 30_000
+  await run.poll()
+  assert.equal(run.record().keys[KEY].lastRefusal, undefined)
+  assert.deepEqual(run.record().keys[KEY].delivered, { kind: 'clear', vaultUpdatedAt: null })
+})
+
+test('a direct save reports link-changed after linking a different Omni', async (t) => {
+  const run = host(t)
+  await run.saveWith({ value: VALUE })
+  assert.equal((await run.read.run()).rows[0].status, 'direct')
+  run.data.target = { ...TARGET, key: 'SYNTH-OTHER-LINK' }
+  assert.equal((await run.read.run()).rows[0].status, 'link-changed')
+  run.data.target = { ...TARGET }
+  assert.equal((await run.read.run()).rows[0].status, 'direct')
 })

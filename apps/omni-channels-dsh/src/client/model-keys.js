@@ -1,5 +1,6 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { call, hostText, icons, relativeShort, t } from './core.js'
+import { POLL_MS } from './omni-store.js'
 import { rich } from './omni-update.js'
 
 const { ChevronRightIcon } = icons
@@ -190,8 +191,19 @@ function OwnerModelKeys() {
   }
   useEffect(() => {
     active.current = true
-    void refresh()
-    return () => { active.current = false }
+    let timer = 0
+    const schedule = () => {
+      if (active.current) timer = setTimeout(tick, POLL_MS)
+    }
+    const tick = async () => {
+      if (typeof document === 'undefined' || !document.hidden) await refresh()
+      schedule()
+    }
+    void refresh().then(schedule)
+    return () => {
+      active.current = false
+      clearTimeout(timer)
+    }
   }, [])
 
   if (!view) return null
