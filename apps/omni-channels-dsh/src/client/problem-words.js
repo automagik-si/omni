@@ -40,6 +40,7 @@ export function threadReason(thread) {
 const CHANNEL_PROBLEMS = Object.freeze({
   not_connected: 'Omni does not report this channel as connected.',
   token_revoked: 'The bot token was revoked in BotFather. Paste a new token to reconnect.',
+  slack_tokens_revoked: 'Slack revoked this app’s access. Paste new tokens to reconnect.',
 })
 export function channelProblem(channel) {
   if (channel.problem) console.warn('Channel needs attention:', channel.problem)

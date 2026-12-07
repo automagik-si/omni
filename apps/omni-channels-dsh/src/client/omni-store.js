@@ -1,4 +1,5 @@
 import { createSource, t } from './core.js'
+import { slackTokenRepairProblem } from './slack-token-connect.js'
 
 // The Omni channels state the sidebar's Chats section and the two main panels share:
 // connected channels with their health, their chats, and each chat's messages. This is
@@ -238,6 +239,20 @@ export function omniActions(select, call) {
         patchChannel(channelId, { status: 'connecting', problem: undefined })
         setTimeout(() => patchChannel(channelId, { status: 'connected', health: { ...channelOf(omniStore.getSnapshot(), channelId)?.health, lastEventAt: Date.now() } }), 1600)
       }, token)
+    },
+    async fixSlackTokens(channelId, botToken, appToken) {
+      const before = omniStore.getSnapshot()
+      const channel = channelOf(before, channelId)
+      if (before.preview || !call || !canWrite(before) || before.page.view !== 'channel' || before.page.channelId !== channelId
+        || !channel || channel.busy || deleting.has(channelId)) return
+      patchChannel(channelId, { busy: 'token', actionError: undefined })
+      try {
+        await call('omni-slack-token-repair', { id: channelId, botToken, ...(appToken ? { appToken } : {}) })
+        await refreshLive(call)
+        patchChannel(channelId, { busy: undefined })
+      } catch (error) {
+        patchChannel(channelId, { busy: undefined, actionError: slackTokenRepairProblem(error) })
+      }
     },
     // The preview's connect flow ends with a new sample channel; a live one with the channel
     // omni just connected (`id`), shown once the overview has it.

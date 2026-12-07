@@ -87,6 +87,10 @@ const SendPayload = z.object({ chatId: id, text: z.string().min(1).max(4000).ref
 const SlackStartPayload = z.strictObject({ mode: z.enum(['bot', 'user']) })
 const SlackNonce = z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)
 const SlackResultPayload = z.strictObject({ nonce: SlackNonce })
+const SlackBotToken = z.string().trim().max(4096).regex(/^xoxb-[A-Za-z0-9-]+$/)
+const SlackAppToken = z.string().trim().max(4096).regex(/^xapp-[A-Za-z0-9-]+$/)
+const SlackTokenConnect = z.strictObject({ botToken: SlackBotToken, appToken: SlackAppToken })
+const SlackTokenRepair = z.strictObject({ id, botToken: SlackBotToken, appToken: SlackAppToken.optional() })
 const metaId = z.string().trim().regex(/^\d{5,25}$/)
 const WabPayload = z.object({
   name: z.string().trim().min(1).max(80),
@@ -115,6 +119,9 @@ export const KAPSO_OUTDATED = 'This Omni can\'t connect through Kapso yet. Updat
 
 const Deleted = z.object({ success: z.literal(true) })
 const Instance = z.object({ data: z.object({ id, name: z.string(), channel: z.string() }).passthrough() })
+const SlackTokenInstance = z.object({ data: Instance.shape.data.pick({ id: true, channel: true }).extend({
+  slackConnectionMethod: z.string().nullable(), slackAuthMode: z.string().nullable(),
+}) })
 const Status = z.object({ data: z.object({ state: z.string().max(40), isConnected: z.boolean().optional(), message: z.string().max(500).nullish(), profileName: z.string().max(200).nullish(), ownerIdentifier: z.string().max(200).nullish() }).passthrough() })
 const Qr = z.object({ data: z.object({ qr: z.string().max(2048).nullable(), expiresAt: z.string().max(64).nullable() }).passthrough() })
 const PhoneCode = z.object({ data: z.object({ code: z.string().min(4).max(16), expiresIn: z.number().optional() }).passthrough() })
@@ -185,6 +192,35 @@ const SLACK_OAUTH_ERRORS = new Map([
   ['SLACK_CONNECT_FAILED', 'Omni could not connect the Slack channel. Check Channels for the saved channel.'],
   ['SLACK_OAUTH_ERROR', 'Slack reported a sign-in error. Try again.'],
 ])
+const SLACK_BOT_TOKEN_ERROR = 'Paste a bot token that starts with xoxb-.'
+const SLACK_TOKENS_REFUSED = 'Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.'
+const SLACK_TOKENS_IN_USE = 'This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.'
+const SLACK_TOKENS_FAILED = 'Could not connect Slack. Check the tokens and try again.'
+const SLACK_TOKENS_UNSURE = SLACK_OAUTH_ERRORS.get('SLACK_CONNECT_FAILED')
+const SLACK_TOKENS_BUSY = 'Slack is already being connected. Try again in a moment.'
+const SLACK_TOKENS_INSECURE = 'Send Slack tokens only to an Omni on this computer or over HTTPS.'
+const SLACK_REPAIR_FAILED = 'Could not reconnect. Check both tokens and try again.'
+const SLACK_RECEIPT_BYTES = 4096
+const SLACK_INSTANCE_BYTES = 1024 * 1024
+
+async function slackJson(response, max = SLACK_RECEIPT_BYTES) {
+  try {
+    const bytes = await readBounded(response, max)
+    return bytes?.length ? JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) : null
+  } catch {
+    return null
+  }
+}
+
+function parseSlackTokens(schema, body, fallback) {
+  const input = schema.safeParse(body)
+  if (input.success) return input.data
+  const field = input.error.issues[0]?.path[0]
+  throw invalid(field === 'botToken' ? SLACK_BOT_TOKEN_ERROR : field === 'appToken' ? SLACK_FIELD_ERRORS.appToken : fallback)
+}
+
+const slackForbidden = status => status === 401 || status === 403
+
 const WebhookSetup = z.object({ data: z.object({
   callbackUrl: z.string().url().nullable(), verifyToken: z.string().max(8192).nullable(),
   appSecretConfigured: z.boolean(), state: z.enum(['ready', 'public_url_missing', 'public_url_invalid', 'verify_token_missing']),
@@ -372,6 +408,7 @@ export function install(rt) {
   const slackFlows = new Map()
   const setupKey = randomBytes(32)
   const slackSaves = new Set()
+  const slackTokenWrites = new Set()
   let confirmedOrigin = null
   const flowFor = (nonce) => {
     const entry = slackFlows.get(nonce)
@@ -607,6 +644,96 @@ export function install(rt) {
   }
 
 
+  async function withSlackTokenTarget(fallback, run) {
+    if (rt.readOnly?.() !== undefined) throw refused(FORBIDDEN_CHANGE)
+    const target = await slackTarget(fallback)
+    if (!secureSlackTarget(target)) throw refused(SLACK_TOKENS_INSECURE)
+    const targetId = await rt.omniTargetId(target).catch(() => null)
+    if (!targetId) throw refused(fallback)
+    if (slackTokenWrites.has(targetId)) throw refused(SLACK_TOKENS_BUSY)
+    slackTokenWrites.add(targetId)
+    try {
+      return await run(target, targetId)
+    } finally {
+      slackTokenWrites.delete(targetId)
+    }
+  }
+
+  async function slackTokenRequest(target, method, path, options = {}) {
+    try {
+      return await rt.omniRequest(method, path, { ...target, ...options, redirect: 'manual' })
+    } catch {
+      return null
+    }
+  }
+
+  async function connectSlackTokens(target, targetId, channelId, { botToken, appToken }, fallback) {
+    if (targetId !== await currentSlackTargetId()) return fallback
+    if (rt.readOnly?.() !== undefined) return FORBIDDEN_CHANGE
+    const response = await slackTokenRequest(target, 'POST', `/instances/${channelId}/connect`, {
+      body: { token: botToken, ...(appToken ? { slackAppToken: appToken } : {}) },
+      signal: AbortSignal.timeout(45_000),
+    })
+    if (response?.ok) {
+      void response?.body?.cancel().catch(() => {})
+      return null
+    }
+    if (!response) return fallback
+    const { status } = response
+    if (slackForbidden(status)) return FORBIDDEN_CHANGE
+    const code = (await slackJson(response))?.error?.code
+    if (status === 409 && code === 'SLACK_APP_TOKEN_IN_USE') return SLACK_TOKENS_IN_USE
+    if (fallback === SLACK_TOKENS_FAILED && ((status === 500 && code === 'CONNECTION_FAILED') || (status === 400 && code === 'INVALID_TOKEN'))) {
+      return SLACK_TOKENS_REFUSED
+    }
+    return fallback
+  }
+
+  async function slackTokenConnect(body) {
+    const input = parseSlackTokens(SlackTokenConnect, body, SLACK_TOKENS_FAILED)
+    return withSlackTokenTarget(SLACK_TOKENS_FAILED, async (target, targetId) => {
+      for (let attempt = 1; attempt <= 20; attempt++) {
+        const name = attempt === 1 ? 'Slack' : `Slack ${attempt}`
+        const response = await slackTokenRequest(target, 'POST', '/instances', { body: { name, channel: 'slack' } })
+        if (!response || response.status === 502 || response.status === 504) throw refused(SLACK_TOKENS_UNSURE)
+        if (slackForbidden(response.status)) throw refused(FORBIDDEN_CHANGE)
+        if (!response.ok) {
+          if (response.status === 409 && (await slackJson(response))?.error?.code === 'CONFLICT') continue
+          throw refused(SLACK_TOKENS_FAILED)
+        }
+        const created = Instance.safeParse(await slackJson(response, SLACK_INSTANCE_BYTES))
+        if (response.status !== 201 || !created.success || created.data.data.channel !== 'slack' || created.data.data.name !== name) {
+          throw refused(SLACK_TOKENS_UNSURE)
+        }
+        const { id: channelId } = created.data.data
+        const failure = await connectSlackTokens(target, targetId, channelId, input, SLACK_TOKENS_FAILED)
+        if (failure === null) return { id: channelId, type: 'slack', name }
+        const deleted = await slackTokenRequest(target, 'DELETE', `/instances/${channelId}`)
+        const confirmed = deleted?.ok && Deleted.safeParse(await slackJson(deleted)).success
+        throw refused(confirmed ? failure : SLACK_TOKENS_UNSURE)
+      }
+      throw refused(SLACK_TOKENS_FAILED)
+    })
+  }
+
+  async function slackTokenRepair(body) {
+    const input = parseSlackTokens(SlackTokenRepair, body, SLACK_REPAIR_FAILED)
+    return withSlackTokenTarget(SLACK_REPAIR_FAILED, async (target, targetId) => {
+      const response = await slackTokenRequest(target, 'GET', `/instances/${input.id}`)
+      if (slackForbidden(response?.status)) throw refused(FORBIDDEN_CHANGE)
+      if (!response?.ok) throw refused(SLACK_REPAIR_FAILED)
+      const checked = SlackTokenInstance.safeParse(await slackJson(response, SLACK_INSTANCE_BYTES))
+      if (!checked.success || checked.data.data.id !== input.id) throw refused(SLACK_REPAIR_FAILED)
+      const instance = checked.data.data
+      if (instance.channel !== 'slack' || instance.slackConnectionMethod === 'oauth' || instance.slackAuthMode === 'user') {
+        throw invalid(SLACK_REPAIR_FAILED)
+      }
+      const failure = await connectSlackTokens(target, targetId, input.id, input, SLACK_REPAIR_FAILED)
+      if (failure !== null) throw refused(failure)
+      return { ok: true }
+    })
+  }
+
   // WhatsApp Business with the details from Meta's WhatsApp Manager: the channel is created
   // and connected here in one go, and removed again when Meta refuses the details.
   async function wabConnect(body) {
@@ -783,7 +910,8 @@ export function install(rt) {
 
   const ENDPOINTS = {
     'omni-channel-create': create, 'omni-channel-phone-code': phoneCode, 'omni-channel-cancel': cancel, 'omni-channel-act': act, 'omni-send': send,
-    'omni-slack-app-save': slackAppSave, 'omni-slack-app-reset': slackAppReset, 'omni-slack-start': slackStart, 'omni-slack-result': slackResult, 'omni-wab-connect': wabConnect,
+    'omni-slack-app-save': slackAppSave, 'omni-slack-app-reset': slackAppReset, 'omni-slack-start': slackStart, 'omni-slack-result': slackResult,
+    'omni-slack-token-connect': slackTokenConnect, 'omni-slack-token-repair': slackTokenRepair, 'omni-wab-connect': wabConnect,
     'omni-channel-settings-save': saveSettings, 'omni-wab-repair': wabRepair,
     'omni-kapso-key': kapsoKey, 'omni-kapso-setup-link': kapsoSetupLink, 'omni-kapso-connect': kapsoConnect, 'omni-kapso-test': kapsoTest,
     // Secret retrieval requires the team's writable-host gate as well as API authorization.

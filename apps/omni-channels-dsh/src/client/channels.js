@@ -7,6 +7,7 @@ import { UpdateBar } from './omni-update.js'
 import { AddGrid, LiveConnectFlow } from './channel-connect-live.js'
 import { ORDER } from './channel-add.js'
 import { ChannelSettings } from './channel-settings.js'
+import { SlackTokenFix } from './slack-token-connect.js'
 import {
   CHANNEL_TYPES, CHANNELS_PANEL, STATUS, canSend, canWrite, channelOf, chatOf, healthSummary, omniActions, omniStore, startLive, typeOf, unreadOf, visibleChats,
 } from './omni-store.js'
@@ -495,11 +496,12 @@ function ChannelDetail({ channel, state, omni }) {
         h('span', { className: 'oc-callout-text' },
           h('strong', null, channel.status === 'connecting' ? t('Reconnecting…') : t('This channel stopped working')),
           h('span', null, channel.status === 'connecting' ? t('Omni is bringing {name} back. Messages sent meanwhile are delivered after.', { name: channel.name }) : channelProblem(channel))),
-        writable && channel.status === 'attention' && type.pairing !== 'token' ? h('button', { type: 'button', className: 'oc-primary', disabled: Boolean(channel.busy), onClick: () => omni.reconnect(channel.id) }, channel.busy === 'reconnect' ? t('Reconnecting…') : t('Reconnect')) : null,
+        writable && channel.status === 'attention' && type.pairing !== 'token' && channel.problemCode !== 'slack_tokens_revoked' ? h('button', { type: 'button', className: 'oc-primary', disabled: Boolean(channel.busy), onClick: () => omni.reconnect(channel.id) }, channel.busy === 'reconnect' ? t('Reconnecting…') : t('Reconnect')) : null,
         channel.status === 'connecting' || channel.busy ? h('span', { className: 'oc-spinner', 'aria-hidden': true }) : null)
       : null,
     channel.actionError ? h('p', { className: 'oc-problem', role: 'alert' }, channel.actionError) : null,
     writable && channel.status === 'attention' && type.pairing === 'token' ? h(TokenFix, { channel, type, omni }) : null,
+    writable && channel.status === 'attention' && channel.tokenFix ? h(SlackTokenFix, { key: channel.id, channel, omni }) : null,
     h('div', { className: 'oc-actions' },
       firstChat ? h('button', { type: 'button', className: 'oc-secondary', onClick: () => { omni.setFilter(channel.id); omni.openChat(firstChat.id) } }, t('Open chats')) : null,
       !writable ? null : channel.status === 'paused'

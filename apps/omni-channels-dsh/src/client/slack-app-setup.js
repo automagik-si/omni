@@ -28,9 +28,9 @@ const matches = (message, key) => message === key || message === t(key)
 const presentFields = app => Object.values(FIELDS).filter(([key]) => !app.missing.includes(key))
 const presentKeys = app => presentFields(app).map(([key]) => key).sort().join(',')
 const resetResult = (app, priorRevision) => ({ complete: app.resetComplete, present: presentKeys(app), unchanged: app.setupRevision === priorRevision })
-const changeWarning = () => t('This changes the app used for future Slack connections. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.')
+const changeWarning = () => t('This changes the app used when approving in Slack. Existing channels keep their saved credentials. To move an OAuth channel to the new app, authorize it again for the same workspace and identity.')
 const signInWarning = () => t('A Slack sign-in that is in progress may need to be started again.')
-const resetDescription = () => t('Removes the four Slack app credentials saved in Omni. New Slack connections need a Slack app set up again.')
+const resetDescription = () => t('Removes the four Slack app credentials saved in Omni. Approving in Slack needs a Slack app set up again.')
 
 export function slackStatusInput() {
   const origin = typeof window === 'undefined' ? undefined : window?.location?.origin

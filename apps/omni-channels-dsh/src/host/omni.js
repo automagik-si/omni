@@ -101,6 +101,8 @@ export function agentOfChat(chat, { routes = [], instanceAgentId = null, names =
 
 export function channelOf(instance, live, { routes = [], names = new Map() } = {}) {
   const status = statusOf(instance, live)
+  const tokenFix = instance.channel === 'slack' && instance.slackConnectionMethod !== 'oauth' && instance.slackAuthMode !== 'user'
+  const revoked = tokenFix && (live?.message === 'token_revoked' || live?.message === 'app_uninstalled')
   const answerers = answerersOf(instance, routes, names)
   return {
     id: instance.id,
@@ -108,7 +110,9 @@ export function channelOf(instance, live, { routes = [], names = new Map() } = {
     name: instance.name,
     detail: instance.profileName || ownerText(instance.ownerIdentifier) || instance.channel,
     status,
-    ...(status === 'attention' ? { problemCode: 'not_connected', problem: live?.message || 'omni does not report this channel as connected.' } : {}),
+    ...(tokenFix ? { tokenFix: true } : {}),
+    ...(status === 'attention' ? { problemCode: revoked ? 'slack_tokens_revoked' : 'not_connected' } : {}),
+    ...(status === 'attention' && !tokenFix ? { problem: live?.message || 'omni does not report this channel as connected.' } : {}),
     answeredBy: answerers.source === 'none' ? 'You' : 'Omni',
     // The agents behind that answer, with where each assignment was made.
     ...(answerers.source === 'none' ? {} : { answerers }),
