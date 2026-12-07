@@ -86,6 +86,12 @@ test('the owner RPC serves Slack status and gates settings writes on the host lo
     step: 'public-url', setupRevision: open.value.setupRevision, publicUrl: 'https://channels.example',
   })
   assert.equal(denied.error.code, 'bot/read-only')
+  const reset = await call('omni-slack-app-reset', { setupRevision: open.value.setupRevision })
+  assert.equal(reset.error.code, 'bot/read-only')
+  const tokens = { botToken: 'xoxb-fixture', appToken: 'xapp-fixture' }
+  assert.equal((await call('omni-slack-token-connect', tokens)).error.code, 'bot/read-only')
+  const repair = await call('omni-slack-token-repair', { id: '11111111-2222-4333-8444-555555555555', ...tokens })
+  assert.equal(repair.error.code, 'bot/read-only')
   assert.deepEqual(asked, [['GET', '/slack/app'], ['POST', '/auth/validate'], ['GET', '/slack/app']])
 })
 
@@ -352,8 +358,11 @@ test('apply registers its listeners, tools and effects after the team\'s, in a f
     'effect omni-channels: omni-channel-act',
     'effect omni-channels: omni-send',
     'effect omni-channels: omni-slack-app-save',
+    'effect omni-channels: omni-slack-app-reset',
     'effect omni-channels: omni-slack-start',
     'effect omni-channels: omni-slack-result',
+    'effect omni-channels: omni-slack-token-connect',
+    'effect omni-channels: omni-slack-token-repair',
     'effect omni-channels: omni-wab-connect',
     'effect omni-channels: omni-channel-settings-save',
     'effect omni-channels: omni-wab-repair',
@@ -381,6 +390,9 @@ test('apply registers its listeners, tools and effects after the team\'s, in a f
     'tool list_commitments',
     'effect omni-channels: review_commitment',
     'effect omni-channels: omni-commitments',
+    'effect omni-channels: omni-model-keys',
+    'effect omni-channels: omni-model-keys-save',
+    'effect omni-channels: model keys poll',
     'provide omniChannels',
   ])
   assert.ok(!own.includes('on llm/stream'))

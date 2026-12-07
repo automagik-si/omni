@@ -6,6 +6,7 @@ import { call, t, icons } from './core.js'
 import { rich } from './omni-update.js'
 import { MetaWebhookSetup } from './meta-webhook-setup.js'
 import { SlackAppSetup, slackStatusInput } from './slack-app-setup.js'
+import { SlackTokenConnect } from './slack-token-connect.js'
 const { ChevronLeftIcon } = icons
 
 // Adding a channel to the linked Omni, for real, with nothing to type in a terminal. The grid
@@ -13,8 +14,8 @@ const { ChevronLeftIcon } = icons
 // - WhatsApp: the host creates the channel (omni-channel-create), and the page shows the code
 //   Omni is waiting on, refreshed as WhatsApp rotates it, or a code to type on the phone.
 // - Telegram and Discord: a bot token connects it; Discord then offers the invite to a server.
-// - Slack: Omni signs in to Slack itself, as a bot or as the person (omni-slack-start), and the
-//   page waits for how it ended (omni-slack-result).
+// - Slack: approve as a bot or as the person (omni-slack-start), or connect an existing app
+//   with its tokens (omni-slack-token-connect).
 // - WhatsApp Business: through Kapso by clicks (a key once, a setup link, pick a number:
 //   omni-kapso-*), or the Meta details, created and connected in one go (omni-wab-connect).
 // A channel created here and left before it connects is deleted again (omni-channel-cancel).
@@ -66,14 +67,14 @@ export function AddGrid({ types, loading = false, writable = true, onPick, onBac
 }
 
 // A guided page: the steps on the left, the current one on the right.
-function FlowShell({ type, at, steps, Tile, PreviewChip, onBack, children }) {
+function FlowShell({ type, at, steps, Tile, PreviewChip, onBack, lead, children }) {
   const info = CHANNEL_TYPES[type]
   const add = ADD[type]
   return h(Fragment, null,
     h('button', { type: 'button', className: 'oc-back', onClick: onBack }, h(ChevronLeftIcon), t('All channels')),
     h('header', { className: 'oc-head' }, h('div', null,
       h('h1', null, h(Tile, { type, size: 34 }), info.label, h(PreviewChip)),
-      h('p', null, t('About {time}. You can disconnect any time from the channel\'s page.', { time: add.time })))),
+      h('p', null, lead ?? t('About {time}. You can disconnect any time from the channel\'s page.', { time: add.time })))),
     h('div', { className: 'oc-guide' },
       h('ol', { className: 'oc-guide-steps' }, (steps ?? add.steps).map((label, index) => h('li', { key: label, 'data-state': stepState(index, at) },
         h('span', null, index < at ? '✓' : String(index + 1)), t(label)))),
@@ -317,7 +318,14 @@ const SLACK_FAILURES = [
 ]
 
 function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
+  const [way, setWay] = useState(null)
+  const [tokenBusy, setTokenBusy] = useState(false)
+  const [tokenChannel, setTokenChannel] = useState(null)
+  const tokenInProgress = useRef(false)
+  const [setupBusy, setSetupBusy] = useState(false)
+  const setupInProgress = useRef(false)
   const [app, setApp] = useState(undefined)
+  const [changing, setChanging] = useState(false)
   const [mode, setMode] = useState('bot')
   const [flow, setFlow] = useState(null)
   const [done, setDone] = useState(null)
@@ -329,7 +337,12 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   const loadingApp = useRef(null)
   const active = () => live.current
   const clearFlow = () => { activeFlow.current = null; setFlow(null) }
+  const adoptStatus = fresh => {
+    if (!fresh?.configured || fresh?.canConfigure !== true || fresh?.change !== 'available') setChanging(false)
+    setApp(fresh)
+  }
   const readApp = async () => {
+    setChanging(false)
     const read = {}
     loadingApp.current = read
     setApp(undefined)
@@ -340,13 +353,14 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
       if (active() && loadingApp.current === read) {
         setApp(error?.code === 'bot/read-only' ? { configured: false } : null)
       }
+    } finally {
+      if (loadingApp.current === read) loadingApp.current = null
     }
   }
   useLayoutEffect(() => {
     live.current = true
     return () => { live.current = false; loadingApp.current = null }
   }, [])
-  useEffect(() => { void readApp() }, [])
   useEffect(() => {
     if (!flow) return undefined
     const polling = () => active() && activeFlow.current === flow
@@ -385,7 +399,7 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
     return () => clearTimeout(timer)
   }, [flow])
   const start = async () => {
-    if (!writable || startInProgress.current || !active()) return
+    if (!writable || startInProgress.current || tokenInProgress.current || setupInProgress.current || !active()) return
     startInProgress.current = true
     setStarting(true)
     setProblem(null)
@@ -405,47 +419,92 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   }
 
   const setup = app && !app.configured
-  const at = done ? 2 : flow ? 1 : 0
-  const channel = done ? { id: done.id, name: 'Slack' } : null
-  let body
-  if (app === undefined) {
-    body = h(Spinner, { text: t('Checking Slack setup…') })
-  } else if (app === null) {
-    body = h(Fragment, null,
-      h(Problem, { text: t('Could not read Slack setup from Omni. Check for updates and try again.') }),
-      h('button', { type: 'button', className: 'oc-secondary', onClick: readApp }, t('Retry')))
-  } else if (setup) {
-    body = app.canConfigure && app.setupRevision ? h(SlackAppSetup, { app, onStatus: setApp, active, Problem, Spinner })
-      : h(Fragment, null, h('h2', null, t('Slack isn\'t set up on this Omni yet')),
-        h('p', null, t('This Omni link cannot change Omni’s global settings. Configure the Slack app in Omni’s settings or CLI, or reconnect with an admin key where supported.')))
-  } else if (done) {
-    body = h(Connected, { type, channel, detail: mode === 'bot' ? t('As a bot') : t('As you'), omni })
-  } else if (flow) {
-    body = h(Fragment, null,
-      h('h2', null, t('Approve in Slack')),
-      h('p', null, t('Pick a workspace and approve in Slack. Then close the Slack tab and return to Channels.')),
-      h(Spinner, { text: t('Waiting for Slack…') }),
-      h('div', { className: 'oc-row' },
-        h('a', { className: 'oc-link', href: flow.authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, t('Open Slack again')),
-        h('button', { type: 'button', className: 'oc-link', onClick: () => { clearFlow(); setProblem(null) } }, t('Start over'))))
-  } else if (!writable) {
+  const owner = app?.canConfigure === true && typeof app?.setupRevision === 'string'
+  const capable = owner && app.change === 'available'
+  const change = changing && capable && app.configured === true
+  const showChoice = writable && !flow && !done && !change && !starting && !tokenBusy && !tokenChannel && !(way === 'approve' && app?.configured)
+  const choose = value => {
+    if (!showChoice || startInProgress.current || tokenInProgress.current || setupInProgress.current || !active()) return
+    setWay(value)
+    setProblem(null)
+    if (value === 'approve' && app === undefined && !loadingApp.current) void readApp()
+  }
+  const choice = h(Fragment, null,
+    way === null ? h('h2', null, t('How to connect Slack')) : null,
+    h('div', { className: way === null ? 'oc-seg' : 'oc-seg oc-seg-slim', role: 'radiogroup', 'aria-label': t('How to connect Slack') },
+      [['approve', t('Approve in Slack'), t('Needs a public HTTPS address.')],
+        ['tokens', t('Paste the tokens'), t('No public address needed.')]].map(([value, title, hint]) =>
+        h('button', { key: value, type: 'button', role: 'radio', 'aria-checked': way === value, className: 'oc-seg-opt', disabled: setupBusy, onClick: () => choose(value) },
+          h('strong', null, title), way === null ? h('span', null, hint) : null))))
+  const onTokens = () => choose('tokens')
+  const onSetupBusy = busy => { setupInProgress.current = busy; setSetupBusy(busy) }
+  let at = 0
+  let steps = ADD.slack.steps
+  let body = null
+  if (!writable) {
     body = h(Problem, { text: t('This device\'s key can\'t change channels; ask your Omni\'s owner.') })
-  } else {
-    body = h(Fragment, null,
-      h('h2', null, t('How should Omni join your workspace?')),
-      h('p', null, t('You can change this later by connecting again.')),
-      h('div', { className: 'oc-seg', role: 'radiogroup', 'aria-label': t('How Omni joins Slack') },
-        [['bot', t('As a bot'), t('Omni shows up as its own app. People @mention it, and it only sees channels it is invited to.')],
-          ['user', t('As yourself'), t('Omni reads and replies as you, in your DMs and channels, and can search them.')]].map(([value, title, text]) => h('button', {
-          key: value, type: 'button', role: 'radio', 'aria-checked': mode === value, className: 'oc-seg-opt', disabled: starting, onClick: () => setMode(value),
-        }, h('strong', null, title), h('span', null, text)))),
-      h('div', { className: 'oc-row' },
-        h('button', { type: 'button', className: 'oc-brand', style: { background: '#4A154B' }, disabled: starting, onClick: start }, t('Connect with Slack')),
-        h('span', { className: 'oc-fine' }, t('Opens Slack in your browser.'))))
+  } else if (way === 'tokens') {
+    steps = ['Paste the tokens', 'Done']
+    at = tokenChannel ? 2 : 0
+    body = tokenChannel ? h(SlackConnected, { title: t('Slack bot connected'), channel: tokenChannel, omni })
+      : h(SlackTokenConnect, { key: 'tokens', active, Problem, Spinner, onConnected: setTokenChannel,
+        onBusy: busy => { tokenInProgress.current = busy; setTokenBusy(busy) } })
+  } else if (way === 'approve') {
+    steps = ['Set up Slack app', 'Join workspace', 'Done']
+    at = done ? 3 : app?.configured && !change ? 1 : 0
+    if (app === undefined) {
+      body = h(Spinner, { text: t('Checking Slack setup…') })
+    } else if (app === null) {
+      body = h(Fragment, null,
+        h(Problem, { text: t('Could not read Slack setup from Omni. Check for updates and try again.') }),
+        h('button', { type: 'button', className: 'oc-secondary', onClick: readApp }, t('Retry')))
+    } else if (setup) {
+      body = owner ? h(SlackAppSetup, { key: 'setup', app, onStatus: adoptStatus, onTokens, onBusy: onSetupBusy, active, Problem, Spinner })
+        : h(Fragment, null, h('h2', null, t('Slack isn\'t set up on this Omni yet')),
+          h('p', null, t('This Omni link cannot change Omni’s global settings. Configure the Slack app in Omni’s settings or CLI, or reconnect with an admin key where supported.')),
+          h('p', { className: 'oc-fine' }, rich('No public address? {link}', {
+            link: h('button', { type: 'button', className: 'oc-link', onClick: onTokens }, t('Paste the tokens')),
+          })))
+    } else if (change) {
+      body = h(SlackAppSetup, { key: 'change', app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), onBusy: onSetupBusy, active, Problem, Spinner })
+    } else if (done) {
+      body = h(SlackConnected, { title: mode === 'user' ? t('Slack connected') : t('Slack bot connected'), channel: { id: done.id, name: 'Slack' }, omni })
+    } else if (flow) {
+      body = h(Fragment, null,
+        h('h2', null, t('Approve in Slack')),
+        h('p', null, t('Pick a workspace and approve in Slack. Then close the Slack tab and return to Channels.')),
+        h(Spinner, { text: t('Waiting for Slack…') }),
+        h('div', { className: 'oc-row' },
+          h('a', { className: 'oc-link', href: flow.authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, t('Open Slack again')),
+          h('button', { type: 'button', className: 'oc-link', onClick: () => { clearFlow(); setProblem(null) } }, t('Start over'))))
+    } else {
+      body = h(Fragment, null,
+        h('h2', null, t('How should Omni join your workspace?')),
+        h('div', { className: 'oc-seg', role: 'radiogroup', 'aria-label': t('How Omni joins Slack') },
+          [['bot', t('As a bot'), t('Joins as its own app in channels you invite it to.')],
+            ['user', t('As yourself'), t('Reads, replies, and searches as you in DMs and channels.')]].map(([value, title, text]) => h('button', {
+            key: value, type: 'button', role: 'radio', 'aria-checked': mode === value, className: 'oc-seg-opt', disabled: starting, onClick: () => setMode(value),
+          }, h('strong', null, title), h('span', null, text)))),
+        h('div', { className: 'oc-row' },
+          h('button', { type: 'button', className: 'oc-brand', style: { background: '#4A154B' }, disabled: starting, onClick: start }, t('Connect with Slack')),
+          h('span', { className: 'oc-fine' }, t('Opens Slack in your browser.'))),
+        capable ? h('div', { className: 'oc-row oc-owner-row' }, h('button', {
+          type: 'button', className: 'oc-link', disabled: starting, onClick: () => { setProblem(null); setChanging(true) },
+        }, t('Change Slack app')), h('span', { className: 'oc-owner-tag' }, t('Owner only'))) : owner && app.change === 'update-omni'
+          ? h('p', { className: 'oc-fine' }, t('To change the Slack app from here, update Omni first.')) : null)
+    }
   }
   const back = () => { live.current = false; omni.showPage({ type: null, step: 0 }) }
-  return h(FlowShell, { type, at, steps: app?.configured ? undefined : ['Set up Slack app'], Tile, PreviewChip, onBack: back },
-    body, h(Problem, { text: problem }))
+  const lead = t('About {time}. Disconnect any time.', { time: ADD.slack.time })
+  return h(FlowShell, { type, at, steps, Tile, PreviewChip, onBack: back, lead },
+    showChoice ? choice : null, body, writable && way === 'approve' ? h(Problem, { text: problem }) : null)
+}
+
+function SlackConnected({ title, channel, omni }) {
+  return h(Fragment, null,
+    h('div', { className: 'oc-status' }, h('span', { className: 'oc-dot', 'data-tone': 'ok', 'aria-hidden': true }), h('h2', null, title)),
+    h('p', { className: 'oc-fine' }, t('New chats appear under Bots.')),
+    h('div', { className: 'oc-row' }, h('button', { type: 'button', className: 'oc-primary', onClick: () => omni.finishConnect('slack', channel.name, channel.id) }, t('See its health'))))
 }
 
 // -------------------------------------------------------------------------

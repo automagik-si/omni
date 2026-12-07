@@ -37,6 +37,10 @@ const created = body => [201, { data: { id: CHANNEL, name: body.name, channel: b
 const PUBLIC_URL = 'server.public_url'
 const CREDENTIAL_KEYS = ['slack.app.client_id', 'slack.app.client_secret', 'slack.app.signing_secret', 'slack.app.app_token']
 const SLACK_VALUES = { clientId: 'fixture-id', clientSecret: 'fixture-client-secret', signingSecret: 'fixture-signing-secret', appToken: 'xapp-fixture-token' }
+const SLACK_ROWS = Object.fromEntries(CREDENTIAL_KEYS.map((key, index) => [key, Object.values(SLACK_VALUES)[index]]))
+const RESET_ORDER = [...CREDENTIAL_KEYS].reverse()
+const RESET_AMBIGUOUS = 'Slack setup may have been reset. Check setup before trying again.'
+const UPDATE_OMNI = 'To change the Slack app from here, update Omni first.'
 const PUBLIC = 'https://channels.example:8443'
 const CALLBACK = '/api/v2/slack/oauth/callback'
 const manifestFor = redirect => 'https://api.slack.com/apps?' + new URLSearchParams({
@@ -47,27 +51,49 @@ function slackHost(configure = () => {}) {
   const fixture = {
     link: { url: 'http://127.0.0.1:8882', key: KEY },
     store: {}, scopes: ['settings:write'], allowed: true, readonly: undefined, patchStatus: 200,
+    capable: false, generation: 1, env: {},
   }
   configure(fixture)
   const routes = {
     'GET /slack/app': () => {
-      const missing = [PUBLIC_URL, ...CREDENTIAL_KEYS].filter(key => !fixture.store[key])
+      fixture.onStatus?.()
+      if (fixture.legacy) return [200, { configured: true }]
+      const missing = [PUBLIC_URL, ...CREDENTIAL_KEYS].filter(key => !fixture.store[key] && !fixture.env[key])
       const redirectUrl = fixture.store[PUBLIC_URL] ? fixture.store[PUBLIC_URL] + CALLBACK : null
       return [200, { configured: missing.length === 0, missing, redirectUrl,
-        manifestUrl: redirectUrl && (fixture.manifest ?? manifestFor(redirectUrl)), private: 'ignored' }]
+        manifestUrl: redirectUrl && (fixture.manifest ?? manifestFor(redirectUrl)), private: 'ignored',
+        ...(fixture.capable && { settingsRevision: String(fixture.generation).padStart(43, '0') }) }]
     },
     'POST /auth/validate': () => {
       fixture.onValidate?.()
       return [200, { data: { valid: fixture.allowed, scopes: fixture.scopes } }]
     },
     'PATCH /settings': ({ settings }) => {
-      if (fixture.patchStatus === 200) Object.assign(fixture.store, settings)
-      else fixture.onFailedPatch?.(settings)
+      if (fixture.patchStatus === 200) {
+        Object.assign(fixture.store, settings)
+        if (!fixture.freezeRevision) fixture.generation++
+      } else fixture.onFailedPatch?.(settings)
       return [fixture.patchStatus, { items: Object.values(settings), error: { message: Object.values(settings).join(' ') } }]
     },
   }
+  for (const key of CREDENTIAL_KEYS) routes[`DELETE /settings/${key}`] = () => {
+    const injected = fixture.onDelete?.(key)
+    if (injected) return injected
+    if (!Object.hasOwn(fixture.store, key)) return [404, { error: { code: 'NOT_FOUND', details: { resourceType: 'Setting', resourceId: key } } }]
+    delete fixture.store[key]
+    fixture.generation++
+    return [200, { success: true, private: SLACK_VALUES.clientSecret }]
+  }
   return Object.assign(fixture, host(routes, { omniLink: () => fixture.link, readOnly: () => fixture.readonly }))
 }
+
+const configuredSlackHost = (configure = () => {}) => slackHost(fixture => {
+  fixture.capable = true
+  fixture.store = { [PUBLIC_URL]: PUBLIC, ...SLACK_ROWS }
+  configure(fixture)
+})
+const slackWrites = fixture => fixture.calls.filter(call => call.method === 'PATCH' || call.method === 'DELETE')
+const deletedSettings = fixture => fixture.calls.filter(call => call.method === 'DELETE').map(call => call.path.slice('/settings/'.length))
 
 test('Slack setup authorizes an owner through the linked key and writes only the supplied settings', async () => {
   for (const scope of ['settings:write', 'settings:*', '*']) {
@@ -81,7 +107,9 @@ test('Slack setup authorizes an owner through the linked key and writes only the
       step: 'credentials', setupRevision: status.setupRevision, publicUrl: PUBLIC + '/', ...SLACK_VALUES,
     })
     assert.equal(receipt.configured, true)
-    assert.equal(receipt.setupRevision, null)
+    assert.match(receipt.setupRevision, /^[A-Za-z0-9_-]{43}$/)
+    assert.equal(receipt.canConfigure, true)
+    assert.equal(receipt.change, 'update-omni')
     for (const secret of Object.values(SLACK_VALUES)) assert.ok(!JSON.stringify(receipt).includes(secret))
     const patches = h.calls.filter(call => call.method === 'PATCH')
     assert.deepEqual(patches.map(patch => patch.body.settings),
@@ -192,6 +220,171 @@ test('Slack replacement keeps missing credentials last and exposes only a fixed 
   assert.equal(writes.length, 1)
   assert.deepEqual(Object.keys(writes[0].body.settings), [CREDENTIAL_KEYS[0], CREDENTIAL_KEYS[2], CREDENTIAL_KEYS[1], CREDENTIAL_KEYS[3]])
   assert.equal((await h.run('omni-slack-app')).configured, false)
+})
+
+test('configured Slack status validates eligible owners and checks that the link stayed put', async () => {
+  for (const scope of ['*', 'settings:*', 'settings:write']) {
+    const h = configuredSlackHost(h => { h.scopes = [scope] })
+    const status = await h.run('omni-slack-app')
+    assert.equal(status.canConfigure, true)
+    assert.equal(status.change, 'available')
+    assert.match(status.setupRevision, /^[A-Za-z0-9_-]{43}$/)
+    assert.equal(h.calls.filter(call => call.path === '/auth/validate').length, 1)
+  }
+  for (const [deny, validates] of [
+    [h => { h.readonly = 'locked' }, 0],
+    [h => { h.scopes = ['instances:write'] }, 1],
+    [h => { h.link.url = 'http://channels.example' }, 0],
+    [h => { h.legacy = true }, 0],
+  ]) {
+    const h = configuredSlackHost(deny)
+    const status = await h.run('omni-slack-app')
+    assert.equal(status.canConfigure, false)
+    assert.equal(status.setupRevision, null)
+    assert.equal(status.change, null)
+    assert.equal(h.calls.filter(call => call.path === '/auth/validate').length, validates)
+  }
+  const h = configuredSlackHost()
+  h.onValidate = () => { h.link = { ...h.link, key: 'other-fixture-key' } }
+  await assert.rejects(h.run('omni-slack-app'), { message: 'Could not read Slack setup from Omni. Check for updates and try again.' })
+})
+
+test('configured Slack save requires full replacement and observes its new revision', async () => {
+  const h = configuredSlackHost()
+  const { setupRevision } = await h.run('omni-slack-app')
+  const payload = { step: 'credentials', setupRevision, publicUrl: PUBLIC, ...SLACK_VALUES }
+  await assert.rejects(h.run('omni-slack-app-save', payload), { message: 'Choose to replace the Slack app and enter all four credentials.' })
+  for (const clientSecret of [undefined, '********']) {
+    await assert.rejects(h.run('omni-slack-app-save', { ...payload, clientSecret, replaceApp: true }), { message: 'Paste the Slack Client Secret.' })
+  }
+  assert.equal(slackWrites(h).length, 0)
+  const fresh = await h.run('omni-slack-app-save', { ...payload, replaceApp: true })
+  assert.equal(fresh.configured, true)
+  assert.notEqual(fresh.setupRevision, setupRevision)
+  assert.deepEqual(slackWrites(h).map(call => [call.method, Object.keys(call.body.settings)]), [['PATCH', CREDENTIAL_KEYS]])
+
+  h.freezeRevision = true
+  await assert.rejects(h.run('omni-slack-app-save', { ...payload, setupRevision: fresh.setupRevision, replaceApp: true }), {
+    message: 'Slack settings may have been saved. Check setup before trying again.',
+  })
+  h.freezeRevision = false
+  const nextUrl = 'https://second.example'
+  const urlReceipt = await h.run('omni-slack-app-save', { step: 'public-url', setupRevision: fresh.setupRevision, publicUrl: nextUrl })
+  assert.equal(urlReceipt.configured, true)
+  assert.notEqual(urlReceipt.setupRevision, fresh.setupRevision)
+  assert.deepEqual(slackWrites(h).at(-1).body.settings, { [PUBLIC_URL]: nextUrl })
+
+  const old = configuredSlackHost(h => { h.capable = false })
+  const oldStatus = await old.run('omni-slack-app')
+  await assert.rejects(old.run('omni-slack-app-save', { ...payload, replaceApp: true, setupRevision: oldStatus.setupRevision }), { message: UPDATE_OMNI })
+  assert.equal(slackWrites(old).length, 0)
+})
+
+test('Slack reset visits all four rows in order, accepts only typed misses, and preserves the URL', async () => {
+  for (const typed of [true, false]) {
+    const h = configuredSlackHost(h => {
+      delete h.store[CREDENTIAL_KEYS[2]]
+      h.env[CREDENTIAL_KEYS[2]] = SLACK_VALUES.signingSecret
+      if (!typed) h.onDelete = key => key === CREDENTIAL_KEYS[2] ? [404, { error: { message: SLACK_VALUES.signingSecret } }] : undefined
+    })
+    const { setupRevision } = await h.run('omni-slack-app')
+    assert.equal(h.rt.extended.endpointOf('omni-slack-app-reset').read, false)
+    const reply = await h.run('omni-slack-app-reset', { setupRevision })
+    assert.deepEqual(deletedSettings(h), typed ? RESET_ORDER : RESET_ORDER.slice(0, 2))
+    assert.equal(reply.resetComplete, typed)
+    assert.equal(reply.redirectUrl, PUBLIC + CALLBACK)
+    for (const secret of Object.values(SLACK_VALUES)) assert.equal(JSON.stringify(reply).includes(secret), false)
+    assert.ok(slackWrites(h).every(call => call.redirect === 'manual' && call.key === KEY))
+  }
+})
+
+test('Slack reset refuses ineligible calls before any deletion', async () => {
+  for (const [change, message] of [
+    [h => { h.readonly = 'locked' }, /cannot change Omni/],
+    [h => { h.scopes = ['instances:write'] }, /cannot change Omni/],
+    [h => { h.onValidate = () => { h.link = { ...h.link, key: 'other-fixture-key' } } }, /setup changed/],
+    [h => { h.link.url = 'http://channels.example' }, /cannot change Omni/],
+    [h => { h.generation++ }, /setup changed/],
+  ]) {
+    const h = configuredSlackHost()
+    const { setupRevision } = await h.run('omni-slack-app')
+    change(h)
+    await assert.rejects(h.run('omni-slack-app-reset', { setupRevision }), message)
+    assert.equal(slackWrites(h).length, 0)
+  }
+  for (const [configure, message] of [
+    [h => { h.capable = false }, UPDATE_OMNI],
+    [h => { h.store = { [PUBLIC_URL]: PUBLIC } }, 'Slack setup changed. Check setup before trying again.'],
+  ]) {
+    const h = configuredSlackHost(configure)
+    const { setupRevision } = await h.run('omni-slack-app')
+    await assert.rejects(h.run('omni-slack-app-reset', { setupRevision }), { message })
+    await assert.rejects(h.run('omni-slack-app-reset', { setupRevision, clientSecret: SLACK_VALUES.clientSecret }), {
+      message: 'Check the Slack app setup fields.',
+    })
+    assert.equal(slackWrites(h).length, 0)
+  }
+})
+
+test('a link that cannot write settings hears that whatever revision it sends', async () => {
+  const forbidden = { code: 'bot/refused', message: 'This Omni link cannot change Omni’s global settings.' }
+  const changed = { code: 'bot/invalid', message: 'Slack setup changed. Check setup before trying again.' }
+  const both = revision => [
+    ['omni-slack-app-reset', { setupRevision: revision }],
+    ['omni-slack-app-save', { step: 'credentials', replaceApp: true, setupRevision: revision, publicUrl: PUBLIC, ...SLACK_VALUES }],
+  ]
+  for (const [stale, forged] of [
+    [h => { h.generation++ }, false],
+    [h => { h.link = { ...h.link, key: 'fixture-limited-key' } }, false],
+    [() => {}, true],
+  ]) {
+    const h = configuredSlackHost()
+    const { setupRevision } = await h.run('omni-slack-app')
+    const sent = forged ? 'A'.repeat(43) : setupRevision
+    const rows = structuredClone(h.store)
+    stale(h)
+    h.scopes = ['instances:read', 'instances:write', 'chats:read']
+    for (const [endpoint, body] of both(sent)) await assert.rejects(h.run(endpoint, body), forbidden)
+    h.scopes = ['settings:write']
+    for (const [endpoint, body] of both(sent)) await assert.rejects(h.run(endpoint, body), changed)
+    assert.equal(slackWrites(h).length, 0)
+    assert.deepEqual(h.store, rows)
+  }
+
+  const down = configuredSlackHost()
+  const owner = await down.run('omni-slack-app')
+  down.onStatus = () => { throw new Error('offline') }
+  down.allowed = false
+  for (const [endpoint, body] of both(owner.setupRevision)) {
+    await assert.rejects(down.run(endpoint, body), {
+      code: 'bot/refused', message: 'Could not read Slack setup from Omni. Check for updates and try again.',
+    })
+  }
+  assert.equal(slackWrites(down).length, 0)
+})
+
+test('Slack reset stops when the target or write access changes between deletes', async () => {
+  for (const move of [h => { h.link = { ...h.link, key: 'other-fixture-key' } }, h => { h.readonly = 'locked' }]) {
+    const h = configuredSlackHost()
+    const { setupRevision } = await h.run('omni-slack-app')
+    h.onDelete = () => { move(h) }
+    await assert.rejects(h.run('omni-slack-app-reset', { setupRevision }), { message: RESET_AMBIGUOUS })
+    assert.deepEqual(deletedSettings(h), RESET_ORDER.slice(0, 1))
+    assert.equal(h.calls.at(-1).method, 'DELETE')
+  }
+})
+
+test('Slack reset and save hold the same lock', async () => {
+  const h = configuredSlackHost()
+  const { setupRevision } = await h.run('omni-slack-app')
+  const results = await Promise.allSettled([
+    h.run('omni-slack-app-reset', { setupRevision }),
+    h.run('omni-slack-app-save', { step: 'credentials', setupRevision, replaceApp: true, publicUrl: PUBLIC, ...SLACK_VALUES }),
+  ])
+  assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected'])
+  const message = results.find(result => result.status === 'rejected').reason.message
+  assert.equal(message, 'Slack setup is already being saved. Try again in a moment.')
+  for (const secret of Object.values(SLACK_VALUES)) assert.equal(message.includes(secret), false)
 })
 
 test('scopes allow what the API allows: "*", the scope, or its namespace', () => {
@@ -458,4 +651,61 @@ test('the Kapso test message goes only to the typed number, through Omni', async
   assert.deepEqual(await run('omni-kapso-test', { id: CHANNEL, phone: '+1 (555) 000-0001' }), { sent: true })
   assert.deepEqual(calls[0].body, { instanceId: CHANNEL, to: '+15550000001', text: 'Omni test message: this WhatsApp Business number is connected.' })
   await assert.rejects(run('omni-kapso-test', { id: CHANNEL, phone: '12' }), { code: 'bot/invalid' })
+})
+
+const SLACK_TOKEN_CONNECT = 'omni-slack-token-connect'
+const SLACK_TOKEN_REPAIR = 'omni-slack-token-repair'
+const SLACK_TOKENS = { botToken: 'xoxb-synthetic-unit-bot', appToken: 'xapp-synthetic-unit-app' }
+const TOKEN_INSTANCE = { data: { id: CHANNEL, channel: 'slack', slackConnectionMethod: null, slackAuthMode: null } }
+const SLACK_CONNECT_PATH = `/instances/${CHANNEL}/connect`
+
+test('Slack token actions validate their inputs and only send credentials on connect', async () => {
+  const { rt, run, calls } = host({
+    'POST /instances': created,
+    [`GET /instances/${CHANNEL}`]: () => [200, TOKEN_INSTANCE],
+    [`POST ${SLACK_CONNECT_PATH}`]: () => [200, { private: SLACK_TOKENS }],
+  }, { omniLink: () => ({ url: PUBLIC, key: KEY }) })
+  for (const [endpoint, input] of [
+    [SLACK_TOKEN_CONNECT, { ...SLACK_TOKENS, force: true }],
+    [SLACK_TOKEN_CONNECT, { ...SLACK_TOKENS, botToken: 'xoxb-' + 'a'.repeat(4096) }],
+    [SLACK_TOKEN_CONNECT, { ...SLACK_TOKENS, appToken: 'xoxb-invalid-app' }],
+    [SLACK_TOKEN_REPAIR, { ...SLACK_TOKENS, id: 'bad-id' }],
+  ]) await assert.rejects(run(endpoint, input), { code: 'bot/invalid' })
+  assert.deepEqual(calls, [])
+  assert.equal(rt.extended.endpointOf(SLACK_TOKEN_CONNECT).read, false)
+  assert.equal(rt.extended.endpointOf(SLACK_TOKEN_REPAIR).read, false)
+  assert.deepEqual(await run(SLACK_TOKEN_CONNECT, SLACK_TOKENS), { id: CHANNEL, name: 'Slack', type: 'slack' })
+  assert.deepEqual(await run(SLACK_TOKEN_REPAIR, { id: CHANNEL, botToken: SLACK_TOKENS.botToken }), { ok: true })
+  assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
+    ['POST', '/instances'], ['POST', SLACK_CONNECT_PATH], ['GET', `/instances/${CHANNEL}`], ['POST', SLACK_CONNECT_PATH],
+  ])
+  assert.deepEqual(calls[0].body, { name: 'Slack', channel: 'slack' })
+  assert.ok(calls[1].body.token === SLACK_TOKENS.botToken && calls[1].body.slackAppToken === SLACK_TOKENS.appToken)
+  assert.ok(calls[3].body.token === SLACK_TOKENS.botToken && !Object.hasOwn(calls[3].body, 'slackAppToken'))
+  assert.ok(calls.every(call => call.redirect === 'manual' && call.url === PUBLIC))
+})
+
+test('Slack token actions use fixed refusal lines and clean up only a new instance', async () => {
+  const failed = 'Could not connect Slack. Check the tokens and try again.'
+  const repairFailed = 'Could not reconnect. Check both tokens and try again.'
+  const refused = 'Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.'
+  const inUse = 'This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.'
+  for (const [status, code, connectLine, repairLine] of [
+    [403, 'FORBIDDEN', FORBIDDEN_CHANGE, FORBIDDEN_CHANGE],
+    [409, 'SLACK_APP_TOKEN_IN_USE', inUse, inUse],
+    [500, 'CONNECTION_FAILED', refused, repairFailed],
+    [502, 'BAD_GATEWAY', failed, repairFailed],
+  ]) {
+    const { run, calls } = host({
+      'POST /instances': created,
+      [`GET /instances/${CHANNEL}`]: () => [200, TOKEN_INSTANCE],
+      [`POST ${SLACK_CONNECT_PATH}`]: () => [status, { error: { code, message: Object.values(SLACK_TOKENS).join(' ') } }],
+      [`DELETE /instances/${CHANNEL}`]: () => [200, { success: true }],
+    }, { omniLink: () => ({ url: PUBLIC, key: KEY }) })
+    await assert.rejects(run(SLACK_TOKEN_CONNECT, SLACK_TOKENS), { message: connectLine })
+    await assert.rejects(run(SLACK_TOKEN_REPAIR, { id: CHANNEL, ...SLACK_TOKENS }), { message: repairLine })
+    assert.deepEqual(calls.map(call => call.method), ['POST', 'POST', 'DELETE', 'GET', 'POST'])
+    assert.equal(calls[2].path, `/instances/${CHANNEL}`)
+    assert.equal(calls[2].redirect, 'manual')
+  }
 })

@@ -7,6 +7,8 @@ import { UpdateBar } from './omni-update.js'
 import { AddGrid, LiveConnectFlow } from './channel-connect-live.js'
 import { ORDER } from './channel-add.js'
 import { ChannelSettings } from './channel-settings.js'
+import { SlackTokenFix } from './slack-token-connect.js'
+import { ModelKeys } from './model-keys.js'
 import {
   CHANNEL_TYPES, CHANNELS_PANEL, STATUS, canSend, canWrite, channelOf, chatOf, healthSummary, omniActions, omniStore, startLive, typeOf, unreadOf, visibleChats,
 } from './omni-store.js'
@@ -445,7 +447,8 @@ function Overview({ state, omni }) {
     h('h2', { className: 'oc-section' }, t('Your channels')),
     state.channels.length === 0
       ? h('div', { className: 'oc-empty' }, t('No channels yet. Add one to start.'))
-      : h('div', { className: 'oc-cards' }, state.channels.map(channel => h(ChannelCard, { key: channel.id, channel, state, omni }))))
+      : h('div', { className: 'oc-cards' }, state.channels.map(channel => h(ChannelCard, { key: channel.id, channel, state, omni }))),
+    !state.preview && state.source.kind === 'live' ? h(ModelKeys) : null)
 }
 
 const Stat = ({ value, label, tone }) => h('div', { className: 'oc-stat', 'data-tone': tone }, h('strong', null, value), h('span', null, label))
@@ -495,11 +498,12 @@ function ChannelDetail({ channel, state, omni }) {
         h('span', { className: 'oc-callout-text' },
           h('strong', null, channel.status === 'connecting' ? t('Reconnecting…') : t('This channel stopped working')),
           h('span', null, channel.status === 'connecting' ? t('Omni is bringing {name} back. Messages sent meanwhile are delivered after.', { name: channel.name }) : channelProblem(channel))),
-        writable && channel.status === 'attention' && type.pairing !== 'token' ? h('button', { type: 'button', className: 'oc-primary', disabled: Boolean(channel.busy), onClick: () => omni.reconnect(channel.id) }, channel.busy === 'reconnect' ? t('Reconnecting…') : t('Reconnect')) : null,
+        writable && channel.status === 'attention' && type.pairing !== 'token' && channel.problemCode !== 'slack_tokens_revoked' ? h('button', { type: 'button', className: 'oc-primary', disabled: Boolean(channel.busy), onClick: () => omni.reconnect(channel.id) }, channel.busy === 'reconnect' ? t('Reconnecting…') : t('Reconnect')) : null,
         channel.status === 'connecting' || channel.busy ? h('span', { className: 'oc-spinner', 'aria-hidden': true }) : null)
       : null,
     channel.actionError ? h('p', { className: 'oc-problem', role: 'alert' }, channel.actionError) : null,
     writable && channel.status === 'attention' && type.pairing === 'token' ? h(TokenFix, { channel, type, omni }) : null,
+    writable && channel.status === 'attention' && channel.tokenFix ? h(SlackTokenFix, { key: channel.id, channel, omni }) : null,
     h('div', { className: 'oc-actions' },
       firstChat ? h('button', { type: 'button', className: 'oc-secondary', onClick: () => { omni.setFilter(channel.id); omni.openChat(firstChat.id) } }, t('Open chats')) : null,
       !writable ? null : channel.status === 'paused'
@@ -926,6 +930,10 @@ body[data-ds-dark-theme] .oc-tick[data-status=failed]{color:color-mix(in srgb,va
 .oc-danger-go{height:34px;padding:0 14px;border-radius:999px;border:1px solid color-mix(in srgb,var(--bt-danger) 40%,transparent);background:none;color:var(--bt-danger);font:inherit;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}
 .oc-danger-armed{background:var(--bt-danger);color:#fff;border-color:transparent}
 .oc-danger button:disabled{opacity:.45;cursor:default}
+.oc-seg-opt:focus-visible{outline:2px solid var(--st-ring,var(--bt-accent));outline-offset:2px}
+.oc-seg-slim{gap:8px}
+.oc-seg-slim .oc-seg-opt{padding:8px 12px;border-radius:12px}
+.oc-seg-slim .oc-seg-opt:not([aria-checked=true]) strong{color:var(--bt-ink-2)}
 .oc-types{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;align-items:stretch}
 .oc-type{display:flex;flex-direction:column;align-items:stretch;gap:10px;min-height:184px;padding:18px;border-radius:18px;border:.5px solid var(--bt-line-2);background:var(--bt-card);color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:transform .14s ease,box-shadow .14s ease,border-color .14s ease}
 .oc-type:hover:not(:disabled){transform:translateY(-2px);border-color:var(--bt-line);box-shadow:0 12px 28px -12px rgba(0,0,0,.18)}
@@ -991,9 +999,66 @@ body[data-ds-dark-theme] .oc-tick[data-status=failed]{color:color-mix(in srgb,va
 .oc-code span[data-dash]{width:14px;border:0;background:none;color:var(--bt-ink-3)}
 .oc-fix{display:flex;align-items:flex-end;gap:10px}
 .oc-fix .oc-field{flex:1}
+.oc-mk{container:oc-mk/inline-size;display:flex;flex-direction:column;gap:12px}
+.oc-mk-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.oc-mk-head>div{min-width:0}
+.oc-mk-head>div>p{margin:5px 0 0;font-size:13px;color:var(--bt-ink-2)}
+.oc-mk-head .oc-help{flex:none;width:auto;max-width:42%}
+.oc-mk-head .oc-help p{margin:6px 0 0}
+.oc-mk .oc-problem{margin:0}
+.oc-mk .oc-problem[data-kind=neutral]{color:var(--bt-ink-2);background:var(--bt-hover)}
+.oc-mk .oc-problem[data-kind=error]{color:color-mix(in srgb,var(--bt-danger) 80%,var(--bt-ink));background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.oc-mk code{font:.94em ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.oc-mk-list{overflow:hidden;border:1px solid var(--bt-line-2);border-radius:12px;background:var(--bt-card)}
+.oc-mk-row+.oc-mk-row{border-top:1px solid var(--bt-line-2)}
+.oc-mk-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,218px) 80px;align-items:center;gap:12px;padding:13px 15px}
+.oc-mk-who{display:flex;flex-direction:column;gap:2px;min-width:0}
+.oc-mk-who strong{font-size:15px;line-height:20px;font-weight:600}
+.oc-mk-who span{font-size:13px;line-height:18px;color:var(--bt-ink-2)}
+.oc-mk-pill{display:inline-block;justify-self:start;box-sizing:border-box;max-width:100%;height:auto;padding:3px 10px;line-height:18px;white-space:normal;overflow-wrap:anywhere}
+.oc-mk-pill:not([data-tone]){--oc-tone:var(--bt-ink)}
+.oc-mk-pill[data-status=vault]{--oc-tone:var(--bt-accent)}
+.oc-mk-pill[data-status=unconfirmed]{--oc-tone:var(--bt-danger)}
+.oc-mk-act{height:34px;padding:0 10px;font-size:13px}
+.oc-mk-act[aria-expanded=true]{border-color:var(--bt-accent);color:var(--bt-accent)}
+.oc-mk-act:disabled{opacity:.6;cursor:default;background:var(--bt-card)}
+.oc-mk .oc-mk-note{margin:0 15px 12px}
+.oc-mk-editor{display:grid;gap:10px;padding:14px 15px 16px;border-top:1px solid var(--bt-line-2);background:var(--st-raised,var(--bt-hover))}
+.oc-mk-editor[hidden]{display:none}
+.oc-mk-editor .oc-seg-opt:disabled{opacity:.6;cursor:default}
+.oc-mk-editor .oc-field input:disabled{background:var(--bt-hover)}
+.oc-mk-editor .oc-field input[aria-invalid=true]{border-color:var(--bt-danger)}
+@container oc-mk (max-width:650px){.oc-mk-top{grid-template-columns:minmax(0,1fr) minmax(0,218px) 75px;gap:8px}}
+@container oc-mk (max-width:520px){.oc-mk-head{flex-wrap:wrap;gap:5px}.oc-mk-head .oc-help{max-width:100%}.oc-mk-top{grid-template-columns:minmax(0,1fr) 75px}.oc-mk-who{grid-column:1/-1}}
+.oc-pane-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%}
+.oc-ext{font-size:12.5px;font-weight:500;white-space:nowrap;text-underline-offset:3px}
+.oc-ext::after{content:" ↗"}
+.oc-stack{display:flex;flex-direction:column;align-items:flex-start;gap:14px;width:100%}
+form.oc-stack{gap:12px}
+.oc-muted{opacity:.72}
+.oc-divider{width:100%;height:1px;background:var(--bt-line-2)}
+.oc-url-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.oc-url-row input{flex:1;min-width:170px}
+.oc-field input.oc-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+.oc-fine code,.oc-help code{padding:0 5px;border-radius:5px;background:var(--bt-hover);font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--bt-ink)}
+.oc-help{width:100%}
+.oc-help summary{display:inline-flex;align-items:center;gap:4px;list-style:none;font-size:12.5px;font-weight:600;color:var(--bt-accent);cursor:pointer}
+.oc-help summary::-webkit-details-marker{display:none}
+.oc-help summary svg{width:14px;height:14px;transition:transform .14s ease}
+.oc-help[open] summary svg{transform:rotate(90deg)}
+.oc-help[open]{padding:8px 12px 10px;border-radius:12px;border:.5px solid var(--bt-line-2);background:var(--bt-hover)}
+.oc-help .oc-numbered{margin-top:8px;font-size:12.5px}
+.oc-help-note{margin:8px 0 0;padding:6px 10px;border-radius:8px;font-size:12px;line-height:17px;color:var(--bt-ink);background:color-mix(in srgb,var(--bt-accent) 8%,transparent);border:1px solid color-mix(in srgb,var(--bt-accent) 20%,transparent)}
+.oc-owner-row{width:100%;padding-top:10px;border-top:.5px solid var(--bt-line-2)}
+.oc-owner-tag{display:inline-flex;align-items:center;height:19px;padding:0 8px;border-radius:999px;background:var(--st-lilac,var(--bt-hover));color:var(--st-lilac-ink,var(--bt-ink-2));font-size:10.5px;font-weight:600}
+.oc-danger-stack{flex-direction:column;align-items:flex-start;gap:8px;background:var(--bt-card)}
+.oc-danger-stack p{margin:0;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.oc-danger-stack .oc-row{flex-direction:row;flex:none}
+.oc-status{display:flex;align-items:center;gap:8px}
 .oc-problem{margin:4px 0 0;padding:10px 12px;border-radius:12px;font-size:13px;color:color-mix(in srgb,#d97706 85%,var(--bt-ink));background:color-mix(in srgb,#f59e0b 12%,transparent)}
 .oc-type:disabled{opacity:.5;cursor:not-allowed}
 .oc-qr-empty{display:grid;place-items:center;width:196px;height:196px}
 @media (max-width:720px){.oc-guide{grid-template-columns:1fr;gap:12px}.oc-guide-steps{flex-direction:row;flex-wrap:wrap;gap:4px 14px}.oc-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.oc-seg{grid-template-columns:1fr}.oc-channels-in{padding:20px 16px 40px}.oc-head{flex-direction:column}}
 @media (prefers-reduced-motion:reduce){.oc-page,.oc-msg,.oc-flow,.oc-guide-pane,.oc-chart-bar{animation:none}.oc-card,.oc-type,.oc-filter{transition:none}}
+@media (prefers-reduced-motion:reduce){.oc-seg-opt,.oc-help summary svg{transition:none}}
 `

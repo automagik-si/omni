@@ -12,7 +12,7 @@ const NONCE = 'slackoauth_abcdefgh12345678'
 const AUTHORIZE = 'https://slack.com/oauth/v2/authorize?client_id=1&state=s'
 const REDIRECT = 'https://channels.example/prefix/api/v2/slack/oauth/callback'
 const STATUS = { configured: true, missing: [], redirectUrl: REDIRECT, manifestUrl: null }
-const view = configured => ({ configured, missing: [], redirectUrl: null, manifestUrl: null, canConfigure: false, suggestedPublicUrl: null, setupRevision: null })
+const view = configured => ({ configured, missing: [], redirectUrl: null, manifestUrl: null, canConfigure: false, suggestedPublicUrl: null, setupRevision: null, change: null })
 
 // A host linked to an Omni whose answers come from `routes`, keeping every call.
 function host(routes) {
@@ -42,6 +42,7 @@ test('every card has a time, an action and steps, and the page has no CLI text l
     assert.ok(ADD[type].time && ADD[type].how && ADD[type].steps.length >= 2, type)
     assert.equal(CHANNEL_TYPES[type].cli, undefined, `${type} still names CLI commands`)
   }
+  assert.equal(ADD.slack.how, 'Approve in Slack or paste tokens')
 })
 
 test('the grid offers what the Omni has loaded, or everything when it cannot say', async () => {

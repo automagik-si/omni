@@ -49,71 +49,75 @@ function inTenantScope<T>(db: Database, tenantId: string, fn: () => Promise<T>):
   return runInTenantScope(db, buildWorkerTenantContext(tenantId), fn);
 }
 
-/** The bound string in an `eq(globalSettings.key, <key>)` predicate. */
-function boundKey(condition: unknown): string | undefined {
-  if (condition instanceof Param) return typeof condition.value === 'string' ? condition.value : undefined;
+/** The bound strings in an equality or IN predicate. */
+function boundStrings(condition: unknown): string[] {
+  if (condition instanceof Param) return typeof condition.value === 'string' ? [condition.value] : [];
+  if (Array.isArray(condition)) return condition.flatMap(boundStrings);
   const chunks = (condition as SQL | undefined)?.queryChunks;
-  if (!Array.isArray(chunks)) return undefined;
-  for (const chunk of chunks) {
-    const found = boundKey(chunk);
-    if (found !== undefined) return found;
-  }
-  return undefined;
+  return Array.isArray(chunks) ? chunks.flatMap(boundStrings) : [];
 }
 
 type Row = Record<string, unknown> & { key: string };
 
 /** Many-row stand-in for `global_settings`, keyed by `key`. */
-function makeSettingsDb() {
+function makeSettingsDb(failKey?: string) {
   const rows: Row[] = [];
   const history: Array<Record<string, unknown>> = [];
-  const byKey = (condition: unknown): Row[] => {
-    const key = boundKey(condition);
-    return rows.filter((row) => row.key === key);
-  };
-  const db: Record<string, unknown> = {
-    transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn(db),
+  const writes: Array<{ handle: string; table: unknown }> = [];
+  let nextId = 1;
+  const byKey = (condition: unknown): Row[] => rows.filter((row) => boundStrings(condition).includes(row.key));
+  const builder = (handle: string) => ({
     execute: async () => undefined,
     insert: (table: unknown) => ({
       values: (v: Row) => {
-        const isHistory = table === settingChangeHistory;
-        const insertRow = (): Row => {
-          const row: Row = { id: `set-${rows.length + 1}`, isSecret: false, ...v };
-          rows.push(row);
-          return row;
-        };
-        const promise = (async () => {
-          if (isHistory) history.push(v);
-          else insertRow();
-        })();
-        return Object.assign(promise, {
-          returning: async () => [insertRow()],
-        });
+        if (v.key === failKey && failKey !== undefined) throw new Error('injected write failure');
+        writes.push({ handle, table });
+        if (table === settingChangeHistory) {
+          history.push(v);
+          return {};
+        }
+        const row: Row = { id: `set-${nextId++}`, isSecret: false, category: null, updatedAt: new Date(0), ...v };
+        rows.push(row);
+        return { returning: async () => [row] };
       },
     }),
-    update: () => ({
+    update: (table: unknown) => ({
       set: (v: Record<string, unknown>) => ({
-        where: (condition: unknown) => ({
-          returning: async () => {
-            const row = byKey(condition)[0];
-            if (!row) return [];
-            Object.assign(row, v);
-            return [row];
-          },
-        }),
+        where: (condition: unknown) => {
+          writes.push({ handle, table });
+          const changed = byKey(condition);
+          for (const row of changed) Object.assign(row, v);
+          return { returning: async () => changed };
+        },
+      }),
+    }),
+    delete: () => ({
+      where: (condition: unknown) => ({
+        returning: async () => {
+          const deleted = byKey(condition);
+          for (const row of deleted) rows.splice(rows.indexOf(row), 1);
+          return deleted;
+        },
       }),
     }),
     select: () => ({
       from: () => ({
-        where: (condition: unknown) => ({ limit: async () => byKey(condition).slice(0, 1) }),
+        where: (condition: unknown) => {
+          const matching = byKey(condition);
+          return Object.assign(Promise.resolve(matching), { limit: async () => matching.slice(0, 1) });
+        },
         $dynamic: () => ({
-          where: () => ({ orderBy: async () => rows }),
+          where: (condition: unknown) => ({
+            orderBy: async () => rows.filter((row) => boundStrings(condition).some((value) => row.category === value)),
+          }),
           orderBy: async () => rows,
         }),
       }),
     }),
-  };
-  return { db: db as unknown as Database, rows, history };
+  });
+  const tx = builder('transaction');
+  const db = { ...builder('database'), transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(tx) };
+  return { db: db as unknown as Database, rows, history, writes };
 }
 
 function mountSettingsRoutes(svc: SettingsService): Hono<{ Variables: AppVariables }> {
@@ -208,6 +212,138 @@ describe('sealing: tenant scope + master key', () => {
     expect(byKey.get(SLACK_APP_SETTINGS.clientId.key)).toBe('1234.5678');
     expect(byKey.get(SLACK_APP_SETTINGS.publicUrl.key)).toBe('https://omni.example.com');
     expect(JSON.stringify(body)).not.toContain('value-of-');
+  });
+});
+
+type SettingsResponseItem = { key: string; value: unknown; isSecret: boolean; category: string | null };
+
+function expectMasked(item: SettingsResponseItem | undefined) {
+  expect(item?.value === '********').toBe(true);
+  expect(item?.isSecret).toBe(true);
+}
+
+async function requestSettings(
+  app: ReturnType<typeof mountSettingsRoutes>,
+  path: string,
+  method = 'GET',
+  body?: unknown,
+) {
+  const response = await app.request(path, {
+    method,
+    ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  });
+  expect(response.status).toBe(200);
+  return (await response.json()) as { data?: SettingsResponseItem; items?: SettingsResponseItem[] };
+}
+
+describe('Slack settings after reset', () => {
+  for (const withMasterKey of [false, true]) {
+    test(`recreated Slack secrets are masked by GET /settings/:key (master key: ${withMasterKey})`, async () => {
+      setTenantSecretMasterKey(withMasterKey ? MASTER_KEY : null);
+      const { db, rows } = makeSettingsDb();
+      const service = new SettingsService(db);
+      const app = mountSettingsRoutes(service);
+      await service.seedDefaults();
+
+      await inTenantScope(db, TENANT_A, async () => {
+        for (const key of SECRET_KEYS) {
+          await service.delete(key);
+          const value = crypto.randomUUID();
+          await service.setValue(key, value);
+          expectMasked((await requestSettings(app, `/settings/${key}`)).data);
+          const row = rows.find((candidate) => candidate.key === key);
+          expect(row?.isSecret).toBe(true);
+          expect(row?.category).toBe('slack');
+          expect(isSealedCredentialField(row?.value)).toBe(withMasterKey);
+          expect((await service.getSecret(key)) === value).toBe(true);
+
+          await service.delete(key);
+          expectMasked((await requestSettings(app, `/settings/${key}`, 'PUT', { value })).data);
+          await service.delete(key);
+          const result = await requestSettings(app, '/settings', 'PATCH', { settings: { [key]: value } });
+          expectMasked(result.items?.find((item) => item.key === key));
+        }
+        for (const path of ['/settings', '/settings?category=slack']) {
+          const { items } = await requestSettings(app, path);
+          for (const key of SECRET_KEYS) expectMasked(items?.find((item) => item.key === key));
+        }
+      });
+    });
+  }
+
+  test('legacy secret rows are masked before a write and seedDefaults repairs their metadata', async () => {
+    const { db, rows, history } = makeSettingsDb();
+    const service = new SettingsService(db);
+    const app = mountSettingsRoutes(service);
+    const value = crypto.randomUUID();
+    await service.seedDefaults();
+    for (const key of SECRET_KEYS) {
+      const row = rows.find((candidate) => candidate.key === key);
+      Object.assign(row ?? {}, { isSecret: false, category: null, valueType: 'string', defaultValue: '', value });
+      expectMasked((await requestSettings(app, `/settings/${key}`)).data);
+    }
+    const { items } = await requestSettings(app, '/settings');
+    for (const key of SECRET_KEYS) expectMasked(items?.find((item) => item.key === key));
+
+    await service.seedDefaults();
+    for (const key of SECRET_KEYS) {
+      const row = rows.find((candidate) => candidate.key === key);
+      expect(row?.isSecret).toBe(true);
+      expect(row?.category).toBe('slack');
+      expect(row?.value === value).toBe(true);
+      expect(row?.valueType).toBe('string');
+      expect(row?.defaultValue).toBe('');
+    }
+    expect(history).toHaveLength(0);
+
+    const key = SECRET_KEYS[0];
+    const row = rows.find((candidate) => candidate.key === key);
+    Object.assign(row ?? {}, { isSecret: false, category: null });
+    expectMasked((await requestSettings(app, `/settings/${key}`, 'PUT', { value })).data);
+    expect(row?.isSecret).toBe(true);
+    expect(row?.category).toBe('slack');
+    Object.assign(row ?? {}, { isSecret: false, category: null });
+    const result = await requestSettings(app, '/settings', 'PATCH', { settings: { [key]: value } });
+    expectMasked(result.items?.find((item) => item.key === key));
+    expect(row?.isSecret).toBe(true);
+    expect(row?.category).toBe('slack');
+  });
+
+  test('bulk writes and history use the transaction handle and propagate a write failure', async () => {
+    const [key, newKey] = SECRET_KEYS;
+    const failKey = 'settings-test.rejected';
+    const { db, writes } = makeSettingsDb(failKey);
+    const service = new SettingsService(db);
+    await service.setValue(key, crypto.randomUUID());
+    writes.length = 0;
+
+    await expect(
+      service.setMany({ [key]: crypto.randomUUID(), [newKey]: crypto.randomUUID(), [failKey]: 'rejected' }),
+    ).rejects.toThrow('injected write failure');
+    expect(writes.map(({ handle }) => handle)).toEqual(['transaction', 'transaction', 'transaction']);
+    expect(writes.map(({ table }) => table === settingChangeHistory)).toEqual([false, true, false]);
+  });
+
+  test('revision tracks row identity and time without using the setting values', async () => {
+    const { db, rows } = makeSettingsDb();
+    const service = new SettingsService(db);
+    const keys = Object.values(SLACK_APP_SETTINGS).map(({ key }) => key);
+    const [key] = SECRET_KEYS;
+    await service.setValue(key, 'marker-a');
+    const before = await service.revisionOf(keys);
+    expect(before).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const row = rows.find((candidate) => candidate.key === key);
+    Object.assign(row ?? {}, { value: 'marker-b' });
+    expect(await service.revisionOf([...keys].reverse())).toBe(before);
+
+    await service.setValue(key, 'marker-c');
+    const updated = await service.revisionOf(keys);
+    await service.delete(key);
+    const deleted = await service.revisionOf(keys);
+    await service.setValue(key, 'marker-c');
+    const recreated = await service.revisionOf(keys);
+    expect(new Set([before, updated, deleted, recreated]).size).toBe(4);
+    expect([updated, deleted, recreated].some((revision) => revision.includes('marker-'))).toBe(false);
   });
 });
 

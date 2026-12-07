@@ -19,6 +19,7 @@ function mountSlackRoutes(plugin: Record<string, unknown>): Hono<{ Variables: Ap
   app.onError(errorHandler);
   app.use('*', async (c, next) => {
     c.set('services', {
+      settings: { revisionOf: mock(async () => 'r'.repeat(43)) },
       instances: {
         getById: mock(async (id: string) => ({ id, channel: 'slack' })),
       },

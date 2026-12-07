@@ -722,6 +722,13 @@
       "when": 1790000000000,
       "tag": "0102_tenant_key_budget_used",
       "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1790100000000,
+      "tag": "0103_zenvia_media_hosts",
+      "breakpoints": true
     }
   ]
 }

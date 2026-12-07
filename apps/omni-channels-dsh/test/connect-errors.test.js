@@ -53,6 +53,15 @@ const defaults = endpoint => {
 const flow = type => mount(() => react.createElement(ui.LiveConnectFlow, {
   state: { page: { type } }, omni: {}, Tile: () => null, PreviewChip: () => null,
 }))
+const approvalFlow = async () => {
+  const view = flow('slack')
+  const choice = nodes(view.draw()).find(node => node.props?.role === 'radio' &&
+    node.children.some(child => child?.type === 'strong' && text(child) === 'Approve in Slack'))
+  assert.ok(choice)
+  choice.props.onClick()
+  await draw(view)
+  return view
+}
 const settings = () => mount(() => react.createElement(ui.ChannelSettings, {
   channel: { id: 'channel', type: 'whatsapp-business' }, writable: true,
   request: (...args) => answer(...args), refresh: async () => {},
@@ -133,16 +142,16 @@ const cases = [
   }],
   ['Slack result', 'Slack did not finish the sign-in. Try again.', async raw => {
     answer = async endpoint => endpoint === 'omni-slack-result' ? { status: 'error', message: raw } : defaults(endpoint)
-    const view = flow('slack'); await draw(view); await click(view, 'Connect with Slack'); await tick(view); return view
+    const view = await approvalFlow(); await click(view, 'Connect with Slack'); await tick(view); return view
   }],
   ['Slack poll exception', 'Could not refresh the Slack sign-in. Retrying soon.', async raw => {
-    failOn('omni-slack-result', raw); const view = flow('slack'); await draw(view); await click(view, 'Connect with Slack'); await tick(view); return view
+    failOn('omni-slack-result', raw); const view = await approvalFlow(); await click(view, 'Connect with Slack'); await tick(view); return view
   }],
   ['Slack start', 'Could not start the Slack sign-in. Try again.', async raw => {
-    failOn('omni-slack-start', raw); const view = flow('slack'); await draw(view); await click(view, 'Connect with Slack'); return view
+    failOn('omni-slack-start', raw); const view = await approvalFlow(); await click(view, 'Connect with Slack'); return view
   }],
   ['Slack setup read', 'Could not read Slack setup from Omni. Check for updates and try again.', async raw => {
-    failOn('omni-slack-app', raw); const view = flow('slack'); await draw(view); return view
+    failOn('omni-slack-app', raw); const view = await approvalFlow(); return view
   }],
   ['Slack setup save', 'Slack settings may have been saved. Check setup before trying again.', async raw => {
     const publicUrl = 'https://channels.example'
@@ -151,8 +160,20 @@ const cases = [
       if (name === 'omni-slack-app') return { configured: false, missing: ['server.public_url'], canConfigure: true, setupRevision: 'fixture', suggestedPublicUrl: publicUrl }
       return defaults(name)
     }
-    const view = flow('slack'); await draw(view)
+    const view = await approvalFlow()
     await click(view, 'Use this public URL')
+    return view
+  }],
+  ['Slack app reset', 'Slack setup may have been reset. Check setup before trying again.', async raw => {
+    answer = async name => {
+      if (name === 'omni-slack-app-reset') throw new Error(raw)
+      if (name === 'omni-slack-app') return { configured: true, missing: [], canConfigure: true, setupRevision: 'fixture', change: 'available' }
+      return defaults(name)
+    }
+    const view = await approvalFlow()
+    await click(view, 'Change Slack app')
+    await click(view, 'Reset Slack app')
+    await click(view, 'Reset Slack app')
     return view
   }],
   ['Business connect', 'Could not connect the Business number. Check its details and try again.', async raw => {
