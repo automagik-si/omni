@@ -172,7 +172,7 @@ export function omniActions(select, call) {
   const liveAct = (channelId, action, local, token) => {
     if (deleting.has(channelId)) return
     if (omniStore.getSnapshot().preview || !call) return local()
-    patchChannel(channelId, { busy: action, actionError: undefined })
+    patchChannel(channelId, { busy: action, actionError: undefined, actionErrorTransient: undefined })
     call('omni-channel-act', { id: channelId, action, ...(token ? { token } : {}) })
       .then(() => refreshLive(call))
       .then(() => patchChannel(channelId, { busy: undefined }), error => {
@@ -245,13 +245,19 @@ export function omniActions(select, call) {
       const channel = channelOf(before, channelId)
       if (before.preview || !call || !canWrite(before) || before.page.view !== 'channel' || before.page.channelId !== channelId
         || !channel || channel.busy || deleting.has(channelId)) return
-      patchChannel(channelId, { busy: 'token', actionError: undefined })
+      patchChannel(channelId, { busy: 'token', actionError: undefined, actionErrorTransient: undefined })
       try {
         await call('omni-slack-token-repair', { id: channelId, botToken, ...(appToken ? { appToken } : {}) })
+      } catch (error) {
+        patchChannel(channelId, { busy: undefined, actionError: slackTokenRepairProblem(error), actionErrorTransient: undefined })
+        return
+      }
+      try {
         await refreshLive(call)
         patchChannel(channelId, { busy: undefined })
       } catch (error) {
-        patchChannel(channelId, { busy: undefined, actionError: slackTokenRepairProblem(error) })
+        console.warn('Could not refresh after updating Slack tokens:', error)
+        patchChannel(channelId, { busy: undefined, actionError: t('Tokens saved, but the channel status could not refresh. Retrying soon.'), actionErrorTransient: true })
       }
     },
     // The preview's connect flow ends with a new sample channel; a live one with the channel
@@ -279,7 +285,7 @@ export function omniActions(select, call) {
       if (before.preview || !canWrite(before) || !call || !channel || channel.busy || deleting.has(channelId)) return
       deleting.add(channelId)
       dataGeneration += 1
-      patchChannel(channelId, { busy: 'delete', deleteError: undefined, actionError: undefined })
+      patchChannel(channelId, { busy: 'delete', deleteError: undefined, actionError: undefined, actionErrorTransient: undefined })
       try {
         await call('omni-channel-act', { id: channelId, action: 'delete' })
       } catch (error) {
@@ -374,7 +380,11 @@ export async function refreshLive(call) {
     abilities,
     preview: false,
     source: { kind: 'live', origin: reply.origin, at: Date.now() },
-    channels: reply.channels.map(channel => { const kept = channelOf(state, channel.id); return kept?.busy || kept?.actionError || kept?.deleteError ? { ...channel, busy: kept.busy, actionError: kept.actionError, deleteError: kept.deleteError } : channel }),
+    channels: reply.channels.map(channel => {
+      const kept = channelOf(state, channel.id)
+      const actionError = kept?.actionErrorTransient ? undefined : kept?.actionError
+      return kept?.busy || actionError || kept?.deleteError ? { ...channel, busy: kept.busy, actionError, deleteError: kept.deleteError } : channel
+    }),
     chats: markSeen(state.seen, reply.chats),
     chatChannels: retainedChatChannels(state.preview ? { chats: [], messages: {}, seen: {} } : state, reply.chats),
     filter: reply.channels.some(channel => channel.id === state.filter) ? state.filter : null,

@@ -65,7 +65,7 @@ function validCredential(field, value) {
   return value.length <= max && /^[^\s\p{Cc}]+$/u.test(value) && !/^(?:[*•●]+|\.{3,}|…+|\[?(?:redacted|masked)\]?)$/iu.test(value)
 }
 
-export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change = false, onLeave, onTokens }) {
+export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change = false, onLeave, onTokens, onBusy }) {
   const confirmed = confirmedBase(app)
   const present = presentFields(app)
   const partial = !app.configured && present.length > 0
@@ -100,12 +100,16 @@ export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change 
     if (busy.current || !active()) return
     busy.current = true
     setSaving(true)
+    onBusy?.(true)
     setProblem(null)
     try {
       await action()
     } finally {
       busy.current = false
-      if (active()) setSaving(false)
+      if (active()) {
+        setSaving(false)
+        onBusy?.(false)
+      }
     }
   }
   const recheck = () => perform(async () => {
@@ -240,7 +244,7 @@ export function SlackAppSetup({ app, onStatus, active, Problem, Spinner, change 
           : h('button', { type: 'submit', className: 'oc-primary', disabled: saving }, t('Save and continue')),
         change ? h('button', { type: 'button', className: 'oc-link', disabled: saving, onClick: () => { setValues({}); onLeave() } }, t('Back to join options'))
           : h('p', { className: 'oc-fine' }, rich('No public address? {link}', {
-            link: h('button', { type: 'button', className: 'oc-link', onClick: onTokens }, t('Paste the tokens')),
+            link: h('button', { type: 'button', className: 'oc-link', disabled: saving, onClick: () => { if (!busy.current) onTokens?.() } }, t('Paste the tokens')),
           }))),
       saving ? h(Spinner, { text: t('Checking Slack setup…') }) : null))
   const removal = t('This removes four saved credentials from Omni. Set up a Slack app again to use Approve in Slack.')

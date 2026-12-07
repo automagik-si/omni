@@ -447,3 +447,24 @@ test('Slack repair stays busy through refresh and uses a fixed line for an unexp
   assert.equal(channel().busy, undefined)
   assert.equal(channel().actionError, 'Could not reconnect. Check both tokens and try again.')
 })
+
+test('Slack repair reports a refresh failure separately and clears it on the next successful poll', async () => {
+  const patch = { ...CHANNEL, type: 'slack', status: 'attention', tokenFix: true }
+  const channel = () => omniStore.getSnapshot().channels[0]
+  omniStore.set({ ...fresh, preview: false, source: { kind: 'live' }, abilities: { changeChannels: true },
+    channels: [patch], page: { view: 'channel', channelId: patch.id }, link: { origin: 'omni.example.com', version: '2.261206.4' },
+  })
+  let failOverview = true
+  const call = async name => {
+    if (name === 'omni-slack-token-repair') return { ok: true }
+    if (name === 'omni-overview' && failOverview) throw new Error('Overview unavailable')
+    return overview([{ ...patch, status: 'connected', tokenFix: false }])
+  }
+  await omniActions(() => {}, call).fixSlackTokens(patch.id, 'xoxb-synthetic-store-test', '')
+  assert.equal(channel().busy, undefined)
+  assert.equal(channel().actionError, 'Tokens saved, but the channel status could not refresh. Retrying soon.')
+  failOverview = false
+  await refreshLive(call)
+  assert.equal(channel().status, 'connected')
+  assert.equal(channel().actionError, undefined)
+})

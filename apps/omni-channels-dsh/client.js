@@ -11750,7 +11750,7 @@ function omniActions(select, call2) {
   const liveAct = (channelId, action2, local, token) => {
     if (deleting.has(channelId)) return;
     if (omniStore.getSnapshot().preview || !call2) return local();
-    patchChannel(channelId, { busy: action2, actionError: void 0 });
+    patchChannel(channelId, { busy: action2, actionError: void 0, actionErrorTransient: void 0 });
     call2("omni-channel-act", { id: channelId, action: action2, ...token ? { token } : {} }).then(() => refreshLive(call2)).then(() => patchChannel(channelId, { busy: void 0 }), (error) => {
       console.warn("Could not change the channel:", error);
       patchChannel(channelId, { busy: void 0, actionError: t("Could not change this channel. Try again.") });
@@ -11816,13 +11816,19 @@ function omniActions(select, call2) {
       const before = omniStore.getSnapshot();
       const channel = channelOf(before, channelId);
       if (before.preview || !call2 || !canWrite(before) || before.page.view !== "channel" || before.page.channelId !== channelId || !channel || channel.busy || deleting.has(channelId)) return;
-      patchChannel(channelId, { busy: "token", actionError: void 0 });
+      patchChannel(channelId, { busy: "token", actionError: void 0, actionErrorTransient: void 0 });
       try {
         await call2("omni-slack-token-repair", { id: channelId, botToken, ...appToken ? { appToken } : {} });
+      } catch (error) {
+        patchChannel(channelId, { busy: void 0, actionError: slackTokenRepairProblem(error), actionErrorTransient: void 0 });
+        return;
+      }
+      try {
         await refreshLive(call2);
         patchChannel(channelId, { busy: void 0 });
       } catch (error) {
-        patchChannel(channelId, { busy: void 0, actionError: slackTokenRepairProblem(error) });
+        console.warn("Could not refresh after updating Slack tokens:", error);
+        patchChannel(channelId, { busy: void 0, actionError: t("Tokens saved, but the channel status could not refresh. Retrying soon."), actionErrorTransient: true });
       }
     },
     // The preview's connect flow ends with a new sample channel; a live one with the channel
@@ -11858,7 +11864,7 @@ function omniActions(select, call2) {
       if (before.preview || !canWrite(before) || !call2 || !channel || channel.busy || deleting.has(channelId)) return;
       deleting.add(channelId);
       dataGeneration += 1;
-      patchChannel(channelId, { busy: "delete", deleteError: void 0, actionError: void 0 });
+      patchChannel(channelId, { busy: "delete", deleteError: void 0, actionError: void 0, actionErrorTransient: void 0 });
       try {
         await call2("omni-channel-act", { id: channelId, action: "delete" });
       } catch (error) {
@@ -11943,7 +11949,8 @@ async function refreshLive(call2) {
     source: { kind: "live", origin: reply.origin, at: Date.now() },
     channels: reply.channels.map((channel) => {
       const kept = channelOf(state, channel.id);
-      return kept?.busy || kept?.actionError || kept?.deleteError ? { ...channel, busy: kept.busy, actionError: kept.actionError, deleteError: kept.deleteError } : channel;
+      const actionError2 = kept?.actionErrorTransient ? void 0 : kept?.actionError;
+      return kept?.busy || actionError2 || kept?.deleteError ? { ...channel, busy: kept.busy, actionError: actionError2, deleteError: kept.deleteError } : channel;
     }),
     chats: markSeen(state.seen, reply.chats),
     chatChannels: retainedChatChannels(state.preview ? { chats: [], messages: {}, seen: {} } : state, reply.chats),
@@ -12166,7 +12173,7 @@ function validCredential(field, value) {
   const max = field === "clientId" ? 255 : 4096;
   return value.length <= max && /^[^\s\p{Cc}]+$/u.test(value) && !/^(?:[*•●]+|\.{3,}|…+|\[?(?:redacted|masked)\]?)$/iu.test(value);
 }
-function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spinner2, change = false, onLeave, onTokens }) {
+function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spinner2, change = false, onLeave, onTokens, onBusy }) {
   const confirmed = confirmedBase(app);
   const present = presentFields(app);
   const partial = !app.configured && present.length > 0;
@@ -12202,12 +12209,16 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
     if (busy.current || !active()) return;
     busy.current = true;
     setSaving(true);
+    onBusy?.(true);
     setProblem(null);
     try {
       await action2();
     } finally {
       busy.current = false;
-      if (active()) setSaving(false);
+      if (active()) {
+        setSaving(false);
+        onBusy?.(false);
+      }
     }
   };
   const recheck = () => perform(async () => {
@@ -12407,7 +12418,9 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
           setValues({});
           onLeave();
         } }, t("Back to join options")) : (0, import_react5.createElement)("p", { className: "oc-fine" }, rich("No public address? {link}", {
-          link: (0, import_react5.createElement)("button", { type: "button", className: "oc-link", onClick: onTokens }, t("Paste the tokens"))
+          link: (0, import_react5.createElement)("button", { type: "button", className: "oc-link", disabled: saving, onClick: () => {
+            if (!busy.current) onTokens?.();
+          } }, t("Paste the tokens"))
         }))
       ),
       saving ? (0, import_react5.createElement)(Spinner2, { text: t("Checking Slack setup…") }) : null
@@ -13013,6 +13026,8 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
   const [tokenBusy, setTokenBusy] = (0, import_react7.useState)(false);
   const [tokenChannel, setTokenChannel] = (0, import_react7.useState)(null);
   const tokenInProgress = (0, import_react7.useRef)(false);
+  const [setupBusy, setSetupBusy] = (0, import_react7.useState)(false);
+  const setupInProgress = (0, import_react7.useRef)(false);
   const [app, setApp] = (0, import_react7.useState)(void 0);
   const [changing, setChanging] = (0, import_react7.useState)(false);
   const [mode, setMode] = (0, import_react7.useState)("bot");
@@ -13096,7 +13111,7 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
     return () => clearTimeout(timer);
   }, [flow]);
   const start = async () => {
-    if (!writable || startInProgress.current || tokenInProgress.current || !active()) return;
+    if (!writable || startInProgress.current || tokenInProgress.current || setupInProgress.current || !active()) return;
     startInProgress.current = true;
     setStarting(true);
     setProblem(null);
@@ -13123,7 +13138,7 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
   const change = changing && capable && app.configured === true;
   const showChoice = writable && !flow && !done && !change && !starting && !tokenBusy && !tokenChannel && !(way === "approve" && app?.configured);
   const choose = (value) => {
-    if (!showChoice || startInProgress.current || tokenInProgress.current || !active()) return;
+    if (!showChoice || startInProgress.current || tokenInProgress.current || setupInProgress.current || !active()) return;
     setWay(value);
     setProblem(null);
     if (value === "approve" && app === void 0 && !loadingApp.current) void readApp();
@@ -13140,13 +13155,17 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
         ["tokens", t("Paste the tokens"), t("No public address needed.")]
       ].map(([value, title, hint]) => (0, import_react7.createElement)(
         "button",
-        { key: value, type: "button", role: "radio", "aria-checked": way === value, className: "oc-seg-opt", onClick: () => choose(value) },
+        { key: value, type: "button", role: "radio", "aria-checked": way === value, className: "oc-seg-opt", disabled: setupBusy, onClick: () => choose(value) },
         (0, import_react7.createElement)("strong", null, title),
         way === null ? (0, import_react7.createElement)("span", null, hint) : null
       ))
     )
   );
   const onTokens = () => choose("tokens");
+  const onSetupBusy = (busy) => {
+    setupInProgress.current = busy;
+    setSetupBusy(busy);
+  };
   let at2 = 0;
   let steps = ADD.slack.steps;
   let body = null;
@@ -13179,7 +13198,7 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
         (0, import_react7.createElement)("button", { type: "button", className: "oc-secondary", onClick: readApp }, t("Retry"))
       );
     } else if (setup) {
-      body = owner ? (0, import_react7.createElement)(SlackAppSetup, { key: "setup", app, onStatus: adoptStatus, onTokens, active, Problem, Spinner }) : (0, import_react7.createElement)(
+      body = owner ? (0, import_react7.createElement)(SlackAppSetup, { key: "setup", app, onStatus: adoptStatus, onTokens, onBusy: onSetupBusy, active, Problem, Spinner }) : (0, import_react7.createElement)(
         import_react7.Fragment,
         null,
         (0, import_react7.createElement)("h2", null, t("Slack isn't set up on this Omni yet")),
@@ -13189,7 +13208,7 @@ function SlackFlow({ type, omni: omni3, Tile: Tile2, PreviewChip: PreviewChip2, 
         }))
       );
     } else if (change) {
-      body = (0, import_react7.createElement)(SlackAppSetup, { key: "change", app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), active, Problem, Spinner });
+      body = (0, import_react7.createElement)(SlackAppSetup, { key: "change", app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), onBusy: onSetupBusy, active, Problem, Spinner });
     } else if (done) {
       body = (0, import_react7.createElement)(SlackConnected, { title: mode === "user" ? t("Slack connected") : t("Slack bot connected"), channel: { id: done.id, name: "Slack" }, omni: omni3 });
     } else if (flow) {
@@ -19772,6 +19791,7 @@ var STRINGS = {
   "New chats appear under Bots.": "新聊天会显示在 Bot 下方。",
   "Slack revoked this app’s access. Paste new tokens to reconnect.": "Slack 已撤销此应用的访问权限。请粘贴新令牌以重新连接。",
   "Could not reconnect. Check both tokens and try again.": "无法重新连接。请检查两个令牌后重试。",
+  "Tokens saved, but the channel status could not refresh. Retrying soon.": "令牌已保存，但无法刷新渠道状态。稍后会重试。",
   "Update tokens and reconnect": "更新令牌并重新连接",
   // History review cards (history-cards.js).
   "This window only reads the team; open the team where it runs to act.": "此窗口只能查看团队。请在团队运行的位置打开它以执行操作。",

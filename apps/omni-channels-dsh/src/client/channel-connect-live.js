@@ -322,6 +322,8 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   const [tokenBusy, setTokenBusy] = useState(false)
   const [tokenChannel, setTokenChannel] = useState(null)
   const tokenInProgress = useRef(false)
+  const [setupBusy, setSetupBusy] = useState(false)
+  const setupInProgress = useRef(false)
   const [app, setApp] = useState(undefined)
   const [changing, setChanging] = useState(false)
   const [mode, setMode] = useState('bot')
@@ -397,7 +399,7 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
     return () => clearTimeout(timer)
   }, [flow])
   const start = async () => {
-    if (!writable || startInProgress.current || tokenInProgress.current || !active()) return
+    if (!writable || startInProgress.current || tokenInProgress.current || setupInProgress.current || !active()) return
     startInProgress.current = true
     setStarting(true)
     setProblem(null)
@@ -422,7 +424,7 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
   const change = changing && capable && app.configured === true
   const showChoice = writable && !flow && !done && !change && !starting && !tokenBusy && !tokenChannel && !(way === 'approve' && app?.configured)
   const choose = value => {
-    if (!showChoice || startInProgress.current || tokenInProgress.current || !active()) return
+    if (!showChoice || startInProgress.current || tokenInProgress.current || setupInProgress.current || !active()) return
     setWay(value)
     setProblem(null)
     if (value === 'approve' && app === undefined && !loadingApp.current) void readApp()
@@ -432,9 +434,10 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
     h('div', { className: way === null ? 'oc-seg' : 'oc-seg oc-seg-slim', role: 'radiogroup', 'aria-label': t('How to connect Slack') },
       [['approve', t('Approve in Slack'), t('Needs a public HTTPS address.')],
         ['tokens', t('Paste the tokens'), t('No public address needed.')]].map(([value, title, hint]) =>
-        h('button', { key: value, type: 'button', role: 'radio', 'aria-checked': way === value, className: 'oc-seg-opt', onClick: () => choose(value) },
+        h('button', { key: value, type: 'button', role: 'radio', 'aria-checked': way === value, className: 'oc-seg-opt', disabled: setupBusy, onClick: () => choose(value) },
           h('strong', null, title), way === null ? h('span', null, hint) : null))))
   const onTokens = () => choose('tokens')
+  const onSetupBusy = busy => { setupInProgress.current = busy; setSetupBusy(busy) }
   let at = 0
   let steps = ADD.slack.steps
   let body = null
@@ -456,14 +459,14 @@ function SlackFlow({ type, omni, Tile, PreviewChip, writable }) {
         h(Problem, { text: t('Could not read Slack setup from Omni. Check for updates and try again.') }),
         h('button', { type: 'button', className: 'oc-secondary', onClick: readApp }, t('Retry')))
     } else if (setup) {
-      body = owner ? h(SlackAppSetup, { key: 'setup', app, onStatus: adoptStatus, onTokens, active, Problem, Spinner })
+      body = owner ? h(SlackAppSetup, { key: 'setup', app, onStatus: adoptStatus, onTokens, onBusy: onSetupBusy, active, Problem, Spinner })
         : h(Fragment, null, h('h2', null, t('Slack isn\'t set up on this Omni yet')),
           h('p', null, t('This Omni link cannot change Omni’s global settings. Configure the Slack app in Omni’s settings or CLI, or reconnect with an admin key where supported.')),
           h('p', { className: 'oc-fine' }, rich('No public address? {link}', {
             link: h('button', { type: 'button', className: 'oc-link', onClick: onTokens }, t('Paste the tokens')),
           })))
     } else if (change) {
-      body = h(SlackAppSetup, { key: 'change', app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), active, Problem, Spinner })
+      body = h(SlackAppSetup, { key: 'change', app, change: true, onStatus: adoptStatus, onLeave: () => setChanging(false), onBusy: onSetupBusy, active, Problem, Spinner })
     } else if (done) {
       body = h(SlackConnected, { title: mode === 'user' ? t('Slack connected') : t('Slack bot connected'), channel: { id: done.id, name: 'Slack' }, omni })
     } else if (flow) {

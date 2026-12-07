@@ -100,6 +100,7 @@ export const STRINGS = {
   'New chats appear under Bots.': '新聊天会显示在 Bot 下方。',
   'Slack revoked this app’s access. Paste new tokens to reconnect.': 'Slack 已撤销此应用的访问权限。请粘贴新令牌以重新连接。',
   'Could not reconnect. Check both tokens and try again.': '无法重新连接。请检查两个令牌后重试。',
+  'Tokens saved, but the channel status could not refresh. Retrying soon.': '令牌已保存，但无法刷新渠道状态。稍后会重试。',
   'Update tokens and reconnect': '更新令牌并重新连接',
   // History review cards (history-cards.js).
   'This window only reads the team; open the team where it runs to act.': '此窗口只能查看团队。请在团队运行的位置打开它以执行操作。',

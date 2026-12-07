@@ -399,3 +399,27 @@ for (const [code, message] of [
   assert.equal(button(ui, 'Change Slack app'), undefined)
   assert.equal(button(ui, 'Reset Slack app'), undefined)
 })
+
+test('Slack setup blocks switching to tokens while a save is pending and allows it when idle', async t => {
+  let failSave
+  answer = name => name === 'omni-slack-app' ? prepared : new Promise((_, reject) => { failSave = reject })
+  const ui = view(t)
+  approve(ui)
+  await draw(ui)
+  fill(ui, CREDENTIALS)
+  const pending = submit(ui)
+  const tokenRadio = radio(ui, 'Paste the tokens')
+  const tokenLink = el(ui, 'button', node => node.props.className === 'oc-link' && text(node) === 'Paste the tokens')
+  assert.equal(tokenRadio.props.disabled, true)
+  assert.equal(tokenLink.props.disabled, true)
+  tokenRadio.props.onClick()
+  tokenLink.props.onClick()
+  assert.ok(value(ui, 'clientSecret'))
+  failSave(Object.assign(new Error('save timeout'), { code: 'bot/refused' }))
+  await pending
+  assert.match(text(ui.draw()), /Slack settings may have been saved/)
+  assert.ok(button(ui, 'Check Slack setup'))
+  assert.equal(radio(ui, 'Paste the tokens').props.disabled, false)
+  radio(ui, 'Paste the tokens').props.onClick()
+  assert.match(text(ui.draw()), /Paste your Slack tokens/)
+})
