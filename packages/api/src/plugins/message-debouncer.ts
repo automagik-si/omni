@@ -96,11 +96,30 @@ export interface MessageDebouncerOptions {
 // MessageDebouncer
 // ============================================================================
 
+export function getMessageDebounceKey(
+  instanceId: string,
+  chatId: string,
+  rawPayload?: Record<string, unknown>,
+): string {
+  const threadId = rawPayload?.threadId ?? rawPayload?.cancelThreadId ?? rawPayload?.threadTs;
+  const chatKey = `${instanceId}:${chatId}`;
+  return typeof threadId === 'string' && threadId ? `${chatKey}:${JSON.stringify(threadId)}` : chatKey;
+}
+
 export class MessageDebouncer {
   private buffers: Map<string, BufferedMessage[]> = new Map();
   private timers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   /** Chats with a flush in flight, mapped to the traceId of the batch being run. */
   private inFlight: Map<string, string | undefined> = new Map();
+  /** Flushes in progress, settled once their finally block has run; flushAll waits on them. */
+  private running: Map<string, Promise<void>> = new Map();
+  /**
+   * Set while flushAll runs, and for good after flushAll({ final: true }). While
+   * set nothing waits on a timer, which would die with the process: a message is
+   * dispatched when its chat has no turn running, and a turn that ends with
+   * messages pending dispatches them right away.
+   */
+  private draining = false;
   /** Timestamp of the first buffered message per chat — anchors the maxWaitMs cap. */
   private firstBufferedAt: Map<string, number> = new Map();
   /**
@@ -124,12 +143,8 @@ export class MessageDebouncer {
     this.options = options;
   }
 
-  private getChatKey(instanceId: string, chatId: string): string {
-    return `${instanceId}:${chatId}`;
-  }
-
   buffer(instanceId: string, chatId: string, message: BufferedMessage, config: DebounceConfig): void {
-    const chatKey = this.getChatKey(instanceId, chatId);
+    const chatKey = getMessageDebounceKey(instanceId, chatId, message.payload.rawPayload);
     const buffer = this.buffers.get(chatKey) ?? [];
     buffer.push(message);
     this.buffers.set(chatKey, buffer);
@@ -159,6 +174,10 @@ export class MessageDebouncer {
       return;
     }
 
+    if (this.draining) {
+      void this.flush(chatKey);
+      return;
+    }
     this.restartTimer(chatKey, config);
   }
 
@@ -169,20 +188,18 @@ export class MessageDebouncer {
    * snapshot (newer inbound exists) and may discard it; the finally-block
    * re-flush then answers everything with full context.
    */
-  hasPending(instanceId: string, chatId: string): boolean {
-    return (this.buffers.get(this.getChatKey(instanceId, chatId))?.length ?? 0) > 0;
+  hasPending(instanceId: string, chatId: string, rawPayload?: Record<string, unknown>): boolean {
+    return (this.buffers.get(getMessageDebounceKey(instanceId, chatId, rawPayload))?.length ?? 0) > 0;
   }
 
   onUserTyping(instanceId: string, chatId: string, config: DebounceConfig): void {
-    const chatKey = this.getChatKey(instanceId, chatId);
-    // Don't restart the timer if this chat is currently being flushed — the
-    // finally-block re-flush will pick up any pending messages.  Restarting
-    // here would race with that re-flush and could cause a double-dispatch.
-    if (this.inFlight.has(chatKey)) return;
-    // 'presence' mode is sugar for fixed + restartOnTyping + a max-wait cap, so
-    // typing always restarts its window regardless of the restartOnTyping flag.
     const restarts = config.restartOnTyping || config.mode === 'presence';
-    if (restarts && this.buffers.has(chatKey)) {
+    if (!restarts) return;
+    // Typing events are chat-scoped, so extend every buffered thread in that chat.
+    for (const [chatKey, messages] of this.buffers) {
+      const first = messages[0];
+      if (first?.metadata.instanceId !== instanceId || first.payload.chatId !== chatId) continue;
+      if (this.inFlight.has(chatKey)) continue;
       log.debug('Restarting debounce timer on user typing', { chatKey });
       this.restartTimer(chatKey, config, true);
     }
@@ -246,12 +263,21 @@ export class MessageDebouncer {
     if (!messages?.length) return;
 
     this.inFlight.set(chatKey, messages[0]?.metadata.traceId);
+    let settle = () => {};
+    this.running.set(
+      chatKey,
+      new Promise<void>((resolve) => {
+        settle = resolve;
+      }),
+    );
     try {
       await this.onFlush(chatKey, messages);
     } catch (error) {
       log.error('Error flushing debounced messages', { chatKey, error: String(error) });
     } finally {
       this.inFlight.delete(chatKey);
+      // Before any re-dispatch below, which registers its own running entry.
+      this.running.delete(chatKey);
 
       // Messages that arrived while we were processing. Re-arm the debounce
       // window instead of flushing right away: an immediate flush answers a
@@ -264,7 +290,11 @@ export class MessageDebouncer {
       // refuse to restart a live timer, and here there is no live timer at all
       // — the window must start fresh for this new batch.
       const pending = this.buffers.get(chatKey);
-      if (pending?.length) {
+      if (pending?.length && this.draining) {
+        // Shutdown: no timer will fire, and waiting for other chats' turns could
+        // run past the force-exit. This chat drains on its own.
+        void this.flush(chatKey);
+      } else if (pending?.length) {
         const config = this.lastConfig.get(chatKey);
         if (config) {
           this.restartTimer(chatKey, config, true);
@@ -277,6 +307,7 @@ export class MessageDebouncer {
       } else {
         this.lastConfig.delete(chatKey);
       }
+      settle();
     }
   }
 
@@ -288,15 +319,27 @@ export class MessageDebouncer {
    *
    * Reuses {@link flush} so the in-flight guard + finally-block re-flush
    * semantics are preserved (messages arriving mid-flush are re-flushed).
+   *
+   * With `final`, the debouncer stays draining afterwards: shutdown passes it so
+   * a message buffered after the flush is dispatched at once, not on a timer.
    */
-  async flushAll(): Promise<void> {
-    const chatKeys = [...this.buffers.keys()];
-    await Promise.all(chatKeys.map((chatKey) => this.flush(chatKey)));
+  async flushAll({ final = false }: { final?: boolean } = {}): Promise<void> {
+    // Wait for turns already running and flush the chats with no turn running.
+    // While draining, a turn that ends with messages pending dispatches them at
+    // once, so loop until nothing is buffered or running.
+    this.draining = true;
+    for (;;) {
+      const running = [...this.running.values()];
+      const idle = [...this.buffers.keys()].filter((chatKey) => !this.running.has(chatKey));
+      if (running.length === 0 && idle.length === 0) break;
+      await Promise.all([...running, ...idle.map((chatKey) => this.flush(chatKey))]);
+    }
     // flush() already clears per-key state; drop any residual timers/anchors
     // (e.g. empty windows) so the debouncer is left clean.
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.firstBufferedAt.clear();
+    this.draining = final;
   }
 
   clear(): void {
@@ -305,5 +348,7 @@ export class MessageDebouncer {
     this.timers.clear();
     this.firstBufferedAt.clear();
     this.inFlight.clear();
+    this.running.clear();
+    this.draining = false;
   }
 }

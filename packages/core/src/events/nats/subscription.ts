@@ -65,6 +65,13 @@ function extractSpanContextFromMessage(msg: JsMsg): SpanContext | null {
 }
 
 /**
+ * How long unsubscribe waits for the pull loop to stop and running handlers to
+ * finish. Well below the 40 s force-exit of the API process, leaving room for the
+ * NATS drain and the DB pool close.
+ */
+const SHUTDOWN_GRACE_MS = 8_000;
+
+/**
  * Options for creating a subscription wrapper
  */
 export interface SubscriptionWrapperOptions extends SubscribeOptions {
@@ -72,6 +79,8 @@ export interface SubscriptionWrapperOptions extends SubscribeOptions {
   pattern: string;
   /** The consumer messages iterator */
   consumer: ConsumerMessages;
+  /** How long unsubscribe waits; defaults to SHUTDOWN_GRACE_MS. Tests shorten it. */
+  shutdownGraceMs?: number;
   /** Handler function for events */
   handler: GenericEventHandler;
   /** Optional callback when event processing fails permanently */
@@ -102,8 +111,10 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
     maxRetries = DEFAULT_CONSUMER_CONFIG.maxRetries,
     retryDelayMs = DEFAULT_CONSUMER_CONFIG.retryDelayMs,
     concurrency = 1,
+    orderingKey,
     onDeadLetter,
     onQuarantine,
+    shutdownGraceMs = SHUTDOWN_GRACE_MS,
   } = options;
 
   const subscriptionId = crypto.randomUUID();
@@ -111,6 +122,11 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   let isActive = true;
   let activeCount = 0;
   const pendingMessages: Array<() => void> = [];
+  let onIdle: (() => void) | null = null;
+  let stopping: Promise<void> | undefined;
+  // Last queued run per ordering key; a message starts after the previous one
+  // with its key settles. Waiting messages hold a slot, so memory stays bounded.
+  const keyed = keyedQueue();
 
   // Start message processing loop
   processMessages();
@@ -118,17 +134,22 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   async function processMessages(): Promise<void> {
     try {
       for await (const msg of consumer) {
-        if (!isActive) break;
-
         // Wait if at concurrency limit
-        if (activeCount >= concurrency) {
+        if (isActive && activeCount >= concurrency) {
           await new Promise<void>((resolve) => pendingMessages.push(resolve));
+        }
+
+        // Pulled but not started when shutdown began: hand it back now, or it
+        // stays ack-pending on the server until ack_wait expires.
+        if (!isActive) {
+          msg.nak();
+          continue;
         }
 
         activeCount++;
 
         // Process message without awaiting (fire and forget with semaphore)
-        processMessage(msg)
+        runInOrder(msg)
           .catch((error) => {
             log.error('Error processing message', { subscriptionId, error: String(error) });
           })
@@ -137,6 +158,7 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
             // Wake up next waiting message
             const next = pendingMessages.shift();
             if (next) next();
+            if (activeCount === 0) onIdle?.();
           });
       }
 
@@ -162,6 +184,13 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
         log.error('Consumer error', { subscriptionId, error: String(error) });
       }
     }
+  }
+
+  function runInOrder(msg: JsMsg): Promise<void> {
+    const key = orderingKey ? keyOf(msg, orderingKey) : null;
+    if (key === null) return processMessage(msg);
+    // A message whose turn comes after shutdown began goes back to the server.
+    return keyed.run(key, () => (isActive ? processMessage(msg) : msg.nak()));
   }
 
   async function processMessage(msg: JsMsg): Promise<void> {
@@ -216,6 +245,9 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
 
       // Inject NATS stream sequence into event metadata for offset tracking
       event.metadata.streamSequence = msg.info.streamSequence;
+      // Which delivery this is, counted from 1, so a handler can retry a condition
+      // that may clear (a target row not yet written) and give up before dead letter.
+      event.metadata.deliveryAttempt = msg.info.deliveryCount;
 
       // Hydrate trace context from inbound message headers (group 2.2 of
       // observability-hub) so any spans created by the handler attach as
@@ -237,25 +269,31 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
   }
 
   async function handleProcessingError(msg: JsMsg, event: OmniEvent, error: Error): Promise<void> {
-    const redeliveryCount = msg.info.redeliveryCount;
+    // nats.js counts deliveries from 1 (its redeliveryCount is the same number),
+    // so the retries already used are one less.
+    const attempt = msg.info.deliveryCount;
+    const retriesUsed = attempt - 1;
 
-    log.error('Handler error', {
+    // An expected wait (RetryLaterError) is not a failure: keep it out of the error log.
+    const failure = {
       subscriptionId,
       eventType: event.type,
-      attempt: redeliveryCount + 1,
+      attempt,
       maxAttempts: maxRetries + 1,
       error: error.message,
-    });
+    };
+    if (error instanceof RetryLaterError) log.debug('Handler asked to retry later', failure);
+    else log.error('Handler error', failure);
 
-    if (redeliveryCount < maxRetries) {
+    if (retriesUsed < maxRetries) {
       // Schedule retry with backoff
-      const delay = calculateBackoffDelay(redeliveryCount, retryDelayMs);
+      const delay = calculateBackoffDelay(retriesUsed, retryDelayMs);
       msg.nak(delay);
     } else {
       // Max retries exceeded, send to dead letter
       if (onDeadLetter) {
         try {
-          await onDeadLetter(event, error, redeliveryCount);
+          await onDeadLetter(event, error, retriesUsed);
         } catch (dlError) {
           log.error('Dead letter handler failed', { subscriptionId, error: String(dlError) });
         }
@@ -272,18 +310,78 @@ export function createSubscription(options: SubscriptionWrapperOptions): Subscri
     isAlive(): boolean {
       return isActive;
     },
-    async unsubscribe(): Promise<void> {
-      isActive = false;
-      abortController.abort();
-
-      try {
-        // Drain remaining messages
-        await consumer.close();
-      } catch {
-        // Ignore close errors
-      }
+    unsubscribe(): Promise<void> {
+      // A caller may stop a subscription early and the bus stops it again on
+      // close: both wait for the same shutdown.
+      stopping ??= stop();
+      return stopping;
     },
   };
+
+  async function stop(): Promise<void> {
+    isActive = false;
+    abortController.abort();
+
+    // Release the message waiting for a slot first: the loop hands it back,
+    // and close() only settles once the loop has moved on.
+    for (const wake of pendingMessages.splice(0)) wake();
+
+    // Stop pulling and let running handlers ack before the caller drains NATS
+    // and closes the DB pool. One deadline covers both, because a stuck
+    // handler also keeps the loop, and so close(), from finishing.
+    const closed = consumer.close().catch(() => {});
+    const idle =
+      activeCount === 0
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            onIdle = resolve;
+          });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), shutdownGraceMs);
+    });
+    const timedOut = await Promise.race([Promise.all([closed, idle]).then(() => false), expired]);
+    clearTimeout(timer);
+    if (timedOut) {
+      log.warn('Shutdown grace expired before the subscription stopped', { subscriptionId, pattern, activeCount });
+    }
+  }
+}
+
+/**
+ * Runs tasks with the same key one after another, in call order; tasks with
+ * different keys do not wait for each other. A failed task does not block the
+ * next one. A key is forgotten once its last task settles, so the map holds
+ * only keys with work in flight.
+ */
+export function keyedQueue() {
+  const tails = new Map<string, Promise<void>>();
+  return {
+    run(key: string, task: () => Promise<void> | void): Promise<void> {
+      const previous = tails.get(key) ?? Promise.resolve();
+      const run = previous.then(task);
+      const tail = run.catch(() => undefined);
+      tails.set(key, tail);
+      void tail.then(() => {
+        if (tails.get(key) === tail) tails.delete(key);
+      });
+      return run;
+    },
+    /** Keys with work in flight. */
+    size: () => tails.size,
+  };
+}
+
+/**
+ * Ordering key of a message. A message that does not parse gets its own key:
+ * processMessage terms it, and it must not hold up anything else.
+ */
+function keyOf(msg: JsMsg, orderingKey: (event: OmniEvent) => string): string {
+  try {
+    return orderingKey(parseMessage(msg));
+  } catch {
+    return `unparsed:${msg.info.streamSequence}`;
+  }
 }
 
 /**
@@ -347,6 +445,19 @@ export function createValidatedSubscription<T>(options: ValidatedSubscriptionOpt
 }
 
 /**
+ * Thrown by a handler when the event cannot apply yet but may on a later delivery,
+ * for example a delete whose target row another subscription has not written yet.
+ * It is retried with the normal backoff and logged at debug, not error. The handler
+ * decides when to stop throwing it (see `OmniEvent.metadata.deliveryAttempt`).
+ */
+export class RetryLaterError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RetryLaterError';
+  }
+}
+
+/**
  * Validation error class for identifying validation failures
  */
 export class ValidationError extends Error {
@@ -379,6 +490,12 @@ export class SubscriptionManager {
    * Add a subscription to track
    */
   add(subscription: Subscription): void {
+    const unsubscribe = subscription.unsubscribe.bind(subscription);
+    let stopping: Promise<void> | undefined;
+    subscription.unsubscribe = () => {
+      stopping ??= unsubscribe().finally(() => this.remove(subscription.id));
+      return stopping;
+    };
     this.subscriptions.set(subscription.id, subscription);
   }
 

@@ -54,7 +54,7 @@ postgresDescribe('Message Count Accuracy', () => {
     testChatId = chat.id;
   });
 
-  test('backward history keeps the newest summary, counts every insert, and leaves live behavior unchanged', async () => {
+  test('a late message, history or live, keeps the newest summary and counts every insert', async () => {
     const chat = await chatService.create({
       instanceId: testInstanceId,
       externalId: 'summary-history@s.whatsapp.net',
@@ -83,8 +83,9 @@ postgresDescribe('Message Count Accuracy', () => {
       create('sync', '2026-03-01', 'equal timestamp'),
     ]);
     expect(await summary()).toEqual({ at: '2026-03-01T00:00:00.000Z', preview: 'newest', count: 5 });
-    await create('realtime', '2026-02-15', 'live arrival');
-    expect(await summary()).toEqual({ at: '2026-02-15T00:00:00.000Z', preview: 'live arrival', count: 6 });
+    // A live message stored late (backlog, redelivery) does not roll the summary back either.
+    await create('realtime', '2026-02-15', 'late live arrival');
+    expect(await summary()).toEqual({ at: '2026-03-01T00:00:00.000Z', preview: 'newest', count: 6 });
   });
 
   test('should maintain accurate count when creating messages sequentially', async () => {

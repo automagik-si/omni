@@ -550,6 +550,23 @@ function voiceUpgradeDeps(): VoiceUpgradeDeps {
 /**
  * Set up graceful shutdown handlers
  */
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 40_000;
+
+/** How long a graceful shutdown may take before the process exits anyway (OMNI_SHUTDOWN_TIMEOUT_MS). */
+function loadShutdownTimeoutMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.OMNI_SHUTDOWN_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 5_000) {
+    shutdownLog.warn('Invalid shutdown timeout, using default', {
+      value: raw,
+      fallback: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+    });
+    return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  }
+  return parsed;
+}
+
 function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdown?: () => Promise<void>): void {
   if (earlyShutdown) {
     process.removeListener('SIGINT', earlyShutdown);
@@ -564,19 +581,19 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
 
     shutdownLog.info('Shutting down gracefully');
 
+    // Room for the subscription grace (8 s), the agent turns still running, the
+    // steps around them and the Sentry flush (5 s). Keep it a few seconds under
+    // the hosting platform's draining window (OMNI_SHUTDOWN_TIMEOUT_MS).
     const forceExitTimer = setTimeout(() => {
       shutdownLog.warn('Force exiting (timeout)');
       process.exit(1);
-    }, 15000);
+    }, loadShutdownTimeoutMs());
     forceExitTimer.unref();
 
     try {
       // Stop scheduler first
       shutdownLog.info('Stopping scheduler');
       stopScheduler();
-
-      shutdownLog.info('Stopping HTTP server');
-      server.stop();
 
       if (globalStreamSweeper) {
         shutdownLog.info('Stopping stream revocation sweeper');
@@ -593,6 +610,14 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
         shutdownLog.info('Stopping agent dispatcher');
         await globalDispatcherCleanup();
       }
+
+      // The HTTP server stops only now. Until here a channel webhook that still
+      // reaches this process (the platform takes a few seconds to route traffic
+      // away) is accepted and published, so the next process picks it up instead
+      // of the channel getting a refused connection. Agent turns that finished
+      // during the drain have also sent their replies by now.
+      shutdownLog.info('Stopping HTTP server');
+      server.stop();
 
       if (globalTurnMonitor) {
         shutdownLog.info('Stopping turn monitor');

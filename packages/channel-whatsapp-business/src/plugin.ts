@@ -771,20 +771,25 @@ export class WhatsAppBusinessPlugin extends BaseChannelPlugin {
       return false;
     }
 
-    if (msg.type === 'reaction') {
-      await this.handleInboundReaction(instanceId, msg);
-      return true;
+    try {
+      if (msg.type === 'reaction') {
+        await this.handleInboundReaction(instanceId, msg);
+        return true;
+      }
+
+      this.rememberInboundWamid(instanceId, msg.from, wamid);
+
+      return await this.emitMetaMessage(instanceId, msg, {
+        chatId: msg.from,
+        from: msg.from,
+        senderName: contacts?.find((c) => c.wa_id === msg.from)?.profile?.name,
+        timed: true,
+        meta: msg as unknown as Record<string, unknown>,
+      });
+    } catch (err) {
+      dedupeCache.release(instanceId, wamid);
+      throw err;
     }
-
-    this.rememberInboundWamid(instanceId, msg.from, wamid);
-
-    return this.emitMetaMessage(instanceId, msg, {
-      chatId: msg.from,
-      from: msg.from,
-      senderName: contacts?.find((c) => c.wa_id === msg.from)?.profile?.name,
-      timed: true,
-      meta: msg as unknown as Record<string, unknown>,
-    });
   }
 
   /**

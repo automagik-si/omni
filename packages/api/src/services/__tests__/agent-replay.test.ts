@@ -10,7 +10,13 @@ import type { EventBus } from '@omni/core';
 import type { Database } from '@omni/db';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { AgentReplayService, REPLAY_MAX_AGE_ENV, loadReplayMaxAgeMs } from '../agent-replay';
+import {
+  AgentReplayService,
+  REPLAY_MAX_AGE_ENV,
+  REPLAY_SETTLE_ENV,
+  loadReplayMaxAgeMs,
+  loadReplaySettleMs,
+} from '../agent-replay';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -546,6 +552,72 @@ describe('AgentReplayService replay max age', () => {
     expect(loadReplayMaxAgeMs({ [REPLAY_MAX_AGE_ENV]: String(3 * DAY_MS) })).toBe(DAY_MS);
     for (const invalid of ['0', '-1', '1.5', 'abc', '30m']) {
       expect(loadReplayMaxAgeMs({ [REPLAY_MAX_AGE_ENV]: invalid })).toBe(DAY_MS);
+    }
+  });
+});
+
+describe('AgentReplayService reconnect settle', () => {
+  test('waits the settle time before it reads the instance', async () => {
+    const order: string[] = [];
+    const db = createMockDb([createMockInstance({ lastSeenAt: new Date(Date.now() - 60_000) })], []);
+    const select = db.select;
+    db.select = mock((...args: unknown[]) => {
+      order.push('select');
+      return (select as (...a: unknown[]) => unknown)(...args);
+    }) as unknown as typeof db.select;
+    const sleep = mock(async (ms: number) => {
+      order.push(`sleep:${ms}`);
+    });
+    const service = new AgentReplayService(db, createMockEventBus(), 30 * 60 * 1000, 180_000, sleep);
+
+    await service.onInstanceConnect('inst-1');
+
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(order[0]).toBe('sleep:180000');
+    expect(order[1]).toBe('select');
+  });
+
+  test('replays only messages that arrived before the connect, not those that arrived during the wait', async () => {
+    const db = createMockDb([createMockInstance({ lastSeenAt: new Date(Date.now() - 60_000) })], []);
+    let connectedBy = 0;
+    const sleep = async () => {
+      connectedBy = Date.now();
+      await new Promise((r) => setTimeout(r, 20));
+    };
+    const service = new AgentReplayService(db, createMockEventBus(), 30 * 60 * 1000, 180_000, sleep);
+    const replay = mock(service.replayMissedMessages.bind(service));
+    service.replayMissedMessages = replay;
+
+    await service.onInstanceConnect('inst-1');
+
+    const [options] = replay.mock.calls[0] as unknown as [{ until?: Date }];
+    expect(options.until).toBeInstanceOf(Date);
+    expect(options.until?.getTime()).toBeLessThanOrEqual(connectedBy);
+    const result = await (replay.mock.results[0]?.value as Promise<{ until: Date }>);
+    expect(result.until.getTime()).toBe(options.until?.getTime() ?? -1);
+  });
+
+  test('without a settle time it replays at once, up to now, as before', async () => {
+    const db = createMockDb([createMockInstance({ lastSeenAt: new Date(Date.now() - 60_000) })], []);
+    const sleep = mock(async () => {});
+    const service = new AgentReplayService(db, createMockEventBus(), 30 * 60 * 1000, 0, sleep);
+    const replay = mock(service.replayMissedMessages.bind(service));
+    service.replayMissedMessages = replay;
+
+    await service.onInstanceConnect('inst-1');
+
+    expect(sleep).not.toHaveBeenCalled();
+    const [options] = replay.mock.calls[0] as unknown as [{ until?: Date }];
+    expect(options.until).toBeUndefined();
+  });
+
+  test('loadReplaySettleMs reads the env, allows 0 and ignores invalid values', () => {
+    expect(loadReplaySettleMs({})).toBe(180_000);
+    expect(loadReplaySettleMs({ [REPLAY_SETTLE_ENV]: '' })).toBe(180_000);
+    expect(loadReplaySettleMs({ [REPLAY_SETTLE_ENV]: '0' })).toBe(0);
+    expect(loadReplaySettleMs({ [REPLAY_SETTLE_ENV]: ' 90000 ' })).toBe(90_000);
+    for (const invalid of ['-1', '1.5', 'abc', '3m']) {
+      expect(loadReplaySettleMs({ [REPLAY_SETTLE_ENV]: invalid })).toBe(180_000);
     }
   });
 });

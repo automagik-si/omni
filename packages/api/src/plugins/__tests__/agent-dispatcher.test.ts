@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, mock } from 'bun:test';
 // spread the real exports or OmniError/createLogger/etc. become undefined for
 // every test file ordered after this one (the messages-route mock-bleed).
 import * as omniCoreReal from '@omni/core';
+import type { StreamDelta } from '@omni/core';
 import { instances } from '@omni/db';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -43,9 +44,13 @@ import {
   setupAgentDispatcher,
 } from '../agent-dispatcher';
 
+let streamingPlugin: unknown;
+let streamDeltas: StreamDelta[] = [];
+let afterStreamDelta: (() => Promise<void>) | undefined;
+
 // We need to mock the plugin loader to avoid real FS/channel-sdk imports
 mock.module('../loader', () => ({
-  getPlugin: mock(() => Promise.resolve(undefined)),
+  getPlugin: mock(() => Promise.resolve(streamingPlugin)),
 }));
 
 // Mock @omni/core selectively — only mock classes/functions the dispatcher needs.
@@ -68,6 +73,12 @@ mock.module('@omni/core', () => {
     }
     async trigger() {
       return { parts: ['mock response'], metadata: { runId: 'run-1', providerId: this.id, durationMs: 100 } };
+    }
+    async *triggerStream() {
+      for (const delta of streamDeltas) {
+        yield delta;
+        await afterStreamDelta?.();
+      }
     }
     async checkHealth() {
       return { healthy: true, latencyMs: 10 };
@@ -200,11 +211,25 @@ type SubscribeHandler = (event: Record<string, unknown>) => Promise<void>;
 
 function createMockEventBus() {
   const handlers = new Map<string, SubscribeHandler>();
+  // Stop order of the subscriptions, and an optional gate that holds one stop open.
+  const stopped: string[] = [];
+  const stopGates = new Map<string, Promise<void>>();
 
   return {
     handlers,
+    stopped,
+    stopGates,
     subscribe: mock(async (type: string, handler: SubscribeHandler, _options?: unknown) => {
       handlers.set(type, handler);
+      return {
+        id: `sub-${type}`,
+        pattern: `${type}.>`,
+        isAlive: () => !stopped.includes(type),
+        unsubscribe: async () => {
+          await stopGates.get(type);
+          stopped.push(type);
+        },
+      };
     }),
     publish: mock(async () => ({ seq: 1 })),
     connect: mock(async () => {}),
@@ -319,6 +344,148 @@ function createReactionEvent(overrides: Record<string, unknown> = {}) {
 // ============================================================================
 
 describe('agent-dispatcher', () => {
+  it('sends a fallback when a stream error deletes previously displayed content', async () => {
+    const visible: string[] = [];
+    const sendMessage = mock(async (_instanceId: string, message: { content: { text?: string } }) => {
+      visible.push(message.content.text ?? '');
+      return { externalId: 'fallback-message' };
+    });
+    const sender = {
+      onThinkingDelta: async () => {},
+      onContentDelta: async (delta: StreamDelta & { phase: 'content' }) => {
+        visible.push(delta.content);
+      },
+      onFinal: async () => {},
+      onError: mock(async () => {
+        visible.length = 0;
+        return false;
+      }),
+      abort: async () => {
+        visible.length = 0;
+      },
+    };
+    streamingPlugin = {
+      capabilities: { canStreamResponse: true },
+      createStreamSender: () => sender,
+      sendMessage,
+    };
+    streamDeltas = [
+      { phase: 'content', content: 'Partial reply' },
+      { phase: 'error', error: 'timeout' },
+    ];
+    __test__.resetProviderCaches();
+    try {
+      const message = {
+        payload: {
+          chatId: 'chat-stream',
+          from: 'user-1',
+          externalId: 'inbound-stream',
+          content: { type: 'text' as const, text: 'A question' },
+          rawPayload: {},
+        },
+        metadata: { instanceId: 'inst-1', traceId: 'trace-stream', channelType: 'discord' },
+        timestamp: Date.now(),
+      };
+      await __test__.dispatchToAgent(
+        createMockServices(),
+        createMockInstance({
+          agentStreamMode: true,
+          channel: 'discord',
+          agentInternalId: 'agent-1',
+        }) as unknown as Parameters<typeof __test__.dispatchToAgent>[1],
+        [message],
+        'dm',
+        'discord',
+        'chat-stream',
+        'user-1',
+        'person-1',
+        undefined,
+        'trace-stream',
+        undefined,
+        undefined,
+        mockDb,
+      );
+
+      expect(sender.onError).toHaveBeenCalledTimes(1);
+      expect(sendMessage).toHaveBeenCalled();
+      expect(visible).toEqual(['mock response']);
+    } finally {
+      streamingPlugin = undefined;
+      streamDeltas = [];
+      __test__.resetProviderCaches();
+    }
+  });
+
+  it.each(['paused', 'cancelled'] as const)('stops streaming when the chat is %s before more output', async (state) => {
+    const visible: string[] = [];
+    const sender = {
+      onThinkingDelta: async () => {},
+      onContentDelta: async (delta: StreamDelta & { phase: 'content' }) => {
+        visible.push(delta.content);
+      },
+      onFinal: async () => {},
+      onError: async () => {},
+      abort: async () => {},
+      cancel: async () => {},
+    };
+    streamingPlugin = { capabilities: { canStreamResponse: true }, createStreamSender: () => sender };
+    streamDeltas = [
+      { phase: 'content', content: 'Partial reply' },
+      { phase: 'content', content: 'Late reply' },
+    ];
+    if (state === 'cancelled') {
+      afterStreamDelta = async () => {
+        await cancelActiveAgentRun('inst-1', 'chat-stream', 'chat_paused');
+      };
+    }
+    const services = createMockServices({
+      chats: {
+        findByExternalIdSmart: async () => ({ settings: { agentPaused: state === 'paused' } }),
+      },
+    });
+    __test__.resetProviderCaches();
+    try {
+      await __test__.dispatchToAgent(
+        services,
+        createMockInstance({
+          agentStreamMode: true,
+          channel: 'discord',
+          agentInternalId: 'agent-1',
+        }) as unknown as Parameters<typeof __test__.dispatchToAgent>[1],
+        [
+          {
+            payload: {
+              chatId: 'chat-stream',
+              from: 'user-1',
+              externalId: 'inbound-stream',
+              content: { type: 'text', text: 'A question' },
+              rawPayload: {},
+            },
+            metadata: { instanceId: 'inst-1', traceId: 'trace-stream', channelType: 'discord' },
+            timestamp: Date.now(),
+          },
+        ],
+        'dm',
+        'discord',
+        'chat-stream',
+        'user-1',
+        'person-1',
+        undefined,
+        'trace-stream',
+        undefined,
+        undefined,
+        mockDb,
+      );
+
+      expect(visible).toEqual(state === 'paused' ? [] : ['Partial reply']);
+    } finally {
+      streamingPlugin = undefined;
+      streamDeltas = [];
+      afterStreamDelta = undefined;
+      __test__.resetProviderCaches();
+    }
+  });
+
   describe('human lifecycle observability helpers', () => {
     it('builds redacted-readable lifecycle attributes without raw PII or secrets', () => {
       const attributes = __test__.buildLifecycleSpanAttributes({
@@ -362,7 +529,7 @@ describe('agent-dispatcher', () => {
   // setupAgentDispatcher — subscribes to correct NATS subjects
   // ======================================================================
   describe('setupAgentDispatcher', () => {
-    it('subscribes to message.received, reaction.received, reaction.removed, presence.typing, media.processed, and agent.run.cancel_requested', async () => {
+    it('subscribes to inbound triggers, media completion, run cancellation, and chat pause', async () => {
       const eventBus = createMockEventBus();
       const services = createMockServices();
 
@@ -372,7 +539,7 @@ describe('agent-dispatcher', () => {
         mockDb,
       );
 
-      expect(eventBus.subscribe).toHaveBeenCalledTimes(6);
+      expect(eventBus.subscribe).toHaveBeenCalledTimes(7);
 
       // Verify event types subscribed
       const subscribedTypes = eventBus.subscribe.mock.calls.map((call: unknown[]) => call[0]);
@@ -382,8 +549,25 @@ describe('agent-dispatcher', () => {
       expect(subscribedTypes).toContain('presence.typing');
       expect(subscribedTypes).toContain('media.processed');
       expect(subscribedTypes).toContain('agent.run.cancel_requested');
+      expect(subscribedTypes).toContain('chat.handoff_activated');
 
       cleanup();
+    });
+
+    it('message.received pulls a small batch, so a serial lane does not hold messages past ack_wait', async () => {
+      const eventBus = createMockEventBus();
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        createMockServices(),
+        mockDb,
+      );
+      const call = eventBus.subscribe.mock.calls.find((c: unknown[]) => c[0] === 'message.received');
+      const options = call?.[2] as { batchSize?: number; concurrency?: number; maxRetries?: number };
+      // At about 1 s per message (several DB round trips), 10 queued messages wait
+      // about 10 s, well inside the 30 s ack_wait; the nats.js default of 100 does not.
+      expect(options.concurrency).toBe(1);
+      expect(options.batchSize).toBe(10);
+      await cleanup();
     });
 
     it('the 60s media sweep rejects and drops promises older than 10 minutes only', async () => {
@@ -424,6 +608,184 @@ describe('agent-dispatcher', () => {
       }
     });
 
+    it('shutdown stops the inbound triggers before the final flush and leaves media and cancel open', async () => {
+      const eventBus = createMockEventBus();
+      const agentRunner = {
+        getInstanceWithProvider: mock(async () =>
+          createMockInstance({
+            messageDebounceMode: 'fixed',
+            messageDebounceMinMs: 60_000,
+            messageDebounceMaxMs: 60_000,
+          }),
+        ),
+        getSenderName: mock(async () => 'User'),
+        run: mock(async () => ({
+          parts: ['final turn'],
+          metadata: { runId: 'r', sessionId: 's', status: 'completed' },
+        })),
+      };
+      const services = createMockServices({ agentRunner });
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        services,
+        mockDb,
+      );
+      await eventBus.fire('message.received', createMessageEvent());
+      expect(agentRunner.getSenderName).not.toHaveBeenCalled();
+
+      // Hold the message.received stop open: the buffered message must not flush yet,
+      // because a message taken after the flush would wait on a timer that dies with
+      // the process.
+      let release = () => {};
+      eventBus.stopGates.set(
+        'message.received',
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      );
+      const done = cleanup();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(agentRunner.getSenderName).not.toHaveBeenCalled();
+
+      release();
+      await done;
+      expect(agentRunner.getSenderName).toHaveBeenCalledTimes(1);
+      expect([...eventBus.stopped].sort()).toEqual([
+        'message.received',
+        'presence.typing',
+        'reaction.received',
+        'reaction.removed',
+      ]);
+    });
+
+    it('shutdown waits for an inbound handler that outlived the subscription grace and dispatches its message', async () => {
+      const eventBus = createMockEventBus();
+      let releaseHandler = () => {};
+      const handlerHeld = new Promise<void>((resolve) => {
+        releaseHandler = resolve;
+      });
+      let releaseTurn = () => {};
+      const turnHeld = new Promise<void>((resolve) => {
+        releaseTurn = resolve;
+      });
+      const agentRunner = {
+        // Holds the handler mid-flight, before it buffers, as a slow claim would.
+        getInstanceWithProvider: mock(async () => {
+          await handlerHeld;
+          return createMockInstance({
+            messageDebounceMode: 'fixed',
+            messageDebounceMinMs: 60_000,
+            messageDebounceMaxMs: 60_000,
+          });
+        }),
+        getSenderName: mock(async () => 'User'),
+        run: mock(async () => {
+          await turnHeld;
+          return { parts: ['late turn'], metadata: { runId: 'r', sessionId: 's', status: 'completed' } };
+        }),
+      };
+      const services = createMockServices({ agentRunner });
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        services,
+        mockDb,
+      );
+      const handled = eventBus.fire('message.received', createMessageEvent());
+
+      // The subscriptions stop at once, as if the grace had already expired.
+      let finished = false;
+      const done = cleanup().then(() => {
+        finished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(finished).toBe(false);
+
+      releaseHandler();
+      await handled;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // The late message is dispatched at once, and cleanup waits for its turn.
+      expect(agentRunner.run).toHaveBeenCalledTimes(1);
+      expect(finished).toBe(false);
+
+      releaseTurn();
+      await done;
+      expect(finished).toBe(true);
+    });
+
+    it('stops every active thread of a paused chat through a broadcast subscription', async () => {
+      const eventBus = createMockEventBus();
+      const cleanup = await setupAgentDispatcher(
+        eventBus as unknown as import('@omni/core').EventBus,
+        createMockServices({
+          chats: {
+            getById: async () => ({
+              id: 'chat-uuid',
+              instanceId: 'inst-1',
+              externalId: 'channel-1',
+              settings: { agentPaused: true },
+            }),
+          },
+        }),
+        mockDb,
+      );
+      const first = new AbortController();
+      const second = new AbortController();
+      const other = new AbortController();
+      const firstAbort = mock(async () => {});
+      const secondAbort = mock(async () => {});
+      const sender = (abort: typeof firstAbort) => ({
+        onThinkingDelta: async () => {},
+        onContentDelta: async () => {},
+        onFinal: async () => {},
+        onError: async () => {},
+        abort,
+      });
+      const keys = [
+        __test__.runAbortKey('inst-1', 'channel-1', 'thread-1'),
+        __test__.runAbortKey('inst-1', 'channel-1', 'thread-2'),
+        __test__.runAbortKey('inst-1', 'channel-2', 'thread-1'),
+      ];
+      __test__.activeRunAborts.set(keys[0]!, {
+        instanceId: 'inst-1',
+        chatId: 'channel-1',
+        controller: first,
+        startedAt: 0,
+        sender: sender(firstAbort),
+      });
+      __test__.activeRunAborts.set(keys[1]!, {
+        instanceId: 'inst-1',
+        chatId: 'channel-1',
+        controller: second,
+        startedAt: 0,
+        sender: sender(secondAbort),
+      });
+      __test__.activeRunAborts.set(keys[2]!, {
+        instanceId: 'inst-1',
+        chatId: 'channel-2',
+        controller: other,
+        startedAt: 0,
+      });
+      try {
+        // A missing subscriber on HEAD leaves both controllers live.
+        await eventBus.handlers.get('chat.handoff_activated')?.({
+          id: 'pause-event',
+          timestamp: Date.now(),
+          metadata: { instanceId: 'inst-1' },
+          payload: { chatId: 'chat-uuid', instanceId: 'inst-1', agentId: null, reason: 'agentPaused' },
+        });
+        expect(first.signal.aborted).toBe(true);
+        expect(second.signal.aborted).toBe(true);
+        expect(firstAbort).toHaveBeenCalledTimes(1);
+        expect(secondAbort).toHaveBeenCalledTimes(1);
+        expect(other.signal.aborted).toBe(false);
+        const subscription = eventBus.subscribe.mock.calls.find((call) => call[0] === 'chat.handoff_activated');
+        expect(subscription?.[2]).toEqual({ startFrom: 'new' });
+      } finally {
+        for (const key of keys) __test__.activeRunAborts.delete(key);
+        await cleanup();
+      }
+    });
+
     it('cancelActiveAgentRun resolves false when nothing is in flight (#914)', async () => {
       await expect(cancelActiveAgentRun('inst-none', 'chat-none', 'user_stop')).resolves.toBe(false);
     });
@@ -432,8 +794,8 @@ describe('agent-dispatcher', () => {
       const { activeRunAborts, runAbortKey } = __test__;
       const runA = { controller: new AbortController(), startedAt: Date.now() - 5_000 };
       const runB = { controller: new AbortController(), startedAt: Date.now() - 5_000 };
-      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-A'), runA);
-      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-B'), runB);
+      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-A'), { ...runA, instanceId: 'inst-1', chatId: 'C1' });
+      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-B'), { ...runB, instanceId: 'inst-1', chatId: 'C1' });
 
       try {
         await expect(cancelActiveAgentRun('inst-1', 'C1', 'user_stop', { threadId: 'thread-A' })).resolves.toBe(true);
@@ -449,7 +811,7 @@ describe('agent-dispatcher', () => {
       // Top-level mention / DM: the run registered without a threadId, but
       // Slack's stop event carries the thread_ts of the reply thread.
       const run = { controller: new AbortController(), startedAt: Date.now() - 5_000 };
-      activeRunAborts.set(runAbortKey('inst-1', 'C1'), run);
+      activeRunAborts.set(runAbortKey('inst-1', 'C1'), { ...run, instanceId: 'inst-1', chatId: 'C1' });
 
       try {
         await expect(cancelActiveAgentRun('inst-1', 'C1', 'user_stop', { threadId: '1234.5678' })).resolves.toBe(true);
@@ -463,7 +825,7 @@ describe('agent-dispatcher', () => {
       const { activeRunAborts, runAbortKey } = __test__;
       const stopPressedAt = Date.now() - 10_000;
       const newerRun = { controller: new AbortController(), startedAt: Date.now() };
-      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-A'), newerRun);
+      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-A'), { ...newerRun, instanceId: 'inst-1', chatId: 'C1' });
 
       try {
         await expect(
@@ -491,7 +853,7 @@ describe('agent-dispatcher', () => {
           cancel: cancelMock,
         },
       };
-      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-A'), run);
+      activeRunAborts.set(runAbortKey('inst-1', 'C1', 'thread-A'), { ...run, instanceId: 'inst-1', chatId: 'C1' });
 
       try {
         await expect(cancelActiveAgentRun('inst-1', 'C1', 'user_stop', { threadId: 'thread-A' })).resolves.toBe(true);

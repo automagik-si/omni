@@ -13,7 +13,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createLogger } from '@omni/core';
 import { sql } from 'drizzle-orm';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { createDb } from './client';
 import type { Database } from './client';
 import { DEFAULT_LARGE_TABLE_ROWS, checkOnlineDdlPreflight, onlineDdlPreflightMessage } from './online-ddl';
@@ -100,12 +100,26 @@ export async function applyMigrations(
     await tx.execute(sql`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK_ID})`);
     log.info('Migration advisory lock acquired');
 
-    await migrate(db, { migrationsFolder });
+    await tx.execute(sql`CREATE SCHEMA IF NOT EXISTS drizzle`);
+    await tx.execute(sql`CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (
+      id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint
+    )`);
+    const previous = await tx.execute<{ created_at: string }>(
+      sql`SELECT created_at FROM drizzle.__drizzle_migrations ORDER BY created_at DESC LIMIT 1`,
+    );
+    const lastApplied = previous[0] ? Number(previous[0].created_at) : undefined;
+    for (const migration of readMigrationFiles({ migrationsFolder })) {
+      if (lastApplied !== undefined && lastApplied >= migration.folderMillis) continue;
+      for (const statement of migration.sql) await tx.execute(sql.raw(statement));
+      await tx.execute(
+        sql`INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES (${migration.hash}, ${migration.folderMillis})`,
+      );
+    }
 
     // Guard: Drizzle silently skips migrations whose journal 'when' timestamp
     // is earlier than the last applied migration's created_at.
     // Detect this by comparing file count against applied row count.
-    const result = await db.execute(sql`SELECT count(*) AS count FROM drizzle.__drizzle_migrations`);
+    const result = await tx.execute(sql`SELECT count(*) AS count FROM drizzle.__drizzle_migrations`);
     const appliedCount = Number((result[0] as { count: string }).count);
 
     if (appliedCount < fileCount) {

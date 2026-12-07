@@ -28,13 +28,17 @@ ARG BUN_VERSION=1.4.4
 FROM oven/bun:${BUN_VERSION} AS manifests
 WORKDIR /src
 COPY package.json bun.lock ./
+COPY patches ./patches
 COPY packages ./packages
 COPY apps ./apps
 # Vendored file: tarballs (e.g. channel-whatsapp's baileys .tgz) are install
 # inputs too — bun install fails without them, and like the manifests they
-# only change when dependencies change.
+# only change when dependencies change. The same holds for patches/, the
+# `patchedDependencies` of package.json: the server bundle inlines the patched
+# postgres driver.
 RUN mkdir -p /manifests \
   && cp --parents package.json bun.lock /manifests/ \
+  && cp -r patches /manifests/ \
   && find packages apps -maxdepth 2 -name package.json -exec cp --parents {} /manifests/ \; \
   && find packages apps -path '*/vendor/*.tgz' -exec cp --parents {} /manifests/ \;
 

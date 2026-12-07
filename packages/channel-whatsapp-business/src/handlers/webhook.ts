@@ -134,7 +134,11 @@ export async function handleMetaWebhook(
     return new Response('OK', { status: 200 });
   }
 
-  await processValidatedPayload(plugin, validated.data);
+  try {
+    await processValidatedPayload(plugin, validated.data);
+  } catch {
+    return new Response('Service unavailable', { status: 503 });
+  }
 
   // Meta requires a fast 2xx. 200 with empty body is the canonical ack.
   return new Response('OK', { status: 200 });
@@ -574,6 +578,7 @@ async function emitInboundMessages(
         instanceId,
         err: String(err),
       });
+      throw err;
     }
   }
 }

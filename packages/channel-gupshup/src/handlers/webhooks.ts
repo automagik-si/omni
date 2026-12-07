@@ -208,14 +208,12 @@ function resolveInboundWebhook(
   if (simplified) {
     logger.info('[gupshup] simplified Entry-Flow payload normalized', {
       instanceId,
-      sender: simplified.sender,
     });
     return simplified;
   }
   logger.warn('[gupshup] webhook payload unrecognized shape (acking anyway)', {
     instanceId,
     errors: result.error.issues,
-    parsed,
   });
   // Fail-open: always ack so Gupshup doesn't retry.
   const parsedEventType =
@@ -284,7 +282,6 @@ function extractPayload(body: string, instanceId: string, logger: import('@omni/
     } catch {
       logger.warn('[gupshup] gupshupPayload inner value is not valid JSON', {
         instanceId,
-        bodyPreview: unwrapped.slice(0, 200),
       });
       return null;
     }
@@ -294,7 +291,7 @@ function extractPayload(body: string, instanceId: string, logger: import('@omni/
   try {
     parsed = JSON.parse(body);
   } catch {
-    logger.warn('[gupshup] body is not valid JSON', { instanceId, bodyPreview: body.slice(0, 200) });
+    logger.warn('[gupshup] body is not valid JSON', { instanceId });
     return null;
   }
 
@@ -369,7 +366,7 @@ export async function handleGupshupWebhook(
   logger.info('[gupshup] raw webhook received', {
     instanceId,
     contentType: request.headers.get('content-type'),
-    body,
+    size: body.length,
   });
 
   // Extract the actual Gupshup payload — handles multiple envelope formats:
@@ -379,7 +376,7 @@ export async function handleGupshupWebhook(
   const parsed = extractPayload(body, instanceId, logger);
 
   if (!parsed) {
-    // Can't parse at all — ack and move on, we already logged the raw body
+    // Can't parse at all — ack and move on.
     recordGupshupWebhookReceived(logger, {
       instanceId,
       event_type: 'unparsed',
@@ -428,7 +425,6 @@ export async function handleGupshupWebhook(
       event_type: webhook.event_type,
       messageHeaderEventType: webhook.messageHeader?.event_type,
       messageType: webhook.messageobj?.type,
-      sender: webhook.sender,
     });
   }
 
@@ -626,22 +622,27 @@ async function processInboundMessage(
   const threadId = webhook.contextobj?.contextid;
   const khalSessionHeaders = options.khalSessionId ? { 'x-khal-session-id': options.khalSessionId } : undefined;
 
-  await plugin.handleMessageReceived({
-    instanceId,
-    externalId: msg.id,
-    chatId: from,
-    from,
-    content,
-    rawPayload: {
-      ...webhook,
-      pushName: senderName,
-      ...(threadId ? { threadId } : {}),
-      ...(options.khalSessionId ? { khalSessionId: options.khalSessionId } : {}),
-      ...(khalSessionHeaders ? { headers: khalSessionHeaders } : {}),
-    } as unknown as Record<string, unknown>,
-    platformTimestamp,
-    replyTo,
-  });
+  try {
+    await plugin.handleMessageReceived({
+      instanceId,
+      externalId: msg.id,
+      chatId: from,
+      from,
+      content,
+      rawPayload: {
+        ...webhook,
+        pushName: senderName,
+        ...(threadId ? { threadId } : {}),
+        ...(options.khalSessionId ? { khalSessionId: options.khalSessionId } : {}),
+        ...(khalSessionHeaders ? { headers: khalSessionHeaders } : {}),
+      } as unknown as Record<string, unknown>,
+      platformTimestamp,
+      replyTo,
+    });
+  } catch (err) {
+    dedupeCache.release(instanceId, dedupeKey);
+    throw err;
+  }
   return true;
 }
 

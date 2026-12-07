@@ -262,6 +262,8 @@ export interface EventMetadata {
   ingestMode?: 'realtime' | 'history-sync';
   /** NATS stream sequence number (set by subscription handler, not by publisher) */
   streamSequence?: number;
+  /** NATS delivery count of this event, from 1 (set by subscription handler, not by publisher) */
+  deliveryAttempt?: number;
   /** Journey timing checkpoints: checkpoint name → Unix ms timestamp */
   timings?: Record<string, number>;
   /** agents.id UUID — set when an agent processes/sends this event */

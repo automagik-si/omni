@@ -35,7 +35,6 @@ async function harness(stored: Record<string, unknown> | null) {
         upsertLidMapping: async () => undefined,
         findOrCreateParticipant: async () => ({ participant: { displayName: null } }),
         recordParticipantActivity: async () => undefined,
-        updateLastMessage: async () => undefined,
       },
       messages: {
         findStoredInInstanceChat: findStored,
@@ -136,5 +135,34 @@ describe('message persistence skips a redelivered copy already stored', () => {
 
     expect(h.findOrCreateChat).toHaveBeenCalledTimes(1);
     expect(h.findOrCreateMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('an edit event does not move the chat summary', () => {
+  test('a received edit is stored with isEdit, an ordinary message without', async () => {
+    const edit = await harness(null);
+    await edit.handler('message.received')(received({ type: 'edit', text: 'oi' }, {}, { editedMessageId: 'wamid-0' }));
+    expect(edit.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: true });
+
+    const text = await harness(null);
+    await text.handler('message.received')(received({ type: 'text', text: 'oi' }));
+    expect(text.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: false });
+  });
+
+  test('a received edit flagged only by rawPayload.isEdited is stored with isEdit', async () => {
+    // Telegram marks an edit this way. With the original row missing it is created.
+    const edit = await harness(null);
+    await edit.handler('message.received')(received({ type: 'text', text: 'oi' }, {}, { isEdited: true }));
+    expect(edit.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: true });
+  });
+
+  test('a sent edit is stored with isEdit, an ordinary message without', async () => {
+    const edit = await harness(null);
+    await edit.handler('message.sent')(sent({ type: 'edit', text: 'oi' }));
+    expect(edit.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: true });
+
+    const text = await harness(null);
+    await text.handler('message.sent')(sent({ type: 'text', text: 'oi' }));
+    expect(text.findOrCreateMessage.mock.calls[0]?.at(2)).toMatchObject({ isEdit: false });
   });
 });
