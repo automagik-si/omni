@@ -37,6 +37,32 @@ export function threadReason(thread) {
   return typeof code === 'string' && Object.hasOwn(THREAD_REASONS, code)
     ? t(THREAD_REASONS[code]) : t('Not connected. Try reconnecting this chat.')
 }
+export const SLACK_BOT_TOKEN_ERROR = 'Paste a bot token that starts with xoxb-.'
+export const SLACK_APP_TOKEN_ERROR = 'Paste an app-level token that starts with xapp-.'
+const CONNECT_FAILED = 'Could not connect Slack. Check the tokens and try again.'
+const REPAIR_FAILED = 'Could not reconnect. Check both tokens and try again.'
+const COMMON_ERRORS = [
+  SLACK_BOT_TOKEN_ERROR, SLACK_APP_TOKEN_ERROR,
+  'This device\'s key can\'t change channels; ask your Omni\'s owner.',
+  'This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.',
+  'Slack is already being connected. Try again in a moment.',
+  'Send Slack tokens only to an Omni on this computer or over HTTPS.',
+]
+const CONNECT_ERRORS = [...COMMON_ERRORS, CONNECT_FAILED,
+  'Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.',
+  'Omni could not connect the Slack channel. Check Channels for the saved channel.',
+]
+const REPAIR_ERRORS = [...COMMON_ERRORS, REPAIR_FAILED]
+
+function tokenProblem(error, keys, fallback) {
+  if (error?.code === 'bot/read-only') return t('This window only reads the team; open the team where it runs to act.')
+  const message = error?.message
+  return t(keys.find(key => message === key || message === t(key)) ?? fallback)
+}
+
+export const slackTokenConnectProblem = error => tokenProblem(error, CONNECT_ERRORS, CONNECT_FAILED)
+export const slackTokenRepairProblem = error => tokenProblem(error, REPAIR_ERRORS, REPAIR_FAILED)
+
 const CHANNEL_PROBLEMS = Object.freeze({
   not_connected: 'Omni does not report this channel as connected.',
   token_revoked: 'The bot token was revoked in BotFather. Paste a new token to reconnect.',

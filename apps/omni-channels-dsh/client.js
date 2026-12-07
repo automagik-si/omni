@@ -9539,6 +9539,32 @@ function threadReason(thread) {
   const code = thread.reasonCode;
   return typeof code === "string" && Object.hasOwn(THREAD_REASONS, code) ? t(THREAD_REASONS[code]) : t("Not connected. Try reconnecting this chat.");
 }
+var SLACK_BOT_TOKEN_ERROR = "Paste a bot token that starts with xoxb-.";
+var SLACK_APP_TOKEN_ERROR = "Paste an app-level token that starts with xapp-.";
+var CONNECT_FAILED = "Could not connect Slack. Check the tokens and try again.";
+var REPAIR_FAILED = "Could not reconnect. Check both tokens and try again.";
+var COMMON_ERRORS = [
+  SLACK_BOT_TOKEN_ERROR,
+  SLACK_APP_TOKEN_ERROR,
+  "This device's key can't change channels; ask your Omni's owner.",
+  "This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.",
+  "Slack is already being connected. Try again in a moment.",
+  "Send Slack tokens only to an Omni on this computer or over HTTPS."
+];
+var CONNECT_ERRORS = [
+  ...COMMON_ERRORS,
+  CONNECT_FAILED,
+  "Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.",
+  "Omni could not connect the Slack channel. Check Channels for the saved channel."
+];
+var REPAIR_ERRORS = [...COMMON_ERRORS, REPAIR_FAILED];
+function tokenProblem(error, keys, fallback) {
+  if (error?.code === "bot/read-only") return t("This window only reads the team; open the team where it runs to act.");
+  const message = error?.message;
+  return t(keys.find((key) => message === key || message === t(key)) ?? fallback);
+}
+var slackTokenConnectProblem = (error) => tokenProblem(error, CONNECT_ERRORS, CONNECT_FAILED);
+var slackTokenRepairProblem = (error) => tokenProblem(error, REPAIR_ERRORS, REPAIR_FAILED);
 var CHANNEL_PROBLEMS = Object.freeze({
   not_connected: "Omni does not report this channel as connected.",
   token_revoked: "The bot token was revoked in BotFather. Paste a new token to reconnect.",
@@ -11565,155 +11591,6 @@ var OMNI_UPDATE_CSS = `
 .ox-progress{display:inline-flex;align-items:center;gap:8px;color:var(--bt-ink-2);font-size:13px}
 `;
 
-// src/client/slack-token-connect.js
-var import_react4 = require("react");
-var BOT_ERROR = "Paste a bot token that starts with xoxb-.";
-var APP_ERROR = "Paste an app-level token that starts with xapp-.";
-var CONNECT_FAILED = "Could not connect Slack. Check the tokens and try again.";
-var REPAIR_FAILED = "Could not reconnect. Check both tokens and try again.";
-var COMMON_ERRORS = [
-  BOT_ERROR,
-  APP_ERROR,
-  "This device's key can't change channels; ask your Omni's owner.",
-  "This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.",
-  "Slack is already being connected. Try again in a moment.",
-  "Send Slack tokens only to an Omni on this computer or over HTTPS."
-];
-var CONNECT_ERRORS = [
-  ...COMMON_ERRORS,
-  CONNECT_FAILED,
-  "Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.",
-  "Omni could not connect the Slack channel. Check Channels for the saved channel."
-];
-var REPAIR_ERRORS = [...COMMON_ERRORS, REPAIR_FAILED];
-function tokenProblem(error, keys, fallback) {
-  if (error?.code === "bot/read-only") return t("This window only reads the team; open the team where it runs to act.");
-  const message = error?.message;
-  return t(keys.find((key) => message === key || message === t(key)) ?? fallback);
-}
-var slackTokenRepairProblem = (error) => tokenProblem(error, REPAIR_ERRORS, REPAIR_FAILED);
-var validBotToken = (value) => value.length <= 4096 && /^xoxb-[A-Za-z0-9-]+$/.test(value);
-var validAppToken = (value) => value.length <= 4096 && /^xapp-[A-Za-z0-9-]+$/.test(value);
-function SlackTokenFields({ draft, errors, disabled, repair, onChange, Problem: Problem3 }) {
-  const fields = [
-    ["botToken", repair ? "New bot token" : "Bot token", void 0],
-    ["appToken", repair ? "New app-level token" : "App-Level Token", repair ? t("Already set. Leave blank to keep it.") : void 0]
-  ];
-  return fields.map(([name, label, placeholder]) => (0, import_react4.createElement)(
-    "label",
-    { key: name, className: "oc-field" },
-    (0, import_react4.createElement)("span", null, t(label)),
-    (0, import_react4.createElement)("input", {
-      name,
-      type: "password",
-      autoComplete: "off",
-      value: draft[name] ?? "",
-      placeholder,
-      disabled,
-      "aria-invalid": Boolean(errors[name]),
-      onChange: (event) => onChange(name, event.target.value)
-    }),
-    (0, import_react4.createElement)(Problem3, { text: errors[name] && t(errors[name]) })
-  ));
-}
-function useSlackTokens(repair) {
-  const [draft, setDraft] = (0, import_react4.useState)({});
-  const [errors, setErrors] = (0, import_react4.useState)({});
-  return {
-    draft,
-    errors,
-    onChange(name, value) {
-      setDraft((previous) => ({ ...previous, [name]: value }));
-      setErrors((previous) => ({ ...previous, [name]: null }));
-    },
-    validated() {
-      const botToken = (draft.botToken ?? "").trim();
-      const appToken = (draft.appToken ?? "").trim();
-      const botError = validBotToken(botToken) ? null : BOT_ERROR;
-      const appError = repair && !appToken || validAppToken(appToken) ? null : APP_ERROR;
-      setErrors({ botToken: botError, appToken: appError });
-      if (botError || appError) return null;
-      setDraft({});
-      return { botToken, appToken };
-    }
-  };
-}
-function SlackTokenConnect({ active, Problem: Problem3, Spinner: Spinner2, onBusy, onConnected }) {
-  const fields = useSlackTokens(false);
-  const [busy, setBusy] = (0, import_react4.useState)(false);
-  const [problem, setProblem] = (0, import_react4.useState)(null);
-  const submitting = (0, import_react4.useRef)(false);
-  const submit = async (event) => {
-    event.preventDefault();
-    if (submitting.current || !active()) return;
-    setProblem(null);
-    const input = fields.validated();
-    if (!input) return;
-    submitting.current = true;
-    setBusy(true);
-    onBusy(true);
-    try {
-      const made = await call("omni-slack-token-connect", input);
-      if (active()) onConnected(made);
-    } catch (error) {
-      if (active()) setProblem(tokenProblem(error, CONNECT_ERRORS, CONNECT_FAILED));
-    } finally {
-      if (active()) {
-        submitting.current = false;
-        setBusy(false);
-        onBusy(false);
-      }
-    }
-  };
-  return (0, import_react4.createElement)(
-    import_react4.Fragment,
-    null,
-    (0, import_react4.createElement)("h2", null, t("Connect your Slack app")),
-    (0, import_react4.createElement)(
-      "ol",
-      { className: "oc-numbered" },
-      (0, import_react4.createElement)("li", null, rich("Open your app in {slack}", { slack: (0, import_react4.createElement)("a", { href: "https://api.slack.com/apps", target: "_blank", rel: "noopener noreferrer" }, t("Slack’s app settings")) })),
-      (0, import_react4.createElement)("li", null, t("Under Socket Mode, turn Socket Mode on")),
-      (0, import_react4.createElement)("li", null, t("Under OAuth & Permissions, install the app to your workspace and copy the Bot User OAuth Token")),
-      (0, import_react4.createElement)("li", null, t("Under Basic Information, in App-Level Tokens, copy a token with connections:write and authorizations:read"))
-    ),
-    (0, import_react4.createElement)("p", { className: "oc-fine" }, t("Both tokens come from the same Slack app.")),
-    (0, import_react4.createElement)("p", { className: "oc-fine" }, t("The tokens stay with your Omni. This page never shows them again.")),
-    (0, import_react4.createElement)(
-      "form",
-      { className: "oc-field", onSubmit: submit },
-      (0, import_react4.createElement)(SlackTokenFields, { ...fields, disabled: busy, Problem: Problem3 }),
-      (0, import_react4.createElement)(
-        "div",
-        { className: "oc-row" },
-        (0, import_react4.createElement)("button", { type: "submit", className: "oc-primary", disabled: busy }, t("Connect")),
-        busy ? (0, import_react4.createElement)(Spinner2, { text: t("Connecting…") }) : null
-      ),
-      (0, import_react4.createElement)(Problem3, { text: problem })
-    )
-  );
-}
-var FieldProblem = ({ text }) => text ? (0, import_react4.createElement)("p", { className: "oc-problem", role: "alert" }, text) : null;
-function SlackTokenFix({ channel, omni: omni3 }) {
-  const fields = useSlackTokens(true);
-  const busy = Boolean(channel.busy);
-  return (0, import_react4.createElement)(
-    "form",
-    { className: "oc-field", onSubmit: (event) => {
-      event.preventDefault();
-      if (busy) return;
-      const input = fields.validated();
-      if (input) return omni3.fixSlackTokens(channel.id, input.botToken, input.appToken);
-    } },
-    (0, import_react4.createElement)(SlackTokenFields, { ...fields, disabled: busy, repair: true, Problem: FieldProblem }),
-    (0, import_react4.createElement)(
-      "div",
-      { className: "oc-row" },
-      (0, import_react4.createElement)("button", { type: "submit", className: "oc-primary", disabled: busy }, t("Update tokens and reconnect"))
-    )
-  );
-}
-
 // src/client/omni-store.js
 var CHANNELS_PANEL = "omni-channels";
 var CHAT_PANEL = "omni-chat";
@@ -12144,15 +12021,15 @@ function telegramChat(detail) {
 var stepState = (index, at2) => index < at2 ? "done" : index === at2 ? "now" : void 0;
 
 // src/client/meta-webhook-setup.js
-var import_react5 = require("react");
+var import_react4 = require("react");
 function MetaWebhookSetup({ request = call, initiallyOpen = false, writable = true }) {
-  const [open, setOpen] = (0, import_react5.useState)(initiallyOpen);
-  const [setup, setSetup] = (0, import_react5.useState)(null);
-  const [revealed, setRevealed] = (0, import_react5.useState)(false);
-  const [problem, setProblem] = (0, import_react5.useState)("");
-  const [copied, setCopied] = (0, import_react5.useState)("");
-  const [attempt, setAttempt] = (0, import_react5.useState)(0);
-  (0, import_react5.useEffect)(() => {
+  const [open, setOpen] = (0, import_react4.useState)(initiallyOpen);
+  const [setup, setSetup] = (0, import_react4.useState)(null);
+  const [revealed, setRevealed] = (0, import_react4.useState)(false);
+  const [problem, setProblem] = (0, import_react4.useState)("");
+  const [copied, setCopied] = (0, import_react4.useState)("");
+  const [attempt, setAttempt] = (0, import_react4.useState)(0);
+  (0, import_react4.useEffect)(() => {
     if (!open || !writable) return;
     let live = true;
     setSetup(null);
@@ -12179,43 +12056,43 @@ function MetaWebhookSetup({ request = call, initiallyOpen = false, writable = tr
     }
   };
   const allowed = writable && setup?.authorized === true;
-  return (0, import_react5.createElement)(
+  return (0, import_react4.createElement)(
     "section",
     { className: "oc-fix", "aria-label": "Meta webhook setup" },
-    (0, import_react5.createElement)("h3", null, t("Meta webhook setup")),
-    !open ? (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", onClick: () => setOpen(true) }, t("Show webhook setup")) : (0, import_react5.createElement)(
-      import_react5.Fragment,
+    (0, import_react4.createElement)("h3", null, t("Meta webhook setup")),
+    !open ? (0, import_react4.createElement)("button", { type: "button", className: "oc-secondary", onClick: () => setOpen(true) }, t("Show webhook setup")) : (0, import_react4.createElement)(
+      import_react4.Fragment,
       null,
-      !writable || setup?.authorized === false ? (0, import_react5.createElement)("p", null, t("Callback URL unavailable. To view webhook setup, ask an admin.")) : !setup && !problem ? (0, import_react5.createElement)("p", { role: "status" }, t("Loading webhook setup…")) : null,
-      allowed ? (0, import_react5.createElement)(
-        import_react5.Fragment,
+      !writable || setup?.authorized === false ? (0, import_react4.createElement)("p", null, t("Callback URL unavailable. To view webhook setup, ask an admin.")) : !setup && !problem ? (0, import_react4.createElement)("p", { role: "status" }, t("Loading webhook setup…")) : null,
+      allowed ? (0, import_react4.createElement)(
+        import_react4.Fragment,
         null,
-        (0, import_react5.createElement)(
+        (0, import_react4.createElement)(
           "label",
           { className: "oc-field" },
-          (0, import_react5.createElement)("span", null, t("Callback URL")),
-          (0, import_react5.createElement)("input", { "aria-label": "Callback URL", readOnly: true, value: setup.callbackUrl ?? "", placeholder: t("Not configured") })
+          (0, import_react4.createElement)("span", null, t("Callback URL")),
+          (0, import_react4.createElement)("input", { "aria-label": "Callback URL", readOnly: true, value: setup.callbackUrl ?? "", placeholder: t("Not configured") })
         ),
-        (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: !setup.callbackUrl, onClick: () => copy("url", setup.callbackUrl) }, t("Copy callback URL")),
-        !setup.callbackUrl ? (0, import_react5.createElement)("p", null, t("Ask an admin to set server.public_url or OMNI_PUBLIC_URL to the public HTTPS address of this Omni.")) : null,
-        (0, import_react5.createElement)(
+        (0, import_react4.createElement)("button", { type: "button", className: "oc-secondary", disabled: !setup.callbackUrl, onClick: () => copy("url", setup.callbackUrl) }, t("Copy callback URL")),
+        !setup.callbackUrl ? (0, import_react4.createElement)("p", null, t("Ask an admin to set server.public_url or OMNI_PUBLIC_URL to the public HTTPS address of this Omni.")) : null,
+        (0, import_react4.createElement)(
           "label",
           { className: "oc-field" },
-          (0, import_react5.createElement)("span", null, t("Verify token")),
-          (0, import_react5.createElement)("input", { "aria-label": "Verify token", readOnly: true, autoComplete: "off", type: revealed ? "text" : "password", value: setup.verifyToken ? revealed ? setup.verifyToken : "••••••••" : "", placeholder: t("Not configured") })
+          (0, import_react4.createElement)("span", null, t("Verify token")),
+          (0, import_react4.createElement)("input", { "aria-label": "Verify token", readOnly: true, autoComplete: "off", type: revealed ? "text" : "password", value: setup.verifyToken ? revealed ? setup.verifyToken : "••••••••" : "", placeholder: t("Not configured") })
         ),
-        (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: !setup.verifyToken, onClick: () => setRevealed((value) => !value) }, revealed ? t("Hide verify token") : t("Reveal verify token")),
-        (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: !setup.verifyToken, onClick: () => copy("token", setup.verifyToken) }, t("Copy verify token")),
-        !setup.verifyToken ? (0, import_react5.createElement)("p", null, t("Ask an admin to configure META_VERIFY_TOKEN on the Omni server.")) : null,
-        !setup.appSecretConfigured ? (0, import_react5.createElement)("p", null, t("Ask an admin to configure META_APP_SECRET on the Omni server before receiving webhooks.")) : null,
-        (0, import_react5.createElement)("p", null, t("Open Meta Developers, choose your app and its WhatsApp webhook configuration. Paste Callback URL and Verify token into the matching fields, then verify and save.")),
-        (0, import_react5.createElement)("a", { href: "https://developers.facebook.com/apps/", target: "_blank", rel: "noreferrer" }, t("Open Meta Developers")),
-        (0, import_react5.createElement)("p", { className: "oc-fine" }, t("The Verify token is not your Graph API access token. Connection alone does not verify the webhook; Meta must be able to reach this HTTPS URL.")),
-        copied ? (0, import_react5.createElement)("p", { role: "status" }, copied === "url" ? t("Callback URL copied") : t("Verify token copied")) : null
+        (0, import_react4.createElement)("button", { type: "button", className: "oc-secondary", disabled: !setup.verifyToken, onClick: () => setRevealed((value) => !value) }, revealed ? t("Hide verify token") : t("Reveal verify token")),
+        (0, import_react4.createElement)("button", { type: "button", className: "oc-secondary", disabled: !setup.verifyToken, onClick: () => copy("token", setup.verifyToken) }, t("Copy verify token")),
+        !setup.verifyToken ? (0, import_react4.createElement)("p", null, t("Ask an admin to configure META_VERIFY_TOKEN on the Omni server.")) : null,
+        !setup.appSecretConfigured ? (0, import_react4.createElement)("p", null, t("Ask an admin to configure META_APP_SECRET on the Omni server before receiving webhooks.")) : null,
+        (0, import_react4.createElement)("p", null, t("Open Meta Developers, choose your app and its WhatsApp webhook configuration. Paste Callback URL and Verify token into the matching fields, then verify and save.")),
+        (0, import_react4.createElement)("a", { href: "https://developers.facebook.com/apps/", target: "_blank", rel: "noreferrer" }, t("Open Meta Developers")),
+        (0, import_react4.createElement)("p", { className: "oc-fine" }, t("The Verify token is not your Graph API access token. Connection alone does not verify the webhook; Meta must be able to reach this HTTPS URL.")),
+        copied ? (0, import_react4.createElement)("p", { role: "status" }, copied === "url" ? t("Callback URL copied") : t("Verify token copied")) : null
       ) : null,
-      problem ? (0, import_react5.createElement)("p", { role: "alert" }, problem) : null,
-      writable ? (0, import_react5.createElement)("button", { type: "button", className: "oc-link", onClick: () => setAttempt((value) => value + 1) }, t("Reload webhook setup")) : null,
-      (0, import_react5.createElement)("button", { type: "button", className: "oc-link", onClick: () => {
+      problem ? (0, import_react4.createElement)("p", { role: "alert" }, problem) : null,
+      writable ? (0, import_react4.createElement)("button", { type: "button", className: "oc-link", onClick: () => setAttempt((value) => value + 1) }, t("Reload webhook setup")) : null,
+      (0, import_react4.createElement)("button", { type: "button", className: "oc-link", onClick: () => {
         setOpen(false);
         setSetup(null);
         setRevealed(false);
@@ -12227,7 +12104,7 @@ function MetaWebhookSetup({ request = call, initiallyOpen = false, writable = tr
 }
 
 // src/client/slack-app-setup.js
-var import_react6 = require("react");
+var import_react5 = require("react");
 var CALLBACK = "/api/v2/slack/oauth/callback";
 var URL_ERROR = "Enter an HTTPS public URL containing only the host and optional port.";
 var CHANGED = "Slack setup changed. Check setup before trying again.";
@@ -12281,16 +12158,16 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
   const confirmed = confirmedBase(app);
   const present = presentFields(app);
   const partial = !app.configured && present.length > 0;
-  const [publicUrl, setPublicUrl] = (0, import_react6.useState)(() => confirmed || app.suggestedPublicUrl || "");
-  const [values, setValues] = (0, import_react6.useState)({});
-  const [errors, setErrors] = (0, import_react6.useState)({});
-  const [replaceApp, setReplaceApp] = (0, import_react6.useState)(() => typeof app.resetComplete === "boolean" && partial);
-  const [problem, setProblem] = (0, import_react6.useState)(null);
-  const [checkNeeded, setCheckNeeded] = (0, import_react6.useState)(false);
-  const [saving, setSaving] = (0, import_react6.useState)(false);
-  const [armed, setArmed] = (0, import_react6.useState)(false);
-  const [lastReset, setLastReset] = (0, import_react6.useState)(() => typeof app.resetComplete === "boolean" ? resetResult(app) : null);
-  const busy = (0, import_react6.useRef)(false);
+  const [publicUrl, setPublicUrl] = (0, import_react5.useState)(() => confirmed || app.suggestedPublicUrl || "");
+  const [values, setValues] = (0, import_react5.useState)({});
+  const [errors, setErrors] = (0, import_react5.useState)({});
+  const [replaceApp, setReplaceApp] = (0, import_react5.useState)(() => typeof app.resetComplete === "boolean" && partial);
+  const [problem, setProblem] = (0, import_react5.useState)(null);
+  const [checkNeeded, setCheckNeeded] = (0, import_react5.useState)(false);
+  const [saving, setSaving] = (0, import_react5.useState)(false);
+  const [armed, setArmed] = (0, import_react5.useState)(false);
+  const [lastReset, setLastReset] = (0, import_react5.useState)(() => typeof app.resetComplete === "boolean" ? resetResult(app) : null);
+  const busy = (0, import_react5.useRef)(false);
   const missing = (key) => app.missing.includes(key);
   const capable = app.change === "available";
   const names = present.map(([, label]) => t(label)).join(", ");
@@ -12299,7 +12176,7 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
   const normalized = originInput(publicUrl, confirmed);
   const dirty = !confirmed || normalized !== confirmed;
   const callback = dirty ? normalized ? normalized + CALLBACK : null : app.redirectUrl;
-  (0, import_react6.useEffect)(() => {
+  (0, import_react5.useEffect)(() => {
     setArmed(false);
   }, [app.setupRevision]);
   const adopt = (fresh) => {
@@ -12390,17 +12267,17 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
     if (!allCredentialsPresent) resetNotice = t("Slack setup was only partly reset. Finish the reset, or enter all four credentials of one Slack app.");
     else resetNotice = lastReset.unchanged ? t("Slack app reset did not finish. Nothing was removed.") : t(RESET_AMBIGUOUS);
   }
-  return (0, import_react6.createElement)(
-    import_react6.Fragment,
+  return (0, import_react5.createElement)(
+    import_react5.Fragment,
     null,
-    (0, import_react6.createElement)("h2", null, change ? t("Change Slack app") : t("Set up your Slack app")),
-    change ? (0, import_react6.createElement)(import_react6.Fragment, null, (0, import_react6.createElement)("p", null, changeWarning()), (0, import_react6.createElement)("p", { className: "oc-fine" }, signInWarning())) : null,
-    (0, import_react6.createElement)("p", null, t("Use the public HTTPS address for this Omni. Changing it also changes the public address used by other integrations.")),
-    (0, import_react6.createElement)(
+    (0, import_react5.createElement)("h2", null, change ? t("Change Slack app") : t("Set up your Slack app")),
+    change ? (0, import_react5.createElement)(import_react5.Fragment, null, (0, import_react5.createElement)("p", null, changeWarning()), (0, import_react5.createElement)("p", { className: "oc-fine" }, signInWarning())) : null,
+    (0, import_react5.createElement)("p", null, t("Use the public HTTPS address for this Omni. Changing it also changes the public address used by other integrations.")),
+    (0, import_react5.createElement)(
       "label",
       { className: "oc-field" },
-      (0, import_react6.createElement)("span", null, t("Omni public URL")),
-      (0, import_react6.createElement)("input", {
+      (0, import_react5.createElement)("span", null, t("Omni public URL")),
+      (0, import_react5.createElement)("input", {
         type: "text",
         inputMode: "url",
         name: "publicUrl",
@@ -12412,19 +12289,19 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
           setErrors({ ...errors, publicUrl: null });
         }
       }),
-      (0, import_react6.createElement)(Problem3, { text: errors.publicUrl && t(errors.publicUrl) })
+      (0, import_react5.createElement)(Problem3, { text: errors.publicUrl && t(errors.publicUrl) })
     ),
-    callback ? (0, import_react6.createElement)(
+    callback ? (0, import_react5.createElement)(
       "label",
       { className: "oc-field" },
-      (0, import_react6.createElement)("span", null, dirty ? t("Slack redirect URL preview") : t("Slack redirect URL")),
-      (0, import_react6.createElement)("input", { type: "text", readOnly: true, value: callback, onFocus: (event) => event.target.select() })
+      (0, import_react5.createElement)("span", null, dirty ? t("Slack redirect URL preview") : t("Slack redirect URL")),
+      (0, import_react5.createElement)("input", { type: "text", readOnly: true, value: callback, onFocus: (event) => event.target.select() })
     ) : null,
-    (0, import_react6.createElement)(
+    (0, import_react5.createElement)(
       "div",
       { className: "oc-row" },
-      dirty ? (0, import_react6.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving || checkNeeded, onClick: () => submit("public-url") }, t("Use this public URL")) : null,
-      !dirty && app.manifestUrl && !checkNeeded && !saving ? (0, import_react6.createElement)("a", {
+      dirty ? (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving || checkNeeded, onClick: () => submit("public-url") }, t("Use this public URL")) : null,
+      !dirty && app.manifestUrl && !checkNeeded && !saving ? (0, import_react5.createElement)("a", {
         className: "oc-secondary",
         href: app.manifestUrl,
         target: "_blank",
@@ -12434,27 +12311,27 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
         }
       }, t("Create Slack App")) : null
     ),
-    (0, import_react6.createElement)("p", { className: "oc-fine" }, t("In Slack, find these values under Basic Information in App Credentials and App-Level Tokens. Give the app-level token connections:write and authorizations:read.")),
-    partial && !change ? (0, import_react6.createElement)(
+    (0, import_react5.createElement)("p", { className: "oc-fine" }, t("In Slack, find these values under Basic Information in App Credentials and App-Level Tokens. Give the app-level token connections:write and authorizations:read.")),
+    partial && !change ? (0, import_react5.createElement)(
       "div",
       null,
-      (0, import_react6.createElement)("label", null, (0, import_react6.createElement)("input", { type: "checkbox", checked: replaceApp, disabled: saving || checkNeeded, onChange: (event) => {
+      (0, import_react5.createElement)("label", null, (0, import_react5.createElement)("input", { type: "checkbox", checked: replaceApp, disabled: saving || checkNeeded, onChange: (event) => {
         setReplaceApp(event.target.checked);
         if (!event.target.checked && !missing(FIELDS.clientId[0])) setValues({ ...values, clientId: "" });
       } }), " ", t("Replace the Slack app"))
     ) : null,
-    replacing ? (0, import_react6.createElement)("p", { className: "oc-fine" }, t("Enter all four credentials from the same Slack app.")) : null,
-    (0, import_react6.createElement)(
+    replacing ? (0, import_react5.createElement)("p", { className: "oc-fine" }, t("Enter all four credentials from the same Slack app.")) : null,
+    (0, import_react5.createElement)(
       "form",
       { className: "oc-field", onSubmit: (event) => {
         event.preventDefault();
         return submit("credentials");
       } },
-      Object.entries(FIELDS).map(([name, [key, label]]) => (0, import_react6.createElement)(
+      Object.entries(FIELDS).map(([name, [key, label]]) => (0, import_react5.createElement)(
         "label",
         { key, className: "oc-field" },
-        (0, import_react6.createElement)("span", null, t(label)),
-        (0, import_react6.createElement)("input", {
+        (0, import_react5.createElement)("span", null, t(label)),
+        (0, import_react5.createElement)("input", {
           name,
           type: name === "clientId" ? "text" : "password",
           value: values[name] ?? "",
@@ -12469,45 +12346,169 @@ function SlackAppSetup({ app, onStatus, active, Problem: Problem3, Spinner: Spin
             setErrors({ ...errors, [name]: null });
           }
         }),
-        (0, import_react6.createElement)(Problem3, { text: errors[name] && t(errors[name]) })
+        (0, import_react5.createElement)(Problem3, { text: errors[name] && t(errors[name]) })
       )),
-      (0, import_react6.createElement)(
+      (0, import_react5.createElement)(
         "div",
         { className: "oc-row" },
-        checkNeeded ? (0, import_react6.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving, onClick: recheck }, t("Check Slack setup")) : (0, import_react6.createElement)("button", { type: "submit", className: "oc-primary", disabled: saving }, t("Save and continue")),
-        change ? (0, import_react6.createElement)("button", { type: "button", className: "oc-link", disabled: saving, onClick: () => {
+        checkNeeded ? (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving, onClick: recheck }, t("Check Slack setup")) : (0, import_react5.createElement)("button", { type: "submit", className: "oc-primary", disabled: saving }, t("Save and continue")),
+        change ? (0, import_react5.createElement)("button", { type: "button", className: "oc-link", disabled: saving, onClick: () => {
           setValues({});
           onLeave();
         } }, t("Back to join options")) : null
       ),
-      saving ? (0, import_react6.createElement)(Spinner2, { text: t("Checking Slack setup…") }) : null
+      saving ? (0, import_react5.createElement)(Spinner2, { text: t("Checking Slack setup…") }) : null
     ),
-    capable && present.length > 0 && !envHeld ? (0, import_react6.createElement)(
+    capable && present.length > 0 && !envHeld ? (0, import_react5.createElement)(
       "section",
       { className: "oc-danger", "aria-label": resetLabel },
-      (0, import_react6.createElement)(
+      (0, import_react5.createElement)(
         "div",
         null,
-        (0, import_react6.createElement)("strong", null, armed ? t("Reset the Slack app on this Omni?") : resetLabel),
-        armed ? (0, import_react6.createElement)(
-          import_react6.Fragment,
+        (0, import_react5.createElement)("strong", null, armed ? t("Reset the Slack app on this Omni?") : resetLabel),
+        armed ? (0, import_react5.createElement)(
+          import_react5.Fragment,
           null,
-          (0, import_react6.createElement)("span", null, changeWarning()),
-          (0, import_react6.createElement)("span", null, signInWarning()),
-          (0, import_react6.createElement)("span", null, resetDescription()),
-          confirmed ? (0, import_react6.createElement)("span", null, t("The saved public URL stays: {url}", { url: confirmed })) : null,
-          (0, import_react6.createElement)("span", null, t("Nothing is revoked or uninstalled in Slack."))
-        ) : (0, import_react6.createElement)("span", null, allCredentialsPresent ? resetDescription() : t("Omni still has these Slack app credentials: {names}", { names }))
+          (0, import_react5.createElement)("span", null, changeWarning()),
+          (0, import_react5.createElement)("span", null, signInWarning()),
+          (0, import_react5.createElement)("span", null, resetDescription()),
+          confirmed ? (0, import_react5.createElement)("span", null, t("The saved public URL stays: {url}", { url: confirmed })) : null,
+          (0, import_react5.createElement)("span", null, t("Nothing is revoked or uninstalled in Slack."))
+        ) : (0, import_react5.createElement)("span", null, allCredentialsPresent ? resetDescription() : t("Omni still has these Slack app credentials: {names}", { names }))
       ),
-      armed ? (0, import_react6.createElement)(
-        import_react6.Fragment,
+      armed ? (0, import_react5.createElement)(
+        import_react5.Fragment,
         null,
-        (0, import_react6.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving || checkNeeded, onClick: () => setArmed(false) }, t("Cancel")),
-        (0, import_react6.createElement)("button", { type: "button", className: "oc-danger-go oc-danger-armed", disabled: saving || checkNeeded, onClick: reset }, saving ? t("Resetting Slack app…") : resetLabel)
-      ) : (0, import_react6.createElement)("button", { type: "button", className: "oc-danger-go", disabled: saving || checkNeeded, onClick: () => setArmed(true) }, resetLabel)
+        (0, import_react5.createElement)("button", { type: "button", className: "oc-secondary", disabled: saving || checkNeeded, onClick: () => setArmed(false) }, t("Cancel")),
+        (0, import_react5.createElement)("button", { type: "button", className: "oc-danger-go oc-danger-armed", disabled: saving || checkNeeded, onClick: reset }, saving ? t("Resetting Slack app…") : resetLabel)
+      ) : (0, import_react5.createElement)("button", { type: "button", className: "oc-danger-go", disabled: saving || checkNeeded, onClick: () => setArmed(true) }, resetLabel)
     ) : null,
-    (0, import_react6.createElement)(Problem3, { text: resetNotice }),
-    (0, import_react6.createElement)(Problem3, { text: problem })
+    (0, import_react5.createElement)(Problem3, { text: resetNotice }),
+    (0, import_react5.createElement)(Problem3, { text: problem })
+  );
+}
+
+// src/client/slack-token-connect.js
+var import_react6 = require("react");
+var validBotToken = (value) => value.length <= 4096 && /^xoxb-[A-Za-z0-9-]+$/.test(value);
+var validAppToken = (value) => value.length <= 4096 && /^xapp-[A-Za-z0-9-]+$/.test(value);
+function SlackTokenFields({ draft, errors, disabled, repair, onChange, Problem: Problem3 }) {
+  const fields = [
+    ["botToken", repair ? "New bot token" : "Bot token", void 0],
+    ["appToken", repair ? "New app-level token" : "App-Level Token", repair ? t("Already set. Leave blank to keep it.") : void 0]
+  ];
+  return fields.map(([name, label, placeholder]) => (0, import_react6.createElement)(
+    "label",
+    { key: name, className: "oc-field" },
+    (0, import_react6.createElement)("span", null, t(label)),
+    (0, import_react6.createElement)("input", {
+      name,
+      type: "password",
+      autoComplete: "off",
+      value: draft[name] ?? "",
+      placeholder,
+      disabled,
+      "aria-invalid": Boolean(errors[name]),
+      onChange: (event) => onChange(name, event.target.value)
+    }),
+    (0, import_react6.createElement)(Problem3, { text: errors[name] && t(errors[name]) })
+  ));
+}
+function useSlackTokens(repair) {
+  const [draft, setDraft] = (0, import_react6.useState)({});
+  const [errors, setErrors] = (0, import_react6.useState)({});
+  return {
+    draft,
+    errors,
+    onChange(name, value) {
+      setDraft((previous) => ({ ...previous, [name]: value }));
+      setErrors((previous) => ({ ...previous, [name]: null }));
+    },
+    validated() {
+      const botToken = (draft.botToken ?? "").trim();
+      const appToken = (draft.appToken ?? "").trim();
+      const botError = validBotToken(botToken) ? null : SLACK_BOT_TOKEN_ERROR;
+      const appError = repair && !appToken || validAppToken(appToken) ? null : SLACK_APP_TOKEN_ERROR;
+      setErrors({ botToken: botError, appToken: appError });
+      if (botError || appError) return null;
+      setDraft({});
+      return { botToken, appToken };
+    }
+  };
+}
+function SlackTokenConnect({ active, Problem: Problem3, Spinner: Spinner2, onBusy, onConnected }) {
+  const fields = useSlackTokens(false);
+  const [busy, setBusy] = (0, import_react6.useState)(false);
+  const [problem, setProblem] = (0, import_react6.useState)(null);
+  const submitting = (0, import_react6.useRef)(false);
+  const submit = async (event) => {
+    event.preventDefault();
+    if (submitting.current || !active()) return;
+    setProblem(null);
+    const input = fields.validated();
+    if (!input) return;
+    submitting.current = true;
+    setBusy(true);
+    onBusy(true);
+    try {
+      const made = await call("omni-slack-token-connect", input);
+      if (active()) onConnected(made);
+    } catch (error) {
+      if (active()) setProblem(slackTokenConnectProblem(error));
+    } finally {
+      if (active()) {
+        submitting.current = false;
+        setBusy(false);
+        onBusy(false);
+      }
+    }
+  };
+  return (0, import_react6.createElement)(
+    import_react6.Fragment,
+    null,
+    (0, import_react6.createElement)("h2", null, t("Connect your Slack app")),
+    (0, import_react6.createElement)(
+      "ol",
+      { className: "oc-numbered" },
+      (0, import_react6.createElement)("li", null, rich("Open your app in {slack}", { slack: (0, import_react6.createElement)("a", { href: "https://api.slack.com/apps", target: "_blank", rel: "noopener noreferrer" }, t("Slack’s app settings")) })),
+      (0, import_react6.createElement)("li", null, t("Under Socket Mode, turn Socket Mode on")),
+      (0, import_react6.createElement)("li", null, t("Under OAuth & Permissions, install the app to your workspace and copy the Bot User OAuth Token")),
+      (0, import_react6.createElement)("li", null, t("Under Basic Information, in App-Level Tokens, copy a token with connections:write and authorizations:read"))
+    ),
+    (0, import_react6.createElement)("p", { className: "oc-fine" }, t("Both tokens come from the same Slack app.")),
+    (0, import_react6.createElement)("p", { className: "oc-fine" }, t("The tokens stay with your Omni. This page never shows them again.")),
+    (0, import_react6.createElement)(
+      "form",
+      { className: "oc-field", onSubmit: submit },
+      (0, import_react6.createElement)(SlackTokenFields, { ...fields, disabled: busy, Problem: Problem3 }),
+      (0, import_react6.createElement)(
+        "div",
+        { className: "oc-row" },
+        (0, import_react6.createElement)("button", { type: "submit", className: "oc-primary", disabled: busy }, t("Connect")),
+        busy ? (0, import_react6.createElement)(Spinner2, { text: t("Connecting…") }) : null
+      ),
+      (0, import_react6.createElement)(Problem3, { text: problem })
+    )
+  );
+}
+var FieldProblem = ({ text }) => text ? (0, import_react6.createElement)("p", { className: "oc-problem", role: "alert" }, text) : null;
+function SlackTokenFix({ channel, omni: omni3 }) {
+  const fields = useSlackTokens(true);
+  const busy = Boolean(channel.busy);
+  return (0, import_react6.createElement)(
+    "form",
+    { className: "oc-field", onSubmit: (event) => {
+      event.preventDefault();
+      if (busy) return;
+      const input = fields.validated();
+      if (input) return omni3.fixSlackTokens(channel.id, input.botToken, input.appToken);
+    } },
+    (0, import_react6.createElement)(SlackTokenFields, { ...fields, disabled: busy, repair: true, Problem: FieldProblem }),
+    (0, import_react6.createElement)(
+      "div",
+      { className: "oc-row" },
+      (0, import_react6.createElement)("button", { type: "submit", className: "oc-primary", disabled: busy }, t("Update tokens and reconnect"))
+    )
   );
 }
 

@@ -1,31 +1,7 @@
 import { createElement as h, Fragment, useRef, useState } from 'react'
 import { call, t } from './core.js'
 import { rich } from './omni-update.js'
-
-const BOT_ERROR = 'Paste a bot token that starts with xoxb-.'
-const APP_ERROR = 'Paste an app-level token that starts with xapp-.'
-const CONNECT_FAILED = 'Could not connect Slack. Check the tokens and try again.'
-const REPAIR_FAILED = 'Could not reconnect. Check both tokens and try again.'
-const COMMON_ERRORS = [
-  BOT_ERROR, APP_ERROR,
-  'This device\'s key can\'t change channels; ask your Omni\'s owner.',
-  'This Slack app is already connected here as a bot. Open that channel in Channels, or delete it before connecting again.',
-  'Slack is already being connected. Try again in a moment.',
-  'Send Slack tokens only to an Omni on this computer or over HTTPS.',
-]
-const CONNECT_ERRORS = [...COMMON_ERRORS, CONNECT_FAILED,
-  'Slack did not accept these tokens. Check both tokens and that Socket Mode is on, then try again.',
-  'Omni could not connect the Slack channel. Check Channels for the saved channel.',
-]
-const REPAIR_ERRORS = [...COMMON_ERRORS, REPAIR_FAILED]
-
-function tokenProblem(error, keys, fallback) {
-  if (error?.code === 'bot/read-only') return t('This window only reads the team; open the team where it runs to act.')
-  const message = error?.message
-  return t(keys.find(key => message === key || message === t(key)) ?? fallback)
-}
-
-export const slackTokenRepairProblem = error => tokenProblem(error, REPAIR_ERRORS, REPAIR_FAILED)
+import { SLACK_APP_TOKEN_ERROR, SLACK_BOT_TOKEN_ERROR, slackTokenConnectProblem } from './problem-words.js'
 
 const validBotToken = value => value.length <= 4096 && /^xoxb-[A-Za-z0-9-]+$/.test(value)
 const validAppToken = value => value.length <= 4096 && /^xapp-[A-Za-z0-9-]+$/.test(value)
@@ -54,8 +30,8 @@ function useSlackTokens(repair) {
     validated() {
       const botToken = (draft.botToken ?? '').trim()
       const appToken = (draft.appToken ?? '').trim()
-      const botError = validBotToken(botToken) ? null : BOT_ERROR
-      const appError = (repair && !appToken) || validAppToken(appToken) ? null : APP_ERROR
+      const botError = validBotToken(botToken) ? null : SLACK_BOT_TOKEN_ERROR
+      const appError = (repair && !appToken) || validAppToken(appToken) ? null : SLACK_APP_TOKEN_ERROR
       setErrors({ botToken: botError, appToken: appError })
       if (botError || appError) return null
       setDraft({})
@@ -82,7 +58,7 @@ export function SlackTokenConnect({ active, Problem, Spinner, onBusy, onConnecte
       const made = await call('omni-slack-token-connect', input)
       if (active()) onConnected(made)
     } catch (error) {
-      if (active()) setProblem(tokenProblem(error, CONNECT_ERRORS, CONNECT_FAILED))
+      if (active()) setProblem(slackTokenConnectProblem(error))
     } finally {
       if (active()) {
         submitting.current = false
