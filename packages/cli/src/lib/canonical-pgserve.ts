@@ -350,9 +350,11 @@ function isLegacyEmbeddedDatabaseUrl(url: string | undefined, serverConfig: Serv
 }
 
 function emitMissingPostgresInstructions(): void {
-  output.warn('PostgreSQL is required to install Omni (embedded PostgreSQL has been removed).');
+  output.warn(
+    'Canonical PostgreSQL (autopg) setup failed or autopg is not installed (embedded PostgreSQL has been removed).',
+  );
   output.raw('');
-  output.raw('Install canonical PostgreSQL (autopg), then re-run:');
+  output.raw('Check any autopg error above, or install canonical PostgreSQL (autopg) and re-run:');
   for (const cmd of canonicalPgserveInstallHint()) {
     output.raw(cmd);
   }
@@ -422,7 +424,7 @@ export async function resolveCanonicalPgservePreference(
     emitMissingPostgresInstructions();
     return {
       ok: false,
-      reason: 'Canonical PostgreSQL (autopg) unavailable and no --database-url provided',
+      reason: 'Canonical PostgreSQL (autopg) setup failed or autopg is not installed, and no --database-url provided',
     };
   }
 

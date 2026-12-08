@@ -71,6 +71,24 @@ describe('canonical-pgserve fail-closed behavior (#1844)', () => {
     expect(out.toLowerCase()).not.toContain('falling back to embedded');
   });
 
+  test('reports setup failure accurately when autopg is installed but setup fails', async () => {
+    const cfg = { databaseUrl: 'postgresql://postgres:postgres@localhost:5432/omni' };
+    const res = await resolveCanonicalPgservePreference(
+      false,
+      cfg,
+      { explicitDatabaseUrl: false },
+      { setupCanonicalPgserve: async () => null },
+    );
+
+    expect(res.ok).toBe(false);
+    const reason = res.ok ? '' : res.reason.toLowerCase();
+    expect(reason).toContain('setup failed');
+    expect(reason).not.toContain('unavailable');
+    const out = combinedOutput();
+    expect(out.toLowerCase()).toContain('setup failed');
+    expect(out).toContain('--database-url');
+  });
+
   test('fresh install with explicit --database-url proceeds without calling setupCanonicalPgserve', async () => {
     const externalUrl = 'postgresql://omni:secret@db.example.com:5432/omni';
     const cfg = { databaseUrl: externalUrl };
