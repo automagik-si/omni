@@ -62,6 +62,14 @@ const log = createLogger('api:instances');
 type ZenviaHandoffSolution = (typeof ZENVIA_HANDOFF_SOLUTIONS)[number];
 type ZenviaConnectorEnv = (typeof ZENVIA_CONNECTOR_ENVS)[number];
 
+const ASC_FLOW_TEXT_ENDPOINTS = ['callbackFlowMsg', 'mensagem'] as const;
+
+const profileMetadataSchema = z
+  .object({
+    ascFlowTextEndpoint: z.enum(ASC_FLOW_TEXT_ENDPOINTS).nullable().optional(),
+  })
+  .passthrough();
+
 const instancesRoutes = new Hono<{ Variables: AppVariables }>();
 
 // Instance access middleware for :id routes
@@ -358,6 +366,7 @@ const createInstanceSchema = z.object({
     .optional()
     .nullable()
     .describe('cod_servico handed to /transferirHumano (the handoff queue) — service mode only'),
+  profileMetadata: profileMetadataSchema.nullable().optional(),
   force: z
     .boolean()
     .optional()
@@ -474,7 +483,7 @@ const updateInstanceSchema = createInstanceSchema
      * `mode: 'http'` unreachable through the API: the connect route only knows
      * appToken/signingSecret, and the plugin reads mode/httpPort from here.
      */
-    profileMetadata: z.record(z.unknown()).nullable().optional(),
+    profileMetadata: profileMetadataSchema.nullable().optional(),
     // Nullable fields in DB - can be set to null
     agentId: z.string().uuid().nullable().optional(),
     // #1168: instances have no provider column — the provider lives on the agent.
@@ -1013,6 +1022,7 @@ function applyAscFlowConnectionOptions(
     ascFlowHandoffMode?: 'flow' | 'service' | null;
     ascFlowHandoffServico?: number | null;
     webhookVerifyToken?: string | null;
+    profileMetadata?: Record<string, unknown> | null;
   },
 ): void {
   if (input.ascFlowBaseUrl) options.ascFlowBaseUrl = input.ascFlowBaseUrl;
@@ -1021,6 +1031,12 @@ function applyAscFlowConnectionOptions(
   if (input.ascFlowHandoffMode) options.ascFlowHandoffMode = input.ascFlowHandoffMode;
   if (input.ascFlowHandoffServico != null) options.ascFlowHandoffServico = input.ascFlowHandoffServico;
   if (input.webhookVerifyToken) options.webhookVerifyToken = input.webhookVerifyToken;
+  // Opt-in outbound text bubble endpoint. Lives in profileMetadata (generic
+  // jsonb, no migration). Absent = default callbackFlowMsg path.
+  const textEndpoint = input.profileMetadata?.ascFlowTextEndpoint;
+  if (textEndpoint === 'callbackFlowMsg' || textEndpoint === 'mensagem') {
+    options.ascFlowTextEndpoint = textEndpoint;
+  }
 }
 
 /**

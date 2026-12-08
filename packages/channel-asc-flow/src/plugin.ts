@@ -76,7 +76,12 @@ import type { ChannelType } from '@omni/core/types';
 import { ASC_FLOW_CAPABILITIES } from './capabilities';
 import { AscFlowClient } from './client';
 import { type ParsedAscFlowTurn, handleAscFlowWebhookRequest } from './handlers/webhook';
-import type { AscFlowConfig } from './types';
+import {
+  ASC_FLOW_TEXT_ENDPOINTS,
+  type AscFlowConfig,
+  type AscFlowTextEndpoint,
+  DEFAULT_ASC_FLOW_TEXT_ENDPOINT,
+} from './types';
 import { type QuotedReply, type QuotedReplyOutcome, atendimentoMessages, quotedReplyOf } from './utils/atendimento';
 import { encodeAscEmoji, nonLatin1Left } from './utils/emoji';
 import { AscFlowApiError, AscFlowErrorCode, isRetryable } from './utils/errors';
@@ -401,6 +406,18 @@ export function normalizeBaseUrl(raw: string): string {
   return trimmed.endsWith(REST_PREFIX) ? trimmed : `${trimmed}${REST_PREFIX}`;
 }
 
+/** Validate the per-instance `ascFlowTextEndpoint` setting, defaulting to `callbackFlowMsg`. */
+function parseAscFlowTextEndpoint(raw: unknown): AscFlowTextEndpoint {
+  if (raw === undefined || raw === null) return DEFAULT_ASC_FLOW_TEXT_ENDPOINT;
+  if (typeof raw === 'string' && (ASC_FLOW_TEXT_ENDPOINTS as readonly string[]).includes(raw)) {
+    return raw as AscFlowTextEndpoint;
+  }
+  throw new AscFlowApiError(
+    AscFlowErrorCode.INVALID_REQUEST,
+    `ascFlowTextEndpoint must be one of: ${ASC_FLOW_TEXT_ENDPOINTS.join(', ')}`,
+  );
+}
+
 /**
  * The poll body for an answered turn.
  *
@@ -519,6 +536,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     // `flow` is the default because it is the measured-correct path for the
     // Genesys/WDE destination; `service` is opt-in for the ASC's own queue.
     const handoffMode: AscFlowHandoffMode = pick('ascFlowHandoffMode') === 'service' ? 'service' : 'flow';
+    const textEndpoint = parseAscFlowTextEndpoint(pick('ascFlowTextEndpoint'));
     const webhookVerifyToken = pick('webhookVerifyToken') as string | undefined;
 
     if (!login) throw new AscFlowApiError(AscFlowErrorCode.AUTH_FAILED, 'ascFlowLogin is required');
@@ -537,6 +555,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
       ascFlowChave: chave,
       ascFlowHandoffMode: handoffMode,
       ascFlowHandoffServico: Number.isFinite(handoffServico) ? handoffServico : 0,
+      ascFlowTextEndpoint: textEndpoint,
       webhookVerifyToken,
     };
 
@@ -907,12 +926,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
 
     if (farewell.trim()) {
       try {
-        await state.client.call('/callbackFlowMsg', {
-          cod_atendimento: cod,
-          sendMsg: 1,
-          msg_usuario: farewell,
-          entrante: 0,
-        });
+        await this.pushTextBubble(state, cod, farewell);
       } catch (err) {
         // Best-effort: a missed goodbye must not cost the transfer.
         this.logger.warn('[asc-flow] could not push the handoff farewell before transferring', {
@@ -1116,11 +1130,9 @@ export class AscFlowPlugin extends BaseChannelPlugin {
    */
   private pushDisplacedBubble(state: AscFlowInstanceState, cod: string, text: string): void {
     if (!text.trim()) return;
-    void state.client
-      .call('/callbackFlowMsg', { cod_atendimento: Number(cod), sendMsg: 1, msg_usuario: text, entrante: 0 })
-      .catch((err) => {
-        this.logger.warn('[asc-flow] could not push the bubble displaced by the handoff', { cod, err: String(err) });
-      });
+    void this.pushTextBubble(state, Number(cod), text).catch((err) => {
+      this.logger.warn('[asc-flow] could not push the bubble displaced by the handoff', { cod, err: String(err) });
+    });
   }
 
   /**
@@ -1293,6 +1305,41 @@ export class AscFlowPlugin extends BaseChannelPlugin {
   }
 
   /**
+   * Shared `POST /mensagem` call — used for rich content (`sendMensagem`) and
+   * for pushed text bubbles when `ascFlowTextEndpoint` is `'mensagem'`.
+   */
+  private callMensagem(
+    state: AscFlowInstanceState,
+    cod: number,
+    text: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<unknown> {
+    return state.client.call('/mensagem', {
+      cod,
+      mensagem: text,
+      entrante: 0,
+      bolFlow: true,
+      ...extra,
+    });
+  }
+
+  /**
+   * Push one outbound text bubble via the instance's configured endpoint
+   * (`callbackFlowMsg` by default, or `POST /mensagem` when opted in).
+   */
+  private pushTextBubble(state: AscFlowInstanceState, cod: number, text: string): Promise<unknown> {
+    if (state.config.ascFlowTextEndpoint === 'mensagem') {
+      return this.callMensagem(state, cod, text);
+    }
+    return state.client.call('/callbackFlowMsg', {
+      cod_atendimento: cod,
+      sendMsg: 1,
+      msg_usuario: text,
+      entrante: 0,
+    });
+  }
+
+  /**
    * `POST /mensagem` — the only endpoint that injects rich content (file, pin,
    * contact card, URA) into a running atendimento. Best-effort like the leading
    * bubbles: `false` means the caller must fall back to `resposta`, never that
@@ -1305,13 +1352,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     extra: Record<string, unknown>,
   ): Promise<boolean> {
     try {
-      await state.client.call('/mensagem', {
-        cod,
-        mensagem: text,
-        entrante: 0,
-        bolFlow: true,
-        ...extra,
-      });
+      await this.callMensagem(state, cod, text, extra);
       return true;
     } catch (err) {
       this.logger.warn('[asc-flow] /mensagem refused — degrading to the text turn', {
@@ -1335,12 +1376,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     let enviadas = 0;
     for (const bubble of bubbles) {
       try {
-        await state.client.call('/callbackFlowMsg', {
-          cod_atendimento: cod,
-          sendMsg: 1,
-          msg_usuario: bubble,
-          entrante: 0,
-        });
+        await this.pushTextBubble(state, cod, bubble);
       } catch (err) {
         this.logger.warn('[asc-flow] bubble push failed — stopping so the rest do not arrive out of order', {
           cod,
