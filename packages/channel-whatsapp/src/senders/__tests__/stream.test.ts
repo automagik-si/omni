@@ -407,3 +407,60 @@ describe('WhatsAppStreamSender onSent (#1248 echo tracking)', () => {
     }
   });
 });
+
+describe('WhatsAppStreamSender onDelivered (#1891 message.sent)', () => {
+  const JID = '5511999999999@s.whatsapp.net';
+
+  function setup(editMode: boolean, replyTo?: string) {
+    const mockSocket = createMockSocket();
+    const tracked: string[] = [];
+    const delivered: { id: string; text: string; replyTo?: string }[] = [];
+    const sender = new WhatsAppStreamSender(() => mockSocket.sock, JID, replyTo, 'dm', {
+      editMode,
+      throttleMs: 0,
+      onSent: (id) => tracked.push(id),
+      onDelivered: async (id, text, replyToId) => {
+        delivered.push({ id, text, replyTo: replyToId });
+      },
+    });
+    return { mockSocket, sender, tracked, delivered };
+  }
+
+  test('paragraph mode reports one delivery per bubble, quote only on the first', async () => {
+    const { mockSocket, sender, tracked, delivered } = setup(false, 'trigger-1');
+    await sender.onContentDelta({ phase: 'content', content: 'First.' });
+    await sender.onFinal({ phase: 'final', content: 'First.\n\nSecond.' });
+
+    expect(mockSocket.sent).toHaveLength(2);
+    expect(delivered).toEqual([
+      { id: 'msg-100', text: 'First.', replyTo: 'trigger-1' },
+      { id: 'msg-101', text: 'Second.', replyTo: undefined },
+    ]);
+    expect(tracked).toEqual(['msg-100', 'msg-101']);
+  });
+
+  test('edit mode reports the placeholder once, with the final text, after the last edit', async () => {
+    const { mockSocket, sender, tracked, delivered } = setup(true, 'trigger-1');
+    await sender.onContentDelta({ phase: 'content', content: 'Hel' });
+    await sender.onContentDelta({ phase: 'content', content: 'Hello wor' });
+    expect(delivered).toHaveLength(0);
+
+    await sender.onFinal({ phase: 'final', content: 'Hello world' });
+
+    expect(mockSocket.sent.length).toBe(3);
+    expect(delivered).toEqual([{ id: 'msg-100', text: 'Hello world', replyTo: 'trigger-1' }]);
+    expect(tracked).toEqual(['msg-100']);
+  });
+
+  test('a failing report does not break the stream', async () => {
+    const mockSocket = createMockSocket();
+    const sender = new WhatsAppStreamSender(() => mockSocket.sock, JID, undefined, 'dm', {
+      onDelivered: async () => {
+        throw new Error('bus down');
+      },
+    });
+    await sender.onContentDelta({ phase: 'content', content: 'One.' });
+    await sender.onFinal({ phase: 'final', content: 'One.\n\nTwo.' });
+    expect(mockSocket.sent).toHaveLength(2);
+  });
+});

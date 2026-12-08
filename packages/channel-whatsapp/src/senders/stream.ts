@@ -46,6 +46,11 @@ export interface WhatsAppStreamSenderOptions {
   throttleMs?: number;
   /** Called with each new message id, so the plugin can drop the fromMe echo (#1248). */
   onSent?: (messageId: string) => void;
+  /**
+   * Called once per delivered bubble with its final text, so the plugin can emit `message.sent` (#1891).
+   * Edit mode reports the placeholder once, after the final edit — never per edit.
+   */
+  onDelivered?: (messageId: string, text: string, replyToId?: string) => Promise<void>;
 }
 
 export class WhatsAppStreamSender implements StreamSender {
@@ -69,6 +74,7 @@ export class WhatsAppStreamSender implements StreamSender {
   private editFailed = false;
   private readonly throttleMs: number;
   private readonly onSent?: (messageId: string) => void;
+  private readonly onDelivered?: (messageId: string, text: string, replyToId?: string) => Promise<void>;
 
   constructor(
     /** Lazy socket getter — called at send time to always use the current live socket */
@@ -82,6 +88,7 @@ export class WhatsAppStreamSender implements StreamSender {
     this.editMode = options?.editMode ?? false;
     this.throttleMs = options?.throttleMs ?? DEFAULT_THROTTLE_MS;
     this.onSent = options?.onSent;
+    this.onDelivered = options?.onDelivered;
   }
 
   async onThinkingDelta(_delta: StreamDelta & { phase: 'thinking' }): Promise<void> {
@@ -208,6 +215,8 @@ export class WhatsAppStreamSender implements StreamSender {
       return;
     }
 
+    // The placeholder now holds its final text: record it once (#1891)
+    await this.notifyDelivered(this.messageId, firstChunk, this.replyToMessageId);
     await this.sendChunksFrom(chunks, 1);
   }
 
@@ -252,11 +261,21 @@ export class WhatsAppStreamSender implements StreamSender {
       const result = await this.getSock().sendMessage(this.jid, { text }, quoted);
       if (result?.key?.id) this.onSent?.(result.key.id);
       this.firstMessageSent = true;
+      if (result?.key?.id) await this.notifyDelivered(result.key.id, text, quoteId);
     } catch (err) {
       log.error('Failed to send message during stream', {
         jid: this.jid,
         error: String(err),
       });
+    }
+  }
+
+  /** Report a delivered bubble; a failed report never fails the stream. */
+  private async notifyDelivered(messageId: string, text: string, replyToId?: string): Promise<void> {
+    try {
+      await this.onDelivered?.(messageId, text, replyToId);
+    } catch (err) {
+      log.warn('Failed to report delivered stream message', { jid: this.jid, messageId, error: String(err) });
     }
   }
 
