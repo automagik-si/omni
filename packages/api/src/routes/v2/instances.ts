@@ -483,7 +483,7 @@ const updateInstanceSchema = createInstanceSchema
      * `mode: 'http'` unreachable through the API: the connect route only knows
      * appToken/signingSecret, and the plugin reads mode/httpPort from here.
      */
-    profileMetadata: profileMetadataSchema.nullable().optional(),
+    profileMetadata: z.record(z.unknown()).nullable().optional(),
     // Nullable fields in DB - can be set to null
     agentId: z.string().uuid().nullable().optional(),
     // #1168: instances have no provider column — the provider lives on the agent.
@@ -547,6 +547,8 @@ const updateInstanceSchema = createInstanceSchema
   })
   .extend(InstanceSettingsSchema.shape)
   .extend({
+    // Validate profileMetadata keys (including ascFlowTextEndpoint) on PATCH /instances/:id.
+    profileMetadata: profileMetadataSchema.nullable().optional(),
     agentReplyFilter: agentReplyFilterSchema.nullable().optional(),
     // #1403: core's rules (quiet hours included), with unknown schedule keys rejected, not stripped.
     followUpConfig: FollowUpSequenceConfigSchema.extend({
