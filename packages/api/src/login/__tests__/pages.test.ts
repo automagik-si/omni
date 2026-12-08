@@ -32,6 +32,110 @@ describe('login pages', () => {
   });
 });
 
+describe('the DSH fallback beside "Open in Automagik"', () => {
+  const FALLBACK = 'In DSH: <strong>Channels → Connect your Omni</strong>, and enter this address:';
+
+  test('every page with "Open in Automagik" says how to connect from DSH instead, without JS', () => {
+    for (const [name, html] of [
+      ['claim', claimPage()],
+      ['app', appPage()],
+      ['app with a grant', appPage({ grant: 'A'.repeat(24) })],
+      ['landing', landingPage({ publicUrl: 'https://omni.example.com' })],
+    ] as const) {
+      expect(html, name).toContain('id="openApp"');
+      expect(html, name).toContain('<div id="openFallback">');
+      expect(html, name).toContain(FALLBACK);
+      expect(html, name).toContain("there's no Windows version yet");
+    }
+    // No app link, no fallback.
+    expect(landingPage({ publicUrl: null })).not.toContain('openFallback"');
+  });
+
+  test('the landing page prints its address in the fallback, escaped', () => {
+    expect(landingPage({ publicUrl: 'https://omni.example.com' })).toContain(
+      '<code class="cmd" id="openAddress">https://omni.example.com</code>',
+    );
+    expect(landingPage({ publicUrl: 'https://x.example/<b>"&' })).toContain(
+      'id="openAddress">https://x.example/&#60;b&#62;&#34;&#38;</code>',
+    );
+  });
+
+  /** Runs the landing page's own script against just enough of a browser, and returns its handles. */
+  function landing(userAgent: string) {
+    type Handlers = Record<string, () => void>;
+    const listen =
+      (on: Handlers, prefix = '') =>
+      (t: string, f: () => void) => {
+        on[prefix + t] = f;
+      };
+    const el = (props: Record<string, unknown> = {}) => {
+      const on: Handlers = {};
+      return { hidden: false, textContent: '', on, addEventListener: listen(on), ...props };
+    };
+    const els: Record<string, ReturnType<typeof el>> = {
+      openApp: el({ href: 'omni://connect?url=https%3A%2F%2Fomni.example.com' }),
+      openFallback: el(),
+      openAddress: el(),
+      copyAddress: el({ hidden: true }),
+      status: el(),
+    };
+    const windowOn: Handlers = {};
+    const timers: (() => void)[] = [];
+    const document = {
+      hidden: false,
+      getElementById: (id: string) => els[id] ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: listen(windowOn, 'document:'),
+    };
+    new Function(
+      'document',
+      'location',
+      'navigator',
+      'addEventListener',
+      'setTimeout',
+      'matchMedia',
+      scriptOf(landingPage({ publicUrl: 'https://omni.example.com' })),
+    )(
+      document,
+      { href: 'https://omni.example.com/', host: 'omni.example.com' },
+      { userAgent, clipboard: {} },
+      listen(windowOn),
+      (f: () => void) => timers.push(f),
+      () => ({ matches: true }),
+    );
+    const click = () => {
+      els.openApp?.on.click?.();
+      return () => {
+        for (const f of timers.splice(0)) f();
+      };
+    };
+    return { els, windowOn, click };
+  }
+
+  test('on Windows it shows up front, with the address and a copy button', () => {
+    const { els } = landing('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0');
+    expect(els.openFallback?.hidden).toBe(false);
+    expect(els.openAddress?.textContent).toBe('https://omni.example.com');
+    expect(els.copyAddress?.hidden).toBe(false);
+  });
+
+  test('elsewhere it waits, and shows only when a click leaves the page in front', () => {
+    const ua = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0';
+    const handled = landing(ua);
+    expect(handled.els.openFallback?.hidden).toBe(true);
+    const later = handled.click();
+    handled.windowOn.blur?.(); // the app (or its "open?" prompt) took the focus
+    later();
+    expect(handled.els.openFallback?.hidden).toBe(true);
+
+    const unhandled = landing(ua);
+    unhandled.click()();
+    expect(unhandled.els.openFallback?.hidden).toBe(false);
+    expect(unhandled.els.openAddress?.textContent).toBe('https://omni.example.com');
+  });
+});
+
 describe('the desktop install command on the login pages', () => {
   const decode = (s: string) =>
     s

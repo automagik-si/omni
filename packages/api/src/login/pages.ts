@@ -138,9 +138,41 @@ async function addPasskey() {
   const cred = await navigator.credentials.create({ publicKey: creationOptions(options) });
   await call('POST', '/api/auth/passkey/verify-registration', { response: credentialJSON(cred), name: navigator.platform || 'This device' });
 }
+// "Open in Automagik" is an omni:// link. Where nothing handles omni:// (Windows, which has no
+// Automagik build yet, or a computer without the app) the click does nothing at all. So the
+// DSH way in shows up front on Windows, and elsewhere once a click leaves the page in front.
+function openFallback() {
+  const a = $('openApp'), box = $('openFallback'); if (!a || !box) return;
+  const reveal = () => {
+    let url = ''; try { url = new URL(a.href).searchParams.get('url') || ''; } catch {}
+    $('openAddress').textContent = url || omniBase();
+    $('copyAddress').hidden = !navigator.clipboard; box.hidden = false;
+  };
+  $('copyAddress').onclick = () => navigator.clipboard.writeText($('openAddress').textContent).then(() => say('Copied. Paste it in DSH, under Channels → Connect your Omni.'), (e) => say(e.message, true));
+  if (/Windows/.test(navigator.userAgent)) return reveal();
+  box.hidden = true;
+  // An app that takes the link takes the focus too (or its "open?" prompt does).
+  let left = false;
+  const leave = () => { left = true; };
+  addEventListener('blur', leave); addEventListener('pagehide', leave);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) leave(); });
+  a.addEventListener('click', () => {
+    left = false;
+    setTimeout(() => { if (!left && !document.hidden && box.hidden) { reveal(); speak('Nothing opened? Connect me from DSH instead.'); } }, 1800);
+  });
+}
 // PASSKEYS: this Omni has a fixed public URL, which WebAuthn needs (login/config.ts).
 const passkeysAvailable = () => PASSKEYS && typeof PublicKeyCredential !== 'undefined';
 `;
+
+/**
+ * Beside every "Open in Automagik": how to connect from DSH instead. Visible as plain HTML; the
+ * shared script hides it until it is needed and fills in this Omni's address.
+ */
+function dshFallback(address = ''): string {
+  const text = address.replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`);
+  return `<div id="openFallback"><p class="muted">Automagik didn't open, or isn't on this computer (there's no Windows version yet)? In DSH: <strong>Channels → Connect your Omni</strong>, and enter this address:</p><code class="cmd" id="openAddress">${text}</code><button id="copyAddress" hidden>Copy the address</button></div>`;
+}
 
 /** What a page may offer: passkeys only where this Omni has a fixed public URL. */
 export interface PageOptions {
@@ -156,7 +188,8 @@ export function page(
   options: PageOptions = {},
 ): string {
   const steps = rail.length ? `<div class="rail">${rail.map((step) => `<span>${step}</span>`).join('')}</div>` : '';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta name="theme-color" content="#05070f"><link rel="icon" href="${ICON}"><title>${title}</title><style>${STYLE}</style></head><body><div class="stage">${OCTOPUS}<div class="bubble" id="bubble" role="status"></div>${steps}<main><div class="mark">OMNI</div>${body}<p id="status" class="muted"></p></main></div><script>const PASSKEYS = ${options.passkeys === true};${SHARED_SCRIPT}${script}</script></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta name="theme-color" content="#05070f"><link rel="icon" href="${ICON}"><title>${title}</title><style>${STYLE}</style></head><body><div class="stage">${OCTOPUS}<div class="bubble" id="bubble" role="status"></div>${steps}<main><div class="mark">OMNI</div>${body}<p id="status" class="muted"></p></main></div><script>const PASSKEYS = ${options.passkeys === true};${SHARED_SCRIPT}${script}
+openFallback();</script></body></html>`;
 }
 
 export function claimPage(options: PageOptions = {}): string {
@@ -168,7 +201,7 @@ export function claimPage(options: PageOptions = {}): string {
 <section id="link" hidden><h1>Link your WhatsApp</h1><p>On your phone: WhatsApp → Settings → Linked devices → Link a device, and scan this.</p><div class="qr" id="qr"></div></section>
 <section id="code" hidden><h1>Check your WhatsApp</h1><p>I sent a 6-digit code to <strong id="sentTo"></strong>, in your chat with yourself.</p><input id="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" aria-label="Code"><button class="primary" id="verify">Claim this Omni</button></section>
 <section id="done" hidden><h1>This Omni is yours</h1><p id="doneLede">Make signing in a touch: use this device's fingerprint or face instead of a code.</p><button class="primary" id="passkey">Use my fingerprint or face</button>
-<div id="openHere" hidden style="margin-top:18px"><a class="btn primary" id="openApp">Open in Automagik</a><p>On a computer with Automagik, this connects it to this Omni with no other sign-in. It works once, for 10 minutes.</p></div>
+<div id="openHere" hidden style="margin-top:18px"><a class="btn primary" id="openApp">Open in Automagik</a>${dshFallback()}<p>On a computer with Automagik, this connects it to this Omni with no other sign-in. It works once, for 10 minutes.</p></div>
 <p style="margin-top:18px">That's all on this page. Next, open Automagik on your computer and connect it to <strong id="host"></strong>: open this Omni's <a id="appPage" href="app">app page</a> there and tap <em>Open in Automagik</em>.</p><code class="cmd">curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli &amp;&amp; PATH="$HOME/.bun/bin:$PATH" omni desktop</code></section>`,
     `
 const token = new URLSearchParams(location.search).get('token') || '';
@@ -277,7 +310,7 @@ speak('That link is used up. Ask me for a new one.');`,
   return page(
     'Open Automagik',
     `
-<section id="open"><h1>Open Automagik on this computer</h1><p id="lede">Automagik connects to <strong id="host"></strong>. It asks you first, then you sign in here with Face ID, Touch ID, your fingerprint or a code on WhatsApp.</p><a class="btn primary" id="openApp" href="#">Open in Automagik</a><button id="copy" hidden>Copy the app link</button>
+<section id="open"><h1>Open Automagik on this computer</h1><p id="lede">Automagik connects to <strong id="host"></strong>. It asks you first, then you sign in here with Face ID, Touch ID, your fingerprint or a code on WhatsApp.</p><a class="btn primary" id="openApp" href="#">Open in Automagik</a>${dshFallback()}<button id="copy" hidden>Copy the app link</button>
 <p style="margin-top:18px" class="muted">No app yet? <a href="${GET_APP}">Download Automagik for Mac or Linux</a>, or run:</p><code class="cmd">curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli &amp;&amp; PATH="$HOME/.bun/bin:$PATH" omni desktop</code></section>`,
     `
 const grant = ${grant};
@@ -300,7 +333,7 @@ speak(grant ? "One tap and I'm on this computer." : "Let's put me on your comput
 export function landingPage({ publicUrl }: { publicUrl: string | null }): string {
   // encodeURIComponent leaves no quote or angle bracket: safe inside the attribute.
   const open = publicUrl
-    ? `<a class="btn primary" id="openApp" href="omni://connect?url=${encodeURIComponent(publicUrl)}">Open in Automagik</a>`
+    ? `<a class="btn primary" id="openApp" href="omni://connect?url=${encodeURIComponent(publicUrl)}">Open in Automagik</a>${dshFallback(publicUrl)}`
     : '';
   const text = publicUrl
     ? '<p class="muted">Already have the app? Text <strong>connect</strong> to yourself on WhatsApp and open the link I send.</p>'
