@@ -1,18 +1,7 @@
 /**
- * Install Command
- *
- * omni install [--port <port>] [--database-url <url>] [--api-key <key>]
- *              [--systemd] [--force-cleanup] [--non-interactive]   (--sandbox: see sandbox.ts)
- *
- * Non-interactive, reinstall-safe bootstrapper. Rewritten from an interactive
- * wizard in 2026-04 (WISH: omni-install-resilience). Flow:
- *
- *   1. Detect reinstall (config, pm2 process, or non-empty data dir).
- *   2. Preserve ALL user data on reinstall — never regenerate keys or config.
- *   3. Install pm2-logrotate (best-effort, idempotent).
- *   4. Start services via pm2 with hardened flags (max-restarts, log rotation).
- *   5. Health check.
- *   6. Print an agent handoff block addressed TO the AI agent running this.
+ * Install Command: `omni install [--port] [--database-url] [--api-key] [--systemd] [--force-cleanup]`
+ * Non-interactive, reinstall-safe bootstrapper (WISH: omni-install-resilience),
+ * with fail-closed DB prerequisite and post-install health verification.
  */
 
 import { existsSync, mkdirSync } from 'node:fs';
@@ -32,10 +21,10 @@ import {
 } from '../config.js';
 import { DEFAULT_API_PORT, HEALTH_TIMEOUT_MS, waitForHealth } from '../health.js';
 import {
+  startManagedNats as defaultStartManagedNats,
   detectReinstall,
   installPm2Logrotate,
   resolveManagedNatsHost,
-  startManagedNats,
   writeSystemdUnit,
 } from '../install-helpers.js';
 import { resolveCanonicalPgservePreference } from '../lib/canonical-pgserve.js';
@@ -50,20 +39,13 @@ import { type SandboxInstaller, withSandboxInstall } from './sandbox.js';
 
 const DEFAULT_DATA_DIR = join(homedir(), '.omni', 'data');
 
-/**
- * Compute the default database URL. Embedded-mode derives from the pgserve
- * port — NEVER from the calling shell. Exported so install-env-leak tests
- * can assert hermeticity.
- */
 export function computeDefaultDatabaseUrl(): string {
   return buildEmbeddedDatabaseUrl();
 }
 
-/** Resolve the effective databaseUrl, honoring an explicit flag over the embedded default. */
 export function resolveInstallDatabaseUrl(options: { databaseUrlFlag?: string }): string {
   const flag = options.databaseUrlFlag?.trim();
-  if (flag && flag.length > 0) return flag;
-  return computeDefaultDatabaseUrl();
+  return flag && flag.length > 0 ? flag : computeDefaultDatabaseUrl();
 }
 
 interface InstallOptions {
@@ -76,6 +58,22 @@ interface InstallOptions {
   forceCleanup?: boolean;
 }
 
+export interface InstallDeps {
+  detectReinstall?: typeof detectReinstall;
+  runSystemChecks?: (port: number) => Promise<void>;
+  setupCanonicalPgserve?: () => Promise<string | null>;
+  ensureNats?: typeof ensureNats;
+  writeSystemdUnit?: typeof writeSystemdUnit;
+  isPm2Available?: typeof isPm2Available;
+  installPm2Logrotate?: typeof installPm2Logrotate;
+  runPm2?: typeof runPm2;
+  capturePm2?: typeof capturePm2;
+  startManagedNats?: typeof defaultStartManagedNats;
+  waitForHealth?: typeof waitForHealth;
+  fileExists?: (path: string) => boolean;
+  ensureLogDir?: () => void;
+}
+
 interface ResolvedConfig {
   port: number;
   dataDir: string;
@@ -83,9 +81,7 @@ interface ResolvedConfig {
   apiKey: string;
 }
 
-// ----------------------------------------------------------------------------
-// System checks
-// ----------------------------------------------------------------------------
+type ServiceStartResult = { mode: 'systemd' } | { mode: 'pm2'; apiStarted: boolean; failedComponents: string[] };
 
 async function isBunAvailable(): Promise<boolean> {
   try {
@@ -116,17 +112,12 @@ async function runSystemChecks(port: number): Promise<void> {
   output.raw('');
 }
 
-// ----------------------------------------------------------------------------
-// Config resolution
-// ----------------------------------------------------------------------------
-
 function parsePort(value: string | undefined, fallback: number): number {
   if (value === undefined) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isNaN(parsed) ? fallback : parsed;
 }
 
-/** Resolve config for a FRESH install: defaults + optional flag overrides. */
 function resolveFreshConfig(options: InstallOptions): ResolvedConfig {
   return {
     port: parsePort(options.port, DEFAULT_API_PORT),
@@ -136,35 +127,18 @@ function resolveFreshConfig(options: InstallOptions): ResolvedConfig {
   };
 }
 
-/**
- * Resolve config for a REINSTALL: reuse stored config verbatim. Only explicit
- * flag overrides (`--port`, `--database-url`, `--api-key`) change values.
- */
 function resolveReinstallConfig(options: InstallOptions): ResolvedConfig {
-  // `omni install` provisions the LOCAL server — read/write the `default`
-  // entry, never whichever remote entry happens to be active.
   const cliConfig = loadLocalRuntimeConfig();
   const serverConfig = loadServerConfig();
-
-  let databaseUrl = serverConfig.databaseUrl;
-  if (options.databaseUrl && options.databaseUrl.trim().length > 0) {
-    databaseUrl = options.databaseUrl.trim();
-  } else if (!databaseUrl || databaseUrl === DEFAULT_SERVER_CONFIG.databaseUrl) {
-    databaseUrl = computeDefaultDatabaseUrl();
-  }
-
-  let apiKey = cliConfig.apiKey ?? '';
-  if (options.apiKey && options.apiKey.trim().length > 0) {
-    apiKey = options.apiKey.trim();
-  } else if (!apiKey) {
-    apiKey = generateApiKey();
-  }
-
+  const flagDb = options.databaseUrl?.trim();
+  const storedDb = serverConfig.databaseUrl;
+  const databaseUrl =
+    flagDb || (storedDb && storedDb !== DEFAULT_SERVER_CONFIG.databaseUrl ? storedDb : computeDefaultDatabaseUrl());
   return {
     port: parsePort(options.port, serverConfig.port),
     dataDir: serverConfig.dataDir || DEFAULT_DATA_DIR,
     databaseUrl,
-    apiKey,
+    apiKey: options.apiKey?.trim() || cliConfig.apiKey || generateApiKey(),
   };
 }
 
@@ -185,43 +159,39 @@ function buildInstallRuntimeEnv(
   return env;
 }
 
-// ----------------------------------------------------------------------------
-// Service start
-// ----------------------------------------------------------------------------
-
 async function startServices(
   cfg: ResolvedConfig,
   forceCleanup: boolean,
   forceSystemd: boolean,
   useCanonicalPgserve: boolean,
-): Promise<boolean> {
-  const natsHost = resolveManagedNatsHost(loadServerConfig()); // server.natsHost or 127.0.0.1
+  deps: InstallDeps,
+): Promise<ServiceStartResult> {
+  const natsHost = resolveManagedNatsHost(loadServerConfig());
   if (forceSystemd) {
-    writeSystemdUnit(cfg.dataDir, natsHost);
-    return false;
+    (deps.writeSystemdUnit ?? writeSystemdUnit)(cfg.dataDir, natsHost);
+    return { mode: 'systemd' };
   }
 
-  if (!(await isPm2Available())) {
+  if (!(await (deps.isPm2Available ?? isPm2Available)())) {
     output.warn('PM2 not found in PATH.\n  Install it with: bun add -g pm2\n  Then run: omni start');
-    return false;
+    return { mode: 'pm2', apiStarted: false, failedComponents: ['pm2'] };
   }
 
+  const fileExists = deps.fileExists ?? existsSync;
   const bundlePath = getServerBundlePath();
-  if (!existsSync(bundlePath)) {
+  if (!fileExists(bundlePath)) {
     output.warn(
       `Server bundle not found at: ${bundlePath}\n  Install Omni's release package: curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli\n  Or build locally: make cli-build-full`,
     );
-    return false;
+    return { mode: 'pm2', apiStarted: false, failedComponents: [`${PM2_PROCESSES.api} (server bundle missing)`] };
   }
 
-  mkdirSync(getPm2LogDir(), { recursive: true });
-  await installPm2Logrotate();
+  (deps.ensureLogDir ?? (() => mkdirSync(getPm2LogDir(), { recursive: true })))();
+  await (deps.installPm2Logrotate ?? installPm2Logrotate)();
 
   const runtimeEnv = buildInstallRuntimeEnv(cfg, forceCleanup, useCanonicalPgserve);
-
-  // Delete existing processes so the new hardened flags take effect (reinstall path).
-  // omni-nats is deleted by startManagedNats below, right before it is recreated.
-  await runPm2(['delete', PM2_PROCESSES.api]);
+  const execPm2 = deps.runPm2 ?? runPm2;
+  await execPm2(['delete', PM2_PROCESSES.api]);
 
   const apiSpinner = ora(`Starting ${PM2_PROCESSES.api} on port ${cfg.port}...`).start();
   const apiArgs = buildPm2StartArgs({
@@ -230,29 +200,31 @@ async function startServices(
     name: PM2_PROCESSES.api,
     interpreter: 'bash',
   });
-  const apiCode = await runPm2(apiArgs, runtimeEnv);
+  const apiCode = await execPm2(apiArgs, runtimeEnv);
   if (apiCode !== 0) {
     apiSpinner.fail(`Failed to start ${PM2_PROCESSES.api} (pm2 exit code ${apiCode})`);
-    return false;
+    return { mode: 'pm2', apiStarted: false, failedComponents: [`${PM2_PROCESSES.api} (pm2 start failed)`] };
   }
   apiSpinner.succeed(`${PM2_PROCESSES.api} started`);
 
-  if (existsSync(NATS_BINARY_PATH)) {
+  const failedComponents: string[] = [];
+  if (fileExists(NATS_BINARY_PATH)) {
     const natsSpinner = ora(`Starting ${PM2_PROCESSES.nats} (bind address ${natsHost})...`).start();
+    const startManagedNats = deps.startManagedNats ?? defaultStartManagedNats;
     const natsCode = await startManagedNats({ dataDir: cfg.dataDir, host: natsHost });
-    if (natsCode !== 0) natsSpinner.warn(`${PM2_PROCESSES.nats} failed to start — check NATS binary`);
-    else natsSpinner.succeed(`${PM2_PROCESSES.nats} started`);
+    if (natsCode !== 0) {
+      natsSpinner.fail(`${PM2_PROCESSES.nats} failed to start — check NATS binary`);
+      failedComponents.push(`${PM2_PROCESSES.nats} (pm2 start failed)`);
+    } else {
+      natsSpinner.succeed(`${PM2_PROCESSES.nats} started`);
+    }
   } else {
-    // Nothing to recreate it with; drop a stale entry pointing at the missing binary.
-    await capturePm2('delete', PM2_PROCESSES.nats);
+    await (deps.capturePm2 ?? capturePm2)('delete', PM2_PROCESSES.nats);
     output.warn(`NATS binary not found at ${NATS_BINARY_PATH} — skipping`);
+    failedComponents.push(`${PM2_PROCESSES.nats} (binary missing)`);
   }
-  return true;
+  return { mode: 'pm2', apiStarted: true, failedComponents };
 }
-
-// ----------------------------------------------------------------------------
-// Persistence, health, handoff
-// ----------------------------------------------------------------------------
 
 function writeConfigFile(cfg: ResolvedConfig, useCanonicalPgserve: boolean): void {
   const existing = loadLocalRuntimeConfig();
@@ -266,33 +238,43 @@ function writeConfigFile(cfg: ResolvedConfig, useCanonicalPgserve: boolean): voi
     port: cfg.port,
     databaseUrl: cfg.databaseUrl,
     dataDir: cfg.dataDir,
-    // Persist canonical-pgserve choice so subsequent omni restart / doctor
-    // commands honor it without operator passing flags or env vars.
     useCanonicalPgserve,
   });
 }
 
-async function checkHealth(port: number): Promise<boolean> {
+async function checkHealth(port: number, wait: typeof waitForHealth = waitForHealth): Promise<boolean> {
   const spinner = ora(`Checking health at http://localhost:${port}/api/v2/health...`).start();
-  const healthy = await waitForHealth(port);
+  const healthy = await wait(port);
   if (healthy) spinner.succeed('Server is healthy');
-  else spinner.warn(`Health check failed after ${HEALTH_TIMEOUT_MS / 1000}s — check: omni logs --process api`);
+  else spinner.fail(`Health check failed after ${HEALTH_TIMEOUT_MS / 1000}s — check: omni logs --process api`);
   return healthy;
 }
 
-/**
- * Agent handoff banner. Plain text, no ANSI, no ASCII art, no interactive
- * prompts. An agent reading stdout can act on this block directly.
- * Exported for tests that assert the block's structure.
- */
-export function buildAgentHandoffBlock(cfg: ResolvedConfig, apiKeyDisplay: string): string {
+/** Agent handoff banner (plain text, no ANSI). Reports incomplete status when components fail. */
+export function buildAgentHandoffBlock(
+  cfg: ResolvedConfig,
+  apiKeyDisplay: string,
+  failedComponents: readonly string[] = [],
+): string {
   const sep = '═══════════════════════════════════════════════════════════';
-  return `
-${sep}
-For the agent running this install
-${sep}
+  const body =
+    failedComponents.length > 0
+      ? `Omni v${VERSION} install is incomplete. API expected at: http://localhost:${cfg.port}
 
-Omni v${VERSION} is installed. API: http://localhost:${cfg.port}
+Failed components:
+${failedComponents.map((c) => `  - ${c}`).join('\n')}
+
+Your next actions, in order:
+
+  1. Diagnose the failed components before continuing:
+       pm2 describe omni-api
+       pm2 describe omni-nats
+       omni logs --process api --lines 50
+       omni doctor
+
+  2. Fix the underlying failure, then re-run:
+       omni install`
+      : `Omni v${VERSION} is installed. API: http://localhost:${cfg.port}
 
 Your next actions, in order:
 
@@ -310,7 +292,13 @@ Your next actions, in order:
      want first (WhatsApp, Telegram, Discord, Slack, ...) and walk them
      through:
        omni instances create --help
-       omni instances create <name> --channel <channel>
+       omni instances create <name> --channel <channel>`;
+  return `
+${sep}
+For the agent running this install
+${sep}
+
+${body}
 
 Config:
   ~/.omni/config.json   CLI auth
@@ -334,65 +322,74 @@ function printBanner(): void {
 `);
 }
 
-// ----------------------------------------------------------------------------
-// Main action
-// ----------------------------------------------------------------------------
-
-async function runInstall(options: InstallOptions): Promise<void> {
+export async function runInstall(options: InstallOptions, deps: InstallDeps = {}): Promise<void> {
   printBanner();
 
   const forceSystemd = options.systemd === true;
   const forceCleanup = options.forceCleanup === true;
-
-  const signals = await detectReinstall();
+  const signals = await (deps.detectReinstall ?? detectReinstall)();
 
   let cfg: ResolvedConfig;
   let apiKeyFreshlyGenerated = false;
-
   if (signals.isReinstall) {
     cfg = resolveReinstallConfig(options);
     output.raw(`Reinstalling Omni v${VERSION}`);
     output.raw(`Your data is at ${cfg.dataDir} and will be preserved — don't worry.`);
-    const reasons: string[] = [];
-    if (signals.hasConfig) reasons.push('~/.omni/config.json');
-    if (signals.hasPm2Process) reasons.push('pm2 process');
-    if (signals.hasDataDir) reasons.push('data directory');
-    output.raw(`  Detected: ${reasons.join(', ')}`);
-    output.raw('');
+    const reasons = [
+      signals.hasConfig && '~/.omni/config.json',
+      signals.hasPm2Process && 'pm2 process',
+      signals.hasDataDir && 'data directory',
+    ].filter(Boolean);
+    output.raw(`  Detected: ${reasons.join(', ')}\n`);
   } else {
     cfg = resolveFreshConfig(options);
     apiKeyFreshlyGenerated = options.apiKey === undefined || options.apiKey.trim().length === 0;
-    output.raw(`Installing Omni v${VERSION}`);
-    output.raw('');
+    output.raw(`Installing Omni v${VERSION}\n`);
   }
 
-  await runSystemChecks(cfg.port);
+  await (deps.runSystemChecks ?? runSystemChecks)(cfg.port);
 
-  // Canonical pgserve (pgserve@^2.1.0): fresh installs default to canonical;
-  // reinstalls preserve the operator's existing choice. Doctor `--fix` is the
-  // way to migrate an embedded install onto canonical later.
-  const useCanonicalPgserve = await resolveCanonicalPgservePreference(signals.isReinstall, cfg);
+  const explicitDatabaseUrl = Boolean(options.databaseUrl?.trim());
+  const pgRes = await resolveCanonicalPgservePreference(
+    signals.isReinstall,
+    cfg,
+    { explicitDatabaseUrl },
+    deps.setupCanonicalPgserve ? { setupCanonicalPgserve: deps.setupCanonicalPgserve } : undefined,
+  );
+  if (!pgRes.ok) {
+    process.exitCode = 1;
+    return;
+  }
 
-  await ensureNats();
-  const servicesStarted = await startServices(cfg, forceCleanup, forceSystemd, useCanonicalPgserve);
+  await (deps.ensureNats ?? ensureNats)();
+  const startResult = await startServices(cfg, forceCleanup, forceSystemd, pgRes.useCanonicalPgserve, deps);
 
-  writeConfigFile(cfg, useCanonicalPgserve);
+  writeConfigFile(cfg, pgRes.useCanonicalPgserve);
   output.success(`Config written to ${getConfigPath()}`);
 
-  if (servicesStarted) await checkHealth(cfg.port);
+  const failedComponents = startResult.mode === 'pm2' ? [...startResult.failedComponents] : [];
+  if (startResult.mode === 'pm2' && startResult.apiStarted) {
+    const healthy = await checkHealth(cfg.port, deps.waitForHealth);
+    if (!healthy) failedComponents.push(`${PM2_PROCESSES.api} (health check failed)`);
+  }
+
+  if (failedComponents.length > 0) {
+    output.warn(`Install incomplete — failed components: ${failedComponents.join(', ')}`);
+    process.exitCode = 1;
+  }
 
   const apiKeyDisplay = apiKeyFreshlyGenerated ? cfg.apiKey : maskApiKey(cfg.apiKey);
-  output.raw(buildAgentHandoffBlock(cfg, apiKeyDisplay));
+  output.raw(buildAgentHandoffBlock(cfg, apiKeyDisplay, failedComponents));
 }
 
 export function createInstallCommand(sandboxInstall?: SandboxInstaller): Command {
   const command = new Command('install')
     .description('Bootstrap Omni server (non-interactive, reinstall-safe, agent-first)')
     .option('--port <port>', `API port to use (default: ${DEFAULT_API_PORT})`)
-    .option('--database-url <url>', 'External PostgreSQL URL (opt-in; defaults to embedded pgserve)')
+    .option('--database-url <url>', 'External PostgreSQL URL (opt-in; defaults to canonical autopg)')
     .option('--api-key <key>', 'Explicit API key (default: generate a new one)')
     .option('--systemd', 'Write systemd units instead of using pm2 (requires sudo)')
     .option('--force-cleanup', 'Allow pgserve startup to kill orphan postgres processes on the internal port')
     .option('--non-interactive', '[deprecated] silent no-op — install is always non-interactive');
-  return withSandboxInstall(command, runInstall, sandboxInstall);
+  return withSandboxInstall(command, (options) => runInstall(options), sandboxInstall);
 }

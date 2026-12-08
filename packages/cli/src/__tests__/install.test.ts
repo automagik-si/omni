@@ -19,21 +19,31 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as installCmd from '../commands/install.js';
 import { buildAgentHandoffBlock, createInstallCommand } from '../commands/install.js';
-import { loadServerConfig, setConfigValue } from '../config.js';
+import {
+  getConfigPath,
+  loadServerConfig,
+  saveLocalRuntimeConfig,
+  saveServerConfig,
+  setConfigValue,
+} from '../config.js';
 import {
   buildSystemdNatsUnit,
   natsBindDriftWarning,
   recreateManagedNatsForUpdate,
   resolveManagedNatsHost,
 } from '../install-helpers.js';
+import { canonicalPgserveInstallHint } from '../lib/canonical-pgserve-binary.js';
 import { NATS_BINARY_PATH } from '../nats-install.js';
 import { buildNatsServerArgs } from '../nats-server-args.js';
+import * as output from '../output.js';
 import * as pm2 from '../pm2.js';
 import { PM2_PROCESSES, buildPm2StartArgs } from '../pm2.js';
+import { getServerBundlePath } from '../server-bundle.js';
 
 // ---------------------------------------------------------------------------
 // Agent handoff banner — literal-substring contract
@@ -442,5 +452,384 @@ describe('install.ts wizard removal', () => {
     const src = readFileSync(new URL('../commands/install.ts', import.meta.url).pathname, 'utf-8');
     const lines = src.split('\n').length;
     expect(lines).toBeLessThan(400);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Agent handoff banner — incomplete install (#1845)
+// ---------------------------------------------------------------------------
+
+describe('buildAgentHandoffBlock — incomplete install (#1845)', () => {
+  const cfg = {
+    port: 8882,
+    dataDir: '/home/test/.omni/data',
+    databaseUrl: 'postgresql://postgres:postgres@localhost:5432/omni',
+    apiKey: 'omni_sk_test-key',
+  };
+
+  test('marks install incomplete, omits "is installed", and lists failed components', () => {
+    const block = buildAgentHandoffBlock(cfg, 'omni_sk_test-key', [
+      'omni-api (health check failed)',
+      'omni-nats (binary missing)',
+    ]);
+    expect(block.toLowerCase()).toContain('incomplete');
+    expect(block).not.toContain('is installed');
+    expect(block).toContain('omni-api (health check failed)');
+    expect(block).toContain('omni-nats (binary missing)');
+    expect(block).toContain('omni logs --process api');
+    expect(block).toContain('omni doctor');
+    const ansiOpener = `${String.fromCharCode(27)}[`;
+    expect(block.includes(ansiOpener)).toBe(false);
+    expect(block).not.toMatch(/\[Y\/n\]/i);
+  });
+
+  test('retains "is installed" when failedComponents is empty', () => {
+    const block = buildAgentHandoffBlock(cfg, 'omni_sk_test-key', []);
+    expect(block).toContain('is installed');
+    expect(block.toLowerCase()).not.toContain('incomplete');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runInstall — fail-closed DB prerequisite (#1844) and health checks (#1845)
+// ---------------------------------------------------------------------------
+
+describe('runInstall — fail-closed database prerequisite (#1844) and health verification (#1845)', () => {
+  const CONFIG_DIR_ENV = 'OMNI_CONFIG_DIR';
+  let sandboxDir: string | undefined;
+  let savedConfigDir: string | undefined;
+  let savedExitCode: typeof process.exitCode;
+  let rawLines: string[] = [];
+  let warnLines: string[] = [];
+  let successLines: string[] = [];
+  let restores: Array<() => void> = [];
+
+  beforeEach(() => {
+    savedConfigDir = process.env[CONFIG_DIR_ENV];
+    sandboxDir = mkdtempSync(join(tmpdir(), 'omni-run-install-test-'));
+    process.env[CONFIG_DIR_ENV] = sandboxDir;
+    savedExitCode = process.exitCode;
+    process.exitCode = 0;
+
+    rawLines = [];
+    warnLines = [];
+    successLines = [];
+    const rawSpy = spyOn(output, 'raw').mockImplementation((text: string) => {
+      rawLines.push(text);
+    });
+    const warnSpy = spyOn(output, 'warn').mockImplementation((text: string) => {
+      warnLines.push(text);
+    });
+    const successSpy = spyOn(output, 'success').mockImplementation((text: string) => {
+      successLines.push(text);
+    });
+    restores = [() => rawSpy.mockRestore(), () => warnSpy.mockRestore(), () => successSpy.mockRestore()];
+  });
+
+  afterEach(() => {
+    for (const restore of restores) restore();
+    restores = [];
+    process.exitCode = savedExitCode ?? 0;
+    if (sandboxDir) rmSync(sandboxDir, { recursive: true, force: true });
+    sandboxDir = undefined;
+    if (savedConfigDir === undefined) delete process.env[CONFIG_DIR_ENV];
+    else process.env[CONFIG_DIR_ENV] = savedConfigDir;
+  });
+
+  function allOutput(): string {
+    return [...warnLines, ...successLines, ...rawLines].join('\n');
+  }
+
+  function makeDeps(overrides: Partial<installCmd.InstallDeps> = {}): installCmd.InstallDeps {
+    return {
+      detectReinstall: async () => ({
+        isReinstall: false,
+        hasConfig: false,
+        hasPm2Process: false,
+        hasDataDir: false,
+      }),
+      runSystemChecks: async () => {},
+      setupCanonicalPgserve: async () => 'postgresql://postgres:postgres@localhost:5432/omni',
+      ensureNats: async () => {},
+      writeSystemdUnit: () => {},
+      isPm2Available: async () => true,
+      installPm2Logrotate: async () => {},
+      runPm2: async () => 0,
+      capturePm2: async () => ({ code: 0, stdout: '' }),
+      startManagedNats: async () => 0,
+      waitForHealth: async () => true,
+      fileExists: () => true,
+      ensureLogDir: () => {},
+      ...overrides,
+    };
+  }
+
+  async function invokeRunInstall(
+    options: Parameters<typeof installCmd.runInstall>[0],
+    deps: installCmd.InstallDeps,
+  ): Promise<void> {
+    expect(typeof installCmd.runInstall).toBe('function');
+    await installCmd.runInstall(options, deps);
+  }
+
+  test('#1844: stops non-zero with autopg + --database-url instructions when autopg is missing and no --database-url is given', async () => {
+    let ensureNatsCalled = false;
+    let pm2Called = false;
+    let healthCalled = false;
+
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        setupCanonicalPgserve: async () => null,
+        ensureNats: async () => {
+          ensureNatsCalled = true;
+        },
+        runPm2: async () => {
+          pm2Called = true;
+          return 0;
+        },
+        waitForHealth: async () => {
+          healthCalled = true;
+          return true;
+        },
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    expect(ensureNatsCalled).toBe(false);
+    expect(pm2Called).toBe(false);
+    expect(healthCalled).toBe(false);
+    expect(existsSync(getConfigPath())).toBe(false);
+
+    const out = allOutput();
+    for (const hint of canonicalPgserveInstallHint()) {
+      expect(out).toContain(hint.trim());
+    }
+    expect(out).toContain('--database-url');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1844: proceeds with explicit --database-url when autopg is unavailable', async () => {
+    const externalUrl = 'postgresql://omni:secret@db.example.com:5432/omni';
+    let setupCalled = false;
+
+    await invokeRunInstall(
+      { databaseUrl: externalUrl },
+      makeDeps({
+        setupCanonicalPgserve: async () => {
+          setupCalled = true;
+          return null;
+        },
+      }),
+    );
+
+    expect(setupCalled).toBe(false);
+    expect(process.exitCode).toBe(0);
+    const saved = loadServerConfig();
+    expect(saved.databaseUrl).toBe(externalUrl);
+    expect(saved.useCanonicalPgserve).toBe(false);
+    expect(allOutput()).toContain('is installed');
+  });
+
+  test('#1844: --systemd enforces DB prerequisite before writing unit files', async () => {
+    let systemdWritten = false;
+
+    await invokeRunInstall(
+      { systemd: true },
+      makeDeps({
+        setupCanonicalPgserve: async () => null,
+        writeSystemdUnit: () => {
+          systemdWritten = true;
+        },
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    expect(systemdWritten).toBe(false);
+    expect(existsSync(getConfigPath())).toBe(false);
+  });
+
+  test('#1844: --systemd writes unit files and exits 0 without pm2 or health checks when DB is configured', async () => {
+    let systemdWritten = false;
+    let pm2Checked = false;
+    let healthChecked = false;
+    const externalUrl = 'postgresql://omni:secret@db.example.com:5432/omni';
+
+    await invokeRunInstall(
+      { systemd: true, databaseUrl: externalUrl },
+      makeDeps({
+        setupCanonicalPgserve: async () => null,
+        writeSystemdUnit: () => {
+          systemdWritten = true;
+        },
+        isPm2Available: async () => {
+          pm2Checked = true;
+          return false;
+        },
+        waitForHealth: async () => {
+          healthChecked = true;
+          return false;
+        },
+      }),
+    );
+
+    expect(process.exitCode).toBe(0);
+    expect(systemdWritten).toBe(true);
+    expect(pm2Checked).toBe(false);
+    expect(healthChecked).toBe(false);
+    expect(loadServerConfig().databaseUrl).toBe(externalUrl);
+  });
+
+  test('#1844: reinstall activates autopg and completes after an earlier run left legacy embedded setting behind', async () => {
+    saveLocalRuntimeConfig({ apiUrl: 'http://localhost:8882', apiKey: 'omni_sk_existing_key' });
+    saveServerConfig({
+      port: 8882,
+      databaseUrl: 'postgresql://postgres:postgres@localhost:8432/omni',
+      useCanonicalPgserve: false,
+    });
+    const canonicalUrl = 'postgresql://postgres:postgres@localhost:5432/omni';
+
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        detectReinstall: async () => ({
+          isReinstall: true,
+          hasConfig: true,
+          hasPm2Process: false,
+          hasDataDir: false,
+        }),
+        setupCanonicalPgserve: async () => canonicalUrl,
+      }),
+    );
+
+    expect(process.exitCode).toBe(0);
+    const saved = loadServerConfig();
+    expect(saved.useCanonicalPgserve).toBe(true);
+    expect(saved.databaseUrl).toBe(canonicalUrl);
+    expect(allOutput()).toContain('is installed');
+  });
+
+  test('#1845: failed API health check exits non-zero, lists omni-api, and prints incomplete handoff', async () => {
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        waitForHealth: async () => false,
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    const out = allOutput();
+    expect(out).toContain('omni-api');
+    expect(out.toLowerCase()).toContain('incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1845: missing NATS binary exits non-zero, lists omni-nats, and prints incomplete handoff', async () => {
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        fileExists: (p: string) => p !== NATS_BINARY_PATH,
+        waitForHealth: async () => false,
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    const out = allOutput();
+    expect(out).toContain('omni-nats');
+    expect(out).toContain('omni-api');
+    expect(out.toLowerCase()).toContain('incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1845: failed omni-nats startup exits non-zero, lists omni-nats, and prints incomplete handoff', async () => {
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        startManagedNats: async () => 1,
+        waitForHealth: async () => true,
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    const out = allOutput();
+    expect(out).toContain('omni-nats');
+    expect(out.toLowerCase()).toContain('incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1845: missing pm2 exits non-zero, skips health check, lists pm2, and prints incomplete handoff', async () => {
+    let healthCalled = false;
+
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        isPm2Available: async () => false,
+        waitForHealth: async () => {
+          healthCalled = true;
+          return true;
+        },
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    expect(healthCalled).toBe(false);
+    const out = allOutput();
+    expect(out).toContain('pm2');
+    expect(out.toLowerCase()).toContain('incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1845: missing server bundle exits non-zero, skips health check, lists omni-api, and prints incomplete handoff', async () => {
+    let healthCalled = false;
+    const bundlePath = getServerBundlePath();
+
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        fileExists: (p: string) => p !== bundlePath,
+        waitForHealth: async () => {
+          healthCalled = true;
+          return true;
+        },
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    expect(healthCalled).toBe(false);
+    const out = allOutput();
+    expect(out).toContain('omni-api');
+    expect(out.toLowerCase()).toContain('incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1845: failed omni-api pm2 start exits non-zero, skips health check, lists omni-api, and prints incomplete handoff', async () => {
+    let healthCalled = false;
+
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        runPm2: async (args: string[]) => (args[0] === 'start' ? 1 : 0),
+        waitForHealth: async () => {
+          healthCalled = true;
+          return true;
+        },
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    expect(healthCalled).toBe(false);
+    const out = allOutput();
+    expect(out).toContain('omni-api');
+    expect(out.toLowerCase()).toContain('incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1845: healthy install retains "is installed" handoff and exits 0', async () => {
+    await invokeRunInstall({}, makeDeps());
+
+    expect(process.exitCode).toBe(0);
+    const out = allOutput();
+    expect(out).toContain('is installed');
+    expect(out.toLowerCase()).not.toContain('incomplete');
   });
 });

@@ -17,10 +17,9 @@
  *     `~/.omni/config.json`, and starts omni-api with `PGSERVE_EMBEDDED=false`
  *     so the API skips its own embedded boot path.
  *
- * Embedded mode is NOT removed. It stays as the active path on existing
- * installs (where `serverConfig.useCanonicalPgserve` is undefined or
- * false) until the operator opts in via `omni doctor --fix`. Fresh
- * installs default to canonical.
+ * Embedded mode has been removed from omni-api. `omni install` requires
+ * either canonical PostgreSQL (`autopg`) or an explicit `--database-url`
+ * and stops with instructions when neither is available.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -30,8 +29,9 @@ import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import postgres from 'postgres';
 
-import { loadServerConfig } from '../config.js';
+import { type ServerConfig, loadServerConfig } from '../config.js';
 import * as output from '../output.js';
+import { buildEmbeddedDatabaseUrl, resolvePgservePort } from '../runtime-env.js';
 import { canonicalPgserveInstallHint, resolvePgserveBinary } from './canonical-pgserve-binary.js';
 import { resolvePgserveSocketDir } from './pgserve-transport.js';
 import { ensureOmniScopedRole } from './role-cutover.js';
@@ -62,8 +62,8 @@ import { ensureOmniScopedRole } from './role-cutover.js';
  *    subsequent `pgserve install` and `pgserve port` calls in the setup
  *    flow.
  */
-async function isPgserveInstalled(): Promise<boolean> {
-  const bin = resolvePgserveBinary();
+async function isPgserveInstalled(resolveBin: () => string | null = resolvePgserveBinary): Promise<boolean> {
+  const bin = resolveBin();
   if (!bin) return false;
   try {
     const code = await Bun.spawn({ cmd: [bin, '--help'], stdout: 'pipe', stderr: 'pipe' }).exited;
@@ -75,25 +75,12 @@ async function isPgserveInstalled(): Promise<boolean> {
 
 /**
  * Ensure the canonical pgserve binary (autopg v3 — or pgserve v2 on
- * legacy hosts) is installed and on PATH.
- *
- * Post v2 → v3 cutover, the recovery path is the autopg install.sh
- * one-liner. The previous behavior shelled out to
- * `bun add -g pgserve@^2.1.0` — that pulled the obsolete v2 npm
- * package onto v3 hosts, which is exactly the kind of "fix made it
- * worse" UX we don't want. So we no longer auto-install; instead the
- * caller (omni install) falls back to embedded mode while surfacing
- * an actionable hint that points at the canonical installer.
- *
- * Returns false on missing binary so the embedded-fallback path stays
- * unchanged — operator data is preserved either way.
+ * legacy hosts) is installed and on PATH. Never auto-installs; returns
+ * false so callers fail closed with an actionable install hint.
  */
-async function ensurePgserveBinary(): Promise<boolean> {
-  if (await isPgserveInstalled()) return true;
-  output.warn('Canonical pgserve (autopg v3 / pgserve v2) not found on PATH. To enable canonical mode:');
-  for (const cmd of canonicalPgserveInstallHint()) {
-    output.warn(cmd);
-  }
+async function ensurePgserveBinary(resolveBin: () => string | null = resolvePgserveBinary): Promise<boolean> {
+  if (await isPgserveInstalled(resolveBin)) return true;
+  output.warn('Canonical PostgreSQL (autopg) not found on PATH.');
   return false;
 }
 
@@ -143,8 +130,8 @@ async function isCanonicalPgservePm2Online(): Promise<boolean> {
  * Detected on a dogfood host on 2026-05-20 mid-dogfood; same class of bug
  * the genie side worked around on 2026-05-11.
  */
-async function runPgserveInstall(): Promise<boolean> {
-  const bin = resolvePgserveBinary();
+async function runPgserveInstall(resolveBin: () => string | null = resolvePgserveBinary): Promise<boolean> {
+  const bin = resolveBin();
   if (!bin) {
     output.warn('Canonical pgserve binary unavailable for install step.');
     return false;
@@ -184,8 +171,8 @@ const OMNI_DATABASE_NAME = 'omni';
  * and compose the URL ourselves so the connection string matches what
  * the embedded path used.
  */
-async function readPgservePort(): Promise<number | null> {
-  const bin = resolvePgserveBinary();
+async function readPgservePort(resolveBin: () => string | null = resolvePgserveBinary): Promise<number | null> {
+  const bin = resolveBin();
   if (!bin) return null;
   const proc = Bun.spawn({ cmd: [bin, 'port'], stdout: 'pipe', stderr: 'inherit' });
   const stdout = await new Response(proc.stdout).text();
@@ -305,15 +292,17 @@ export async function ensureOmniDatabaseExists(port: number, password = 'postgre
  *      autopg v3 doesn't auto-provision DBs like pgserve v2 did, so this
  *      step is critical for any operator upgrading from v2 → v3.
  */
-export async function setupCanonicalPgserve(): Promise<string | null> {
-  if (!(await ensurePgserveBinary())) {
-    // ensurePgserveBinary already emitted the actionable autopg
-    // install.sh hint. Bare warn here just labels the abort surface.
-    output.warn('Canonical pgserve setup skipped — staying on embedded mode.');
+export interface SetupCanonicalPgserveDeps {
+  resolvePgserveBinary?: () => string | null;
+}
+
+export async function setupCanonicalPgserve(deps?: SetupCanonicalPgserveDeps): Promise<string | null> {
+  const resolveBin = deps?.resolvePgserveBinary ?? resolvePgserveBinary;
+  if (!(await ensurePgserveBinary(resolveBin))) {
     return null;
   }
-  if (!(await runPgserveInstall())) return null;
-  const port = await readPgservePort();
+  if (!(await runPgserveInstall(resolveBin))) return null;
+  const port = await readPgservePort(resolveBin);
   if (port === null) return null;
   // A freshly-`pgserve install`ed postmaster may not accept connections for a
   // second or two. Wait for readiness BEFORE provisioning — otherwise the
@@ -342,52 +331,106 @@ export async function setupCanonicalPgserve(): Promise<string | null> {
   return buildOmniDatabaseUrl(port);
 }
 
+const LEGACY_EMBEDDED_DATABASE_URLS = new Set([
+  'postgresql://postgres:postgres@localhost:5432/omni',
+  'postgresql://postgres:postgres@127.0.0.1:5432/omni',
+  'postgres://postgres:postgres@localhost:5432/omni',
+  'postgres://postgres:postgres@127.0.0.1:5432/omni',
+  'postgresql://postgres:postgres@localhost:8432/omni',
+  'postgresql://postgres:postgres@127.0.0.1:8432/omni',
+  'postgres://postgres:postgres@localhost:8432/omni',
+  'postgres://postgres:postgres@127.0.0.1:8432/omni',
+]);
+
+function isLegacyEmbeddedDatabaseUrl(url: string | undefined, serverConfig: ServerConfig): boolean {
+  const trimmed = url?.trim() ?? '';
+  if (!trimmed) return true;
+  if (LEGACY_EMBEDDED_DATABASE_URLS.has(trimmed)) return true;
+  return trimmed === buildEmbeddedDatabaseUrl(resolvePgservePort(serverConfig));
+}
+
+function emitMissingPostgresInstructions(): void {
+  output.warn('PostgreSQL is required to install Omni (embedded PostgreSQL has been removed).');
+  output.raw('');
+  output.raw('Install canonical PostgreSQL (autopg), then re-run:');
+  for (const cmd of canonicalPgserveInstallHint()) {
+    output.raw(cmd);
+  }
+  output.raw('');
+  output.raw('Or provide an external PostgreSQL URL:');
+  output.raw('  omni install --database-url postgresql://<user>:<password>@<host>:<port>/<db>');
+  output.raw('');
+}
+
+export interface ResolveCanonicalPgserveOptions {
+  explicitDatabaseUrl?: boolean;
+}
+
+export interface ResolveCanonicalPgserveDeps {
+  setupCanonicalPgserve?: () => Promise<string | null>;
+  loadServerConfig?: () => ServerConfig;
+}
+
+export type CanonicalPgserveResolution = { ok: true; useCanonicalPgserve: boolean } | { ok: false; reason: string };
+
 /**
- * Decide whether an install run should use canonical pgserve and, when yes,
- * mutate `cfg.databaseUrl` to the canonical url.
+ * Resolve the PostgreSQL backend for `omni install` and mutate `cfg.databaseUrl`
+ * when canonical pgserve (`autopg`) is activated. Fails closed when neither
+ * `--database-url` nor canonical `autopg` is available.
  *
  * Semantics:
- *   - Fresh install → ALWAYS canonical (auto-installs `pgserve` globally
- *     when missing, runs `pgserve install`, reads `pgserve url`). If
- *     canonical setup completely fails, falls back to embedded with a warn
- *     — the install still completes.
- *   - Reinstall → preserves the operator's existing
- *     `serverConfig.useCanonicalPgserve`. If `true`, re-runs setup
- *     (idempotent) to refresh the canonical url. If `false`/undefined,
- *     leaves embedded mode alone — operator migrates via `omni doctor --fix`.
+ *   - Explicit `--database-url` → uses that URL directly (`useCanonicalPgserve: false`).
+ *   - Reinstall with an existing non-legacy external URL → preserves that URL.
+ *   - Fresh install or reinstall with canonical or legacy/embedded config →
+ *     runs `setupCanonicalPgserve()`. Activates canonical on success; fails
+ *     closed with install instructions on failure.
  */
 export async function resolveCanonicalPgservePreference(
   isReinstall: boolean,
   cfg: { databaseUrl: string },
-): Promise<boolean> {
+  options: ResolveCanonicalPgserveOptions = {},
+  deps: ResolveCanonicalPgserveDeps = {},
+): Promise<CanonicalPgserveResolution> {
+  if (options.explicitDatabaseUrl) {
+    output.raw('  Using explicit PostgreSQL URL (--database-url)');
+    output.raw('');
+    return { ok: true, useCanonicalPgserve: false };
+  }
+
+  const readServerConfig = deps.loadServerConfig ?? loadServerConfig;
+  const runSetup = deps.setupCanonicalPgserve ?? setupCanonicalPgserve;
+
   if (isReinstall) {
-    const existing = loadServerConfig().useCanonicalPgserve === true;
-    if (!existing) return false;
-    output.raw('  Canonical pgserve mode (preserved from previous install)');
-    const url = await setupCanonicalPgserve();
-    if (!url) {
-      output.warn('Canonical pgserve refresh failed — keeping previous databaseUrl.');
-      return true;
+    const existing = readServerConfig();
+    if (existing.useCanonicalPgserve !== true && !isLegacyEmbeddedDatabaseUrl(existing.databaseUrl, existing)) {
+      cfg.databaseUrl = existing.databaseUrl.trim();
+      output.raw('  Preserving configured external PostgreSQL URL from previous install');
+      output.raw('');
+      return { ok: true, useCanonicalPgserve: false };
     }
-    cfg.databaseUrl = url;
-    output.raw(`    ✓ omni-api will connect to ${url}`);
-    output.raw('');
-    return true;
-  }
-  output.raw('  Canonical pgserve mode (default for new installs)');
-  const url = await setupCanonicalPgserve();
-  if (!url) {
-    output.warn(
-      'Canonical pgserve setup did not complete — falling back to embedded pgserve. Run `omni doctor --fix` later to migrate.',
+    output.raw(
+      existing.useCanonicalPgserve === true
+        ? '  Canonical pgserve mode (preserved from previous install)'
+        : '  Canonical pgserve mode (upgrading previous embedded setting)',
     );
-    output.raw('');
-    return false;
+  } else {
+    output.raw('  Canonical pgserve mode (default for new installs)');
   }
+
+  const url = await runSetup();
+  if (!url) {
+    emitMissingPostgresInstructions();
+    return {
+      ok: false,
+      reason: 'Canonical PostgreSQL (autopg) unavailable and no --database-url provided',
+    };
+  }
+
   cfg.databaseUrl = url;
   output.raw(`    ✓ omni-api will connect to ${url}`);
   output.raw('    ✓ embedded pgserve will be skipped (PGSERVE_EMBEDDED=false)');
   output.raw('');
-  return true;
+  return { ok: true, useCanonicalPgserve: true };
 }
 
 // ---------------------------------------------------------------------------
