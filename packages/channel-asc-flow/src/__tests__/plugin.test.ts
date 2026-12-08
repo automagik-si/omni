@@ -1032,8 +1032,11 @@ describe('ascFlowTextEndpoint setting', () => {
     expect(stub.calls).toHaveLength(0);
   });
 
-  it('defaults to /callbackFlowMsg when absent or explicitly set to callbackFlowMsg', async () => {
-    for (const creds of [{}, { ascFlowTextEndpoint: 'callbackFlowMsg' }] as Array<Record<string, unknown>>) {
+  for (const { label, creds } of [
+    { label: 'absent', creds: {} },
+    { label: 'explicit callbackFlowMsg', creds: { ascFlowTextEndpoint: 'callbackFlowMsg' } },
+  ] as Array<{ label: string; creds: Record<string, unknown> }>) {
+    it(`uses /callbackFlowMsg when ascFlowTextEndpoint is ${label}`, async () => {
       await boot({}, creds);
       const result = await send({ type: 'text', text: 'um\n\ndois\n\ntres' });
 
@@ -1046,8 +1049,8 @@ describe('ascFlowTextEndpoint setting', () => {
         { cod_atendimento: 42, sendMsg: 1, msg_usuario: 'tres', entrante: 0 },
       ]);
       expect(ready('42')).toMatchObject({ pronto: 1, resposta: '', hand_off: 'nao', bolhas: ['um', 'dois', 'tres'] });
-    }
-  });
+    });
+  }
 
   it('pushes multi-bubble text via POST /mensagem when ascFlowTextEndpoint is mensagem', async () => {
     await boot({}, { ascFlowTextEndpoint: 'mensagem' });

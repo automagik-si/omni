@@ -1124,9 +1124,9 @@ export class AscFlowPlugin extends BaseChannelPlugin {
    * Deliver a bubble the poll body can no longer carry.
    *
    * Used when the parked-handoff guard keeps an earlier body: the displaced
-   * `resposta` still belongs on the handset, and `/callbackFlowMsg` is the one
-   * path that puts it there without touching the turn. Best-effort and
-   * fire-and-forget — the handoff must not wait on it.
+   * `resposta` still belongs on the handset, so `pushTextBubble` sends it via
+   * the instance's configured text-bubble endpoint without touching the turn.
+   * Best-effort and fire-and-forget — the handoff must not wait on it.
    */
   private pushDisplacedBubble(state: AscFlowInstanceState, cod: string, text: string): void {
     if (!text.trim()) return;
