@@ -34,7 +34,7 @@ function replaceWithTokens(
 function restoreTokens(input: string, tokens: string[], tokenPrefix: string): string {
   let result = input;
   for (let i = 0; i < tokens.length; i += 1) {
-    result = result.replace(`${tokenPrefix}${i}__`, tokens[i] ?? '');
+    result = result.replace(`${tokenPrefix}${i}__`, () => tokens[i] ?? '');
   }
   return result;
 }

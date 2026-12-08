@@ -38,4 +38,21 @@ describe('markdownToWhatsApp', () => {
     expect(result).toContain('```\ncode\n```');
     expect(result).toContain('> quote');
   });
+
+  test.each([
+    ['preserves $& inside inline code', 'use `$&` now', 'use `$&` now'],
+    ['preserves $1 inside inline code', 'use `$1` now', 'use `$1` now'],
+    ['preserves $$ inside inline code', 'use `$$` now', 'use `$$` now'],
+    ["preserves $' inside inline code", "use `$'` now", "use `$'` now"],
+    ['preserves $& inside fenced code', '```\n$&\n```', '```\n$&\n```'],
+    ['preserves $1 inside fenced code', '```\n$1\n```', '```\n$1\n```'],
+    ['preserves $$ inside fenced code', '```\n$$\n```', '```\n$$\n```'],
+    ["preserves $` and $' inside fenced code", "```\n$` $'\n```", "```\n$` $'\n```"],
+    ['preserves $& inside bold', 'use **$&** now', 'use *$&* now'],
+    ['preserves $1 inside bold', 'use **$1** now', 'use *$1* now'],
+    ['preserves $$ inside bold', 'use **$$** now', 'use *$$* now'],
+    ["preserves $` and $' inside bold", "use **$` $'** now", "use *$` $'* now"],
+  ])('%s', (_name, input, expected) => {
+    expect(markdownToWhatsApp(input)).toBe(expected);
+  });
 });
