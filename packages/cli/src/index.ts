@@ -82,6 +82,7 @@ import { createWhereCommand } from './commands/where.js';
 import { type CommandCategory, loadConfig, loadServers, setRuntimeFormat, setRuntimeServer } from './config.js';
 import { type CommandInfo, formatCommandGroups, formatExamples } from './help.js';
 import { areColorsEnabled, disableColors, error as exitWithError, flushStdout } from './output.js';
+import { refuseOnNativeWindows } from './platform-guard.js';
 
 // Handle --json flag early (before Commander) so it works anywhere in argv
 if (process.argv.includes('--json')) {
@@ -463,7 +464,7 @@ const COMMANDS: CommandDef[] = [
     helpDescription: 'Update CLI to latest version',
   },
   {
-    create: createStartCommand,
+    create: () => refuseOnNativeWindows(createStartCommand()),
     category: 'core',
     helpGroup: 'System',
     helpDescription: 'Start Omni services (API + NATS)',
@@ -481,7 +482,7 @@ const COMMANDS: CommandDef[] = [
     helpDescription: 'Restart Omni services',
   },
   {
-    create: createInstallCommand,
+    create: () => refuseOnNativeWindows(createInstallCommand()),
     category: 'standard',
     helpGroup: 'System',
     helpDescription: 'Bootstrap Omni server (non-interactive, reinstall-safe)',
