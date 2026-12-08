@@ -452,6 +452,8 @@ export const STRINGS = {
   'Omni on this computer': '这台电脑上的 Omni',
   'Use it': '使用它',
   'Sign-in from devices is off on this Omni.': '这个 Omni 已关闭设备登录。',
+  'No owner yet': '还没有所有者',
+  'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.': '这个 Omni 还没有所有者。请在运行 Omni 的电脑上运行 "omni claim"，然后重试。',
   'That is not a link your Omni sends. It looks like https://your-omni/api/login/app?grant=…': '这不是你的 Omni 发送的链接。它看起来像 https://your-omni/api/login/app?grant=…',
   'Run Omni on this computer': '在这台电脑上运行 Omni',
   'Update it from a terminal:': '在终端里更新它：',

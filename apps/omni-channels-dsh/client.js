@@ -16403,11 +16403,13 @@ function foundRow(omni3, { mac = false, linked = false } = {}) {
   }
   if (omni3.hasKey) return row(t("Ready"), "ok", "use", t("This computer has its key, so it connects without a code."));
   if (omni3.pairing === "off") return row(t("Sign-in off"), "muted", null, t("Sign-in from devices is off on this Omni."));
+  if (omni3.pairing === "unclaimed") return row(t("No owner yet"), "warn", "connect", t(UNAVAILABLE_REASONS.unclaimed));
   return row(t("Ready"), "ok", "connect", t("Approve this device from your phone."));
 }
 var UNAVAILABLE_REASONS = Object.freeze({
   "too-old": "This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.",
-  off: "Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key."
+  off: "Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.",
+  unclaimed: 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.'
 });
 function unavailableWords(reply) {
   console.warn("Omni cannot approve this app:", reply);
@@ -16589,7 +16591,10 @@ function ConnectOmni({ onPaired, embedded = false } = {}) {
   const terminalEnded = (reply) => {
     if (reply.state !== "done" || !reply.result) return;
     if (reply.result.status === "paired") void finish(terminal?.row ?? LOCAL, reply.result.origin, reply.result.version ?? null);
-    else if (reply.result.pairing) {
+    else if (reply.result.status === "unavailable") {
+      setTerminal(null);
+      setProblem(unavailableWords(reply.result));
+    } else if (reply.result.pairing) {
       pairingRow.current = terminal?.row ?? REMOTE;
       setTerminal(null);
       setPairing(reply.result.pairing);
@@ -20482,6 +20487,8 @@ var STRINGS = {
   "Omni on this computer": "这台电脑上的 Omni",
   "Use it": "使用它",
   "Sign-in from devices is off on this Omni.": "这个 Omni 已关闭设备登录。",
+  "No owner yet": "还没有所有者",
+  'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.': '这个 Omni 还没有所有者。请在运行 Omni 的电脑上运行 "omni claim"，然后重试。',
   "That is not a link your Omni sends. It looks like https://your-omni/api/login/app?grant=…": "这不是你的 Omni 发送的链接。它看起来像 https://your-omni/api/login/app?grant=…",
   "Run Omni on this computer": "在这台电脑上运行 Omni",
   "Update it from a terminal:": "在终端里更新它：",

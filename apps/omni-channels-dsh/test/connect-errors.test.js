@@ -95,6 +95,26 @@ test('the reinstall card shows the install command from discovery verbatim', asy
   } finally { view.unmount() }
 })
 
+test('an Omni with no owner yet says to claim it, not that it is ready, and Connect says so again', async () => {
+  const found = { id: '0123456789abcdef', url: 'http://localhost:8882', source: 'running', local: true, reachable: true, hasKey: false, pairing: 'unclaimed' }
+  const claim = 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.'
+  answer = async endpoint => endpoint === 'omni-discover' ? { omnis: [found], sandbox: { atLogin: false } }
+    : endpoint === 'omni-discover-use' ? { status: 'unavailable', reason: 'unclaimed', url: found.url, origin: 'localhost:8882', message: 'REMOTE' }
+      : defaults(endpoint)
+  const view = connect()
+  try {
+    const shown = tree => text(tree).split(claim).length - 1
+    const tree = await draw(view)
+    assert.ok(text(tree).includes('No owner yet'))
+    assert.equal(text(tree).includes('Ready'), false)
+    assert.equal(shown(tree), 1)
+    await click(view, 'Connect')
+    // The row's note, and now the problem line too; never the host's own message.
+    assert.equal(shown(view.draw()), 2)
+    assert.equal(text(view.draw()).includes('REMOTE'), false)
+  } finally { view.unmount() }
+})
+
 const failOn = (endpoint, raw) => { answer = async name => { if (name === endpoint) throw new Error(raw); return defaults(name) } }
 const token = async view => {
   change(view, input(view, props => props.type === 'password'), 'fixture-bot-token')
@@ -273,6 +293,7 @@ test('connect error privacy: known unavailable reasons use fixed en/zh copy, wit
   for (const [reason, expected] of [
     ['too-old', 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.'],
     ['off', 'Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.'],
+    ['unclaimed', 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.'],
   ]) for (const raw of probes) {
     warnings.length = 0
     const message = ui.unavailableWords({ reason, message: raw, version: raw })

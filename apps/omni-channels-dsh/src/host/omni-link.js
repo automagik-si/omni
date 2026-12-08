@@ -213,7 +213,8 @@ export function install(rt) {
       return { status: 'unavailable', reason: 'too-old', url, origin: host, version: at, message: `Omni ${at ?? ''} at ${host} is too old to pair from here. Update it, or paste an API key or the link it sent you.`.replace('Omni  at', 'Omni at') }
     }
     if (status.status !== 200) throw refused(`Omni answered ${status.status} at ${host}`)
-    if (!status.data?.claimed) throw refused(`${host} has no owner yet. Claim it first with the link in its server log.`)
+    // One with no owner yet has no one to approve this device: the page says to claim it first.
+    if (!status.data?.claimed) return { status: 'unavailable', reason: 'unclaimed', url, origin: host, message: `${host} has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.` }
     const code = await omniFetch(url, 'POST', '/api/auth/device/code', { body: { client_id: CLIENT_ID } })
     if (code.status === 429) throw refused('Too many sign-in attempts; wait a minute and try again.')
     if (code.status !== 200 || !code.json?.device_code) throw refused(`Omni answered ${code.status} to the sign-in request`)

@@ -106,16 +106,19 @@ export function foundRow(omni, { mac = false, linked = false } = {}) {
   }
   if (omni.hasKey) return row(t('Ready'), 'ok', 'use', t('This computer has its key, so it connects without a code.'))
   if (omni.pairing === 'off') return row(t('Sign-in off'), 'muted', null, t('Sign-in from devices is off on this Omni.'))
+  // No owner yet, so no one can approve this device; Connect stays to retry once it is claimed.
+  if (omni.pairing === 'unclaimed') return row(t('No owner yet'), 'warn', 'connect', t(UNAVAILABLE_REASONS.unclaimed))
   return row(t('Ready'), 'ok', 'connect', t('Approve this device from your phone.'))
 }
 
 /**
  * What the page says when a typed address answers that it cannot approve this app
- * (omni-link.js start): too old (`version` from its health), or pairing off.
+ * (omni-link.js start): too old (`version` from its health), pairing off, or no owner yet.
  */
 const UNAVAILABLE_REASONS = Object.freeze({
   'too-old': 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.',
   off: 'Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.',
+  unclaimed: 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.',
 })
 export function unavailableWords(reply) {
   console.warn('Omni cannot approve this app:', reply)
@@ -317,7 +320,10 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
   const terminalEnded = (reply) => {
     if (reply.state !== 'done' || !reply.result) return
     if (reply.result.status === 'paired') void finish(terminal?.row ?? LOCAL, reply.result.origin, reply.result.version ?? null)
-    else if (reply.result.pairing) {
+    else if (reply.result.status === 'unavailable') {
+      setTerminal(null)
+      setProblem(unavailableWords(reply.result))
+    } else if (reply.result.pairing) {
       pairingRow.current = terminal?.row ?? REMOTE
       setTerminal(null)
       setPairing(reply.result.pairing)
