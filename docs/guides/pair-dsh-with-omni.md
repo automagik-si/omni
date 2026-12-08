@@ -14,7 +14,7 @@ Claiming without WhatsApp, `omni approve` and `omni connect` need an Omni newer 
 
    Whoever runs the server owns it. The CLI's own key (the primary key) proves that.
 
-2. **In the app** (or the plugin's Connect step), type your Omni's address, such as `http://my-box.tail1234.ts.net:8882`, and click **Get a code**. The app shows a code like `ABCD-EFGH`.
+2. **In the app**, under **Connect your Omni**, pick the Omni it found (click **Connect**), or choose **An Omni somewhere else**, enter your Omni's address (such as `http://my-box.tail1234.ts.net:8882`) in **Omni address or link**, and click **Continue**. The app shows a **Pairing code** like `ABCD-EFGH`.
 
 3. **On the server**, let it in:
 
@@ -87,5 +87,5 @@ Pairing lives in the API, so it works the same without the CLI's installer:
 | "too old to pair" | The Omni predates pairing. Update it, or paste an API key in the app. |
 | "Pairing is off on this Omni" | `OMNI_LOGIN_ENABLED=false`, or multitenancy is on. |
 | "has no owner yet" | Run `omni claim` on the server. |
-| `omni approve` says "No device is waiting" | Codes last ten minutes. Click **Get a code** again. |
+| `omni approve` says "No device is waiting" | Codes last ten minutes. Start again from **Connect your Omni** (pick the Omni it found, or **An Omni somewhere else** → **Omni address or link** → **Continue**) for a new **Pairing code**. |
 | `omni claim` says the key can't do that | The CLI isn't using the primary key. `omni auth login --api-key <primary key>`. |
