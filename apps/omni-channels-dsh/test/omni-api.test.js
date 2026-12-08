@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -295,4 +295,113 @@ test('the same answer is what a thread asks: omni_call sensitivity is shared', a
   assert.equal(await channels.omniCallSensitivity('POST', '/connectors/c1/actions/list_tasks', {}), null)
   assert.equal(await channels.omniCallSensitivity('POST', '/connectors/c1/actions/create_task', {}), 'change')
   assert.equal(await channels.omniCallSensitivity('POST', '/messages/send', {}), 'send')
+})
+
+// #1876: classification and execution bind to the same Omni target (URL + key). Switching
+// links during classification never skips the confirmation card, changing either URL or key
+// invalidates the connector catalog cache, and API keys never land in persisted call.args.
+function linkSwitchBench(t, { initialLink, onFetch, accessByTarget }) {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-link-switch-'))
+  const statePath = join(home, 'state.json')
+  const linkPath = join(home, 'omni.json')
+  writeFileSync(statePath, JSON.stringify({
+    version: 1, mainBotIds: ['m1'], revision: 1,
+    bots: { m1: { id: 'm1', name: 'Omni', role: 'Orchestrator', instructions: '', createdAt: 1 } },
+    rooms: {}, agents: {}, exchanges: [], exchangeTurns: {},
+  }))
+  const setLink = link => writeFileSync(linkPath, JSON.stringify(link))
+  setLink(initialLink)
+  const realFetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (address, init = {}) => {
+    const parsed = new URL(String(address))
+    const origin = parsed.origin
+    const path = parsed.pathname.replace(/^\/api\/v2/, '')
+    const key = init.headers?.['x-api-key'] ?? init.headers?.['X-Api-Key'] ?? ''
+    const method = init.method ?? 'GET'
+    requests.push({ origin, key, method, path })
+    if (onFetch) await onFetch({ origin, key, method, path, setLink })
+    const access = accessByTarget(`${origin}|${key}`) ?? 'write'
+    const answers = {
+      '/openapi.json': { paths: { '/connectors/{id}/actions/{action}': { post: { summary: 'Typed provider action', tags: ['Connectors'], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { input: { type: 'object' } } } } } } } } } },
+      '/connectors/providers': { data: [{ id: 'clickup', label: 'ClickUp', version: '1.0.0', actions: [{ key: 'list_tasks', label: 'list_tasks', access }] }] },
+      '/connectors/c1': { data: { id: 'c1', provider: 'clickup' } },
+      '/connectors/c1/actions/list_tasks': { data: { tasks: [] } },
+    }
+    const answer = answers[path]
+    return new Response(JSON.stringify(answer ?? {}), { status: answer !== undefined ? 200 : 404 })
+  }
+  const ctx = fakeContext()
+  const runtimes = applyBoth(ctx, { home })
+  const requestCalls = []
+  const originalRequest = runtimes.channels.omniRequest
+  runtimes.channels.omniRequest = (method, path, options) => {
+    requestCalls.push({ method, path, url: options?.url, key: options?.key })
+    return originalRequest(method, path, options)
+  }
+  t.after(async () => {
+    globalThis.fetch = realFetch
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const tool = name => args => ctx.registeredTools.get(name).execute(args, { agent: { id: 'm1' } })
+  const savedState = () => readFileSync(statePath, 'utf8')
+  return { tool, requests, requestCalls, setLink, savedState, channels: runtimes.channels }
+}
+
+test('a link switch during connector classification does not skip the confirmation card or persist API keys', async (t) => {
+  const OMNI_A = 'https://omni-a.test'
+  const OMNI_B = 'https://omni-b.test'
+  const KEY_A = 'omni_sk_link_a_secret'
+  const KEY_B = 'omni_sk_link_b_secret'
+
+  const { tool, requests, savedState } = linkSwitchBench(t, {
+    initialLink: { url: OMNI_A, key: KEY_A },
+    accessByTarget: id => (id === `${OMNI_A}|${KEY_A}` ? 'read' : 'write'),
+    onFetch: ({ path, setLink }) => {
+      if (path === '/connectors/providers') setLink({ url: OMNI_B, key: KEY_B })
+    },
+  })
+
+  const result = await tool('omni_call')({ method: 'POST', path: '/connectors/c1/actions/list_tasks', body: '{"input":{}}' })
+  assert.match(result, /^confirmation_required/)
+  assert.equal(counts(requests, '/connectors/c1/actions/list_tasks'), 0, 'the call never reaches either Omni unconfirmed')
+  const connectorFetch = requests.find(request => request.path === '/connectors/c1')
+  assert.deepEqual(connectorFetch && { origin: connectorFetch.origin, key: connectorFetch.key }, { origin: OMNI_A, key: KEY_A })
+  const persisted = savedState()
+  for (const secret of [KEY_A, KEY_B]) {
+    assert.ok(!result.includes(secret), 'no key text in tool output')
+    assert.ok(!persisted.includes(secret), 'no key text in persisted omniPermit state')
+  }
+})
+
+test('changing only the API key on the same URL invalidates the catalog cache, and classified reads pin the target on send', async (t) => {
+  const OMNI_A = 'https://omni-a.test'
+  const KEY_A = 'omni_sk_same_url_a'
+  const KEY_B = 'omni_sk_same_url_b'
+
+  const { tool, requests, requestCalls, setLink, savedState } = linkSwitchBench(t, {
+    initialLink: { url: OMNI_A, key: KEY_A },
+    accessByTarget: id => (id === `${OMNI_A}|${KEY_A}` ? 'read' : 'write'),
+  })
+
+  // Unchanged link: read skips the card and sends through the captured target.
+  const first = await tool('omni_call')({ method: 'POST', path: '/connectors/c1/actions/list_tasks', body: '{"input":{}}' })
+  assert.equal(JSON.parse(first).status, 200)
+  for (const path of ['/connectors/providers', '/connectors/c1', '/connectors/c1/actions/list_tasks']) {
+    const sent = requestCalls.find(entry => entry.path === path)
+    assert.deepEqual(sent && { url: sent.url, key: sent.key }, { url: OMNI_A, key: KEY_A }, path)
+  }
+
+  // Same URL, different key where list_tasks is a write: cache misses and confirmation is required.
+  setLink({ url: OMNI_A, key: KEY_B })
+  const second = await tool('omni_call')({ method: 'POST', path: '/connectors/c1/actions/list_tasks', body: '{"input":{}}' })
+  assert.match(second, /^confirmation_required/)
+  assert.equal(requests.filter(request => request.path === '/connectors/providers' && request.key === KEY_B).length, 1)
+  assert.equal(requests.filter(request => request.path === '/connectors/c1/actions/list_tasks' && request.key === KEY_B).length, 0)
+  const persisted = savedState()
+  for (const secret of [KEY_A, KEY_B]) {
+    assert.ok(!second.includes(secret), 'no key text in tool output')
+    assert.ok(!persisted.includes(secret), 'no key text in persisted omniPermit state')
+  }
 })

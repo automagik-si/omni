@@ -3,6 +3,7 @@
 // call is drawn in the chat as a card (src/client/omni-live.js), so the user watches each
 // read and each change happen. The browser reads through `omni-get`, GET operations only,
 // for the live parts of those cards and of the canvases Omni draws.
+import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
@@ -290,13 +291,16 @@ export function install(rt) {
     return null
   }
 
-  async function call(method, path, body, bot) {
+  async function call(method, path, body, bot, target) {
     if (bot !== undefined && method !== 'GET') {
       const before = state.omniOwnership
-      const ownership = await rawOwnership(bot, method, path, body)
+      const ownership = await rawOwnership(bot, method, path, body, undefined, target)
       if (ownership || before !== state.omniOwnership) throw invalid(ownership ?? 'Channel ownership changed while this call waited.')
     }
-    const response = await rt.omniRequest(method, path, body === undefined ? {} : { body })
+    const response = await rt.omniRequest(method, path, {
+      ...(body === undefined ? {} : { body }),
+      ...(target ? { url: target.url, key: target.key } : {}),
+    })
     if (response === null) throw invalid('Omni is not connected here.')
     const text = await response.text()
     let data = text
@@ -304,18 +308,33 @@ export function install(rt) {
     return { status: response.status, ok: response.ok, data }
   }
 
+  // Snapshot the active Omni target ({ url, key }) and its hashed identity so connector
+  // classification, caching and execution stay bound to the same link without storing keys.
+  async function omniTarget() {
+    if (typeof rt.omniTarget === 'function') {
+      const target = await rt.omniTarget()
+      return target?.url && target?.key ? { url: target.url, key: target.key } : null
+    }
+    const link = rt.omniLink?.()
+    return link?.url && link?.key ? { url: link.url, key: link.key } : null
+  }
+  async function targetIdOf(target) {
+    if (!target) return null
+    if (typeof rt.omniTargetId === 'function') return await rt.omniTargetId(target)
+    return createHash('sha256').update(`${target.url}\n${target.key}`).digest('hex')
+  }
+
   // The connector catalog says whether an action only reads (#1603), so a read that arrives
   // as a POST does not ask the user for permission to change Omni. Only an explicit "read"
   // counts: a "write", an action without the field, an unknown provider or action, and a
   // failed catalog read all keep the "change" card. The catalog is kept ten minutes; another
-  // Omni (a new link) is another cache.
+  // Omni (a new link or key) is another cache.
   const CONNECTOR_ACTION = /^\/connectors\/([^/]+)\/actions\/([^/]+)$/
   const CATALOG_TTL_MS = 10 * 60_000
   let catalog = null
-  async function connectorCatalog() {
-    const url = rt.omniLink?.()?.url ?? ''
-    if (catalog !== null && catalog.url === url && Date.now() - catalog.at < CATALOG_TTL_MS) return catalog
-    const reply = await call('GET', '/connectors/providers')
+  async function connectorCatalog(target, targetId) {
+    if (catalog !== null && catalog.targetId === targetId && Date.now() - catalog.at < CATALOG_TTL_MS) return catalog
+    const reply = await call('GET', '/connectors/providers', undefined, undefined, target)
     const list = reply.ok && Array.isArray(reply.data?.data) ? reply.data.data : null
     if (list === null) throw invalid(`omni answered ${reply.status} for its connector catalog`)
     const providers = new Map()
@@ -328,12 +347,12 @@ export function install(rt) {
       }
       providers.set(provider.id, actions)
     }
-    catalog = { at: Date.now(), url, providers, byConnector: new Map() }
+    catalog = { at: Date.now(), targetId, providers, byConnector: new Map() }
     return catalog
   }
-  async function connectorProvider(channel, connectorId) {
+  async function connectorProvider(channel, connectorId, target) {
     if (channel.byConnector.has(connectorId)) return channel.byConnector.get(connectorId)
-    const reply = await call('GET', `/connectors/${encodeURIComponent(connectorId)}`)
+    const reply = await call('GET', `/connectors/${encodeURIComponent(connectorId)}`, undefined, undefined, target)
     const provider = reply.ok && typeof reply.data?.data?.provider === 'string' ? reply.data.data.provider : null
     if (provider === null) return null
     channel.byConnector.set(connectorId, provider)
@@ -341,13 +360,14 @@ export function install(rt) {
   }
   // 'read', 'write' or undefined when the catalog cannot say: an unknown route, provider or
   // action, or a read that failed. Undefined is what every caller must treat as a write.
-  async function connectorActionAccess(method, path) {
+  async function connectorActionAccess(method, path, target, targetId) {
     if (method !== 'POST') return undefined
     const match = CONNECTOR_ACTION.exec(path)
     if (match === null) return undefined
+    if (!target || !targetId) return undefined
     try {
-      const channel = await connectorCatalog()
-      const provider = await connectorProvider(channel, decodeURIComponent(match[1]))
+      const channel = await connectorCatalog(target, targetId)
+      const provider = await connectorProvider(channel, decodeURIComponent(match[1]), target)
       if (provider === null) return undefined
       return channel.providers.get(provider)?.get(decodeURIComponent(match[2]))
     } catch {
@@ -355,11 +375,21 @@ export function install(rt) {
     }
   }
   // What an omni_call asks the user about: sensitiveCall's answer, except a connector action
-  // the catalog declares a read. A stricter answer (send, delete, disconnect) stays as it is.
-  async function sensitiveCallOf(method, path, body) {
+  // the catalog declares a read on the active Omni. A stricter answer (send, delete,
+  // disconnect) stays as it is.
+  async function classifyCall(method, path, body) {
     const act = sensitiveCall(method, path, body)
-    if (act !== 'change') return act
-    return (await connectorActionAccess(method, path)) === 'read' ? null : act
+    if (act !== 'change' || method !== 'POST' || !CONNECTOR_ACTION.test(path)) return { act, target: undefined }
+    const target = await omniTarget()
+    const targetId = await targetIdOf(target)
+    if (!target || !targetId) return { act, target: undefined }
+    if (await connectorActionAccess(method, path, target, targetId) !== 'read') return { act, target: undefined }
+    // If the active Omni (URL or key) changed between classification and send, keep the card.
+    if (await targetIdOf(await omniTarget()) !== targetId) return { act, target: undefined }
+    return { act: null, target }
+  }
+  async function sensitiveCallOf(method, path, body) {
+    return (await classifyCall(method, path, body)).act
   }
   // For another host module (thread-tools.js), which asks the same question of a thread's call.
   rt.omniCallSensitivity = (method, path, body) => sensitiveCallOf(
@@ -378,7 +408,7 @@ export function install(rt) {
     try { decoded = decodeURIComponent(path) } catch { throw invalid('Invalid API path encoding.') }
     return new URL(decoded.replace(/\/{2,}/g, '/'), 'http://omni.invalid').pathname
   }
-  async function rawOwnership(botId, method, path, body, query) {
+  async function rawOwnership(botId, method, path, body, query, target) {
     if (method === 'GET' || !Object.keys(state.omniOwnership?.channels ?? {}).length) return undefined
     const route = canonical(path)
     const channels = new Set()
@@ -388,14 +418,14 @@ export function install(rt) {
     let chatId = /^\/chats\/([^/]+)/.exec(route)?.[1] ?? body?.chatId ?? query?.chatId
     const messageId = /^\/messages\/([^/]+)/.exec(route)?.[1]
     if (messageId && !['send', 'read', 'media', 'delete-channel', 'edit-channel', 'send-self'].includes(messageId)) {
-      const reply = await call('GET', `/messages/${encodeURIComponent(messageId)}`)
+      const reply = await call('GET', `/messages/${encodeURIComponent(messageId)}`, undefined, undefined, target)
       if (!reply.ok) return 'Could not resolve the channel for this call.'
       const parsed = MessageReply.safeParse(reply.data)
       if (!parsed.success) return 'Could not resolve the channel for this call.'
       chatId = parsed.data.data.chatId
     }
     if (chatId) {
-      const reply = await call('GET', `/chats/${encodeURIComponent(chatId)}`)
+      const reply = await call('GET', `/chats/${encodeURIComponent(chatId)}`, undefined, undefined, target)
       const parsed = ChannelReply.safeParse(reply.data)
       if (!reply.ok || !parsed.success) return 'Could not resolve the channel for this call.'
       channels.add(parsed.data.data.instanceId)
@@ -466,7 +496,7 @@ export function install(rt) {
         const botId = omniActorOf(rt, exec.agent?.id)
         const ownership = await rawOwnership(botId, method, path, body, query)
         if (ownership) return fitted({ status: 403, error: ownership })
-        const act = await sensitiveCallOf(method, path, body)
+        const { act, target } = await classifyCall(method, path, body)
         if (act !== null) {
           // The card shows the whole call, or nothing runs.
           const shown = body === undefined ? undefined : JSON.stringify(body, null, 2)
@@ -486,20 +516,20 @@ export function install(rt) {
           })
           if (asked) return asked
         }
-        return await runCall({ method, path, query, body, bot: botId }, op)
+        return await runCall({ method, path, query, body, bot: botId }, op, target)
       } catch (error) {
         return fitted({ status: 0, error: error.message })
       }
     },
   }))
-  async function runCall({ method, path, query, body, bot }, op) {
-    const ownership = await rawOwnership(bot, method, path, body, query)
+  async function runCall({ method, path, query, body, bot }, op, target) {
+    const ownership = await rawOwnership(bot, method, path, body, query, target)
     if (ownership) return fitted({ status: 403, error: ownership })
     // A confirmed card runs here too: it never reaches a chat-key route either.
     if (isKeyRoute(path)) return fitted({ status: 0, error: KEY_ROUTE_REFUSAL })
     if (startsBackfill(method, path)) return fitted({ status: 0, error: BACKFILL_START_REFUSAL })
     const qs = query && typeof query === 'object' ? new URLSearchParams(Object.entries(query).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, typeof value === 'object' ? JSON.stringify(value) : String(value)])).toString() : ''
-    const result = await call(method, `${path}${qs ? `?${qs}` : ''}`, body, bot)
+    const result = await call(method, `${path}${qs ? `?${qs}` : ''}`, body, bot, target)
     return fitted({ status: result.status, operation: op?.summary ?? `${method} ${path}`, data: result.data })
   }
   rt.omniExecutor('omni_call', args => runCall(args, findOperation(spec?.ops ?? [], args.method, args.path)))
