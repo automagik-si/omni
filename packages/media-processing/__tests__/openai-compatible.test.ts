@@ -1,18 +1,22 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock } from 'bun:test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import RealOpenAI from 'openai/index.mjs';
 import { resetAllCircuitBreakers } from '../src/circuit-breaker';
 import { AudioProcessor, ImageProcessor } from '../src/processors';
 import { createMediaProcessingService } from '../src/service';
 
+const require = createRequire(import.meta.url);
+const RealOpenAI = require('openai/index.js') as typeof import('openai').default;
+
 const originalFetch = globalThis.fetch;
 
 beforeAll(() => {
-  // Other test files in this package mock `openai` at module scope; ensure this
-  // suite exercises the real OpenAI SDK against our local mock HTTP server.
-  mock.module('openai', () => ({ default: RealOpenAI }));
+  // Other test files in this package mock `openai` (index.mjs) at module scope;
+  // restore the real SDK from the unmocked CJS entry so this suite exercises the
+  // real OpenAI SDK against our local mock HTTP server regardless of file order.
+  mock.module('openai', () => ({ default: RealOpenAI, OpenAI: RealOpenAI }));
 });
 
 afterEach(() => {
