@@ -74,7 +74,7 @@ import {
   runTenantWorkDb,
 } from '../tenancy/worker-tenant-context';
 import { canonicalizeHandle, isPersonlessChannel } from '../utils/canonical-handle';
-import { deepSanitize, sanitizeText } from '../utils/utf8';
+import { deepSanitize, sanitizeText, truncate } from '../utils/utf8';
 import { lookupRememberedContactName } from './event-listeners';
 import { getPlugin } from './loader';
 
@@ -83,16 +83,6 @@ const log = createLogger('message-persistence');
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-/**
- * Truncate string to max length (safe for varchar columns).
- * Also sanitizes for valid UTF-8.
- */
-function truncate(str: string | undefined | null, maxLength: number): string | undefined {
-  const safe = sanitizeText(str);
-  if (!safe) return undefined;
-  return safe.length > maxLength ? safe.slice(0, maxLength) : safe;
-}
 
 /**
  * Content type to message type mapping
@@ -616,21 +606,36 @@ async function applyWaDmNameFallbacks(
   chatRef: { id: string; externalId: string; canonicalId?: string | null; name?: string | null },
   instanceId: string,
   candidates: string[],
-  ctx: { fromMe: boolean; pushName?: string; effectiveName?: string; remembered: string | null },
+  ctx: {
+    fromMe: boolean;
+    pushName?: string;
+    effectiveName?: string;
+    remembered: string | null;
+    knownFirst: boolean;
+    triedKnown: boolean;
+  },
   owner: ReturnType<typeof createOwnerLoader>,
 ): Promise<void> {
   const needs = () =>
     !chatRef.name ||
     isRawJidName(chatRef.name) ||
     (owner.loaded() && isOwnerDmName(chatRef.name, owner.value(), chatRef.externalId, chatRef.canonicalId));
-  if (needs() && !ctx.fromMe) {
-    const fb = (ctx.remembered ? null : lookupRememberedContactName(instanceId, candidates)) ?? nonRawJid(ctx.pushName);
-    if (fb && fb !== ctx.effectiveName) await applyChatName(services, chatRef, false, instanceId, 'dm', fb, owner.get);
-  }
-  if (needs()) {
+  const apply = (n: string) => applyChatName(services, chatRef, false, instanceId, 'dm', n, owner.get);
+  let triedKnown = ctx.triedKnown;
+  const applyKnown = async () => {
+    if (triedKnown) return;
+    triedKnown = true;
     const known = await resolveKnownDmContactName(services, instanceId, chatRef, owner.get);
-    if (known) await applyChatName(services, chatRef, false, instanceId, 'dm', known, owner.get);
+    if (known) await apply(known);
+  };
+  if (needs() && !ctx.fromMe) {
+    const rem = ctx.remembered ? null : lookupRememberedContactName(instanceId, candidates);
+    if (rem && rem !== ctx.effectiveName) await apply(rem);
+    if (needs() && ctx.knownFirst) await applyKnown();
+    const push = nonRawJid(ctx.pushName);
+    if (needs() && push && push !== ctx.effectiveName) await apply(push);
   }
+  if (needs()) await applyKnown();
 }
 
 /**
@@ -669,14 +674,25 @@ async function postProcessChat(
     : [];
   const owner = createOwnerLoader(services, instanceId);
 
-  const canPreferRemembered = isWaDm && !fromMe && !nonRawJid(chatNameLocal);
-  const remembered =
-    canPreferRemembered && (!chat.name || isRawJidName(chat.name) || chatCreated)
-      ? lookupRememberedContactName(instanceId, candidates)
-      : null;
-  const effectiveName =
+  const hasResolvedPhoneJid = Boolean(rawPayload?.resolvedPhoneJid);
+  const usesPushFallback = isWaDm && !fromMe && !nonRawJid(chatNameLocal);
+  const remembered = usesPushFallback ? lookupRememberedContactName(instanceId, candidates) : null;
+  let effectiveName =
     remembered ??
     resolveEffectiveChatName({ chatType, isFromMe: fromMe, chatName: chatNameLocal, pushName, rawPayload });
+  let triedKnown = false;
+  if (usesPushFallback && !remembered && hasResolvedPhoneJid && effectiveName) {
+    const stale =
+      chatCreated ||
+      !chatRef.name ||
+      isRawJidName(chatRef.name) ||
+      (chatRef.name !== effectiveName &&
+        isOwnerDmName(chatRef.name, await owner.get(), chatRef.externalId, chatRef.canonicalId));
+    if (stale) {
+      triedKnown = true;
+      effectiveName = (await resolveKnownDmContactName(services, instanceId, chatRef, owner.get)) ?? effectiveName;
+    }
+  }
   if (effectiveName) {
     await applyChatName(services, chatRef, chatCreated, instanceId, chatType, effectiveName, owner.get);
     chat.name = chatRef.name;
@@ -687,7 +703,7 @@ async function postProcessChat(
     chatRef,
     instanceId,
     candidates,
-    { fromMe, pushName, effectiveName, remembered },
+    { fromMe, pushName, effectiveName, remembered, knownFirst: hasResolvedPhoneJid, triedKnown },
     owner,
   );
   chat.name = chatRef.name;
@@ -749,11 +765,13 @@ export async function applyChatName(
   chatCreated: boolean,
   instanceId: string,
   chatType: ChatType,
-  name: string,
+  rawName: string,
   getOwner?: () => Promise<InstanceOwner | null>,
 ): Promise<void> {
+  const name = truncate(rawName, 255);
+  if (!name) return;
   if (chatType === 'dm' && isRawJidName(name)) {
-    if (chatCreated && chat.name === name) {
+    if (chatCreated && (chat.name === rawName || chat.name === name)) {
       await services.chats.update(chat.id, { name: null });
       chat.name = null;
     }
@@ -761,7 +779,7 @@ export async function applyChatName(
   }
   const writesName = chatCreated || shouldUpdateChatName(chat.name, name);
   if (writesName && chatType === 'dm' && (await isOwnProfileName(services, instanceId, name, chat, getOwner))) {
-    if (chatCreated && chat.name === name) {
+    if (chatCreated && (chat.name === rawName || chat.name === name)) {
       await services.chats.update(chat.id, { name: null });
       chat.name = null;
     }

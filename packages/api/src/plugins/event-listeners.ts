@@ -16,7 +16,7 @@ import { isOwnerDmName, isRawJidName, isSelfChat, isValidDmChatName } from '../s
 import { PersonService } from '../services/persons';
 import { runDetachedFromTenantScope, scopedHandle } from '../tenancy/tenant-scope';
 import { runConsumerInTenantContext, trustedEnvelopeTenant } from '../tenancy/worker-tenant-context';
-import { sanitizeText } from '../utils/utf8';
+import { truncate } from '../utils/utf8';
 import { emitConnectionGauge } from './connection-gauge';
 import { clearQrCode } from './qr-store';
 
@@ -33,7 +33,7 @@ const MAX_REMEMBERED_CONTACTS_PER_INSTANCE = 5000;
 const rememberedContactNames = new Map<string, Map<string, string>>();
 
 function rememberContactName(instanceId: string, jid: string, name: string): void {
-  const safeName = sanitizeText(name)?.trim();
+  const safeName = truncate(name.trim(), 255)?.trim();
   if (!safeName || isRawJidName(safeName)) return;
   let perInstance = rememberedContactNames.get(instanceId);
   if (!perInstance) {
@@ -321,7 +321,7 @@ async function backfillCanonicalChatAndName(
     if (!shouldReplaceDmName(chat.name, owner, chat.externalId, phoneJid)) continue;
 
     const resolved = await resolveNameForCanonicalizedDm(db, instanceId, chat, phoneJid, owner);
-    const safeName = resolved ? (sanitizeText(resolved) ?? resolved) : null;
+    const safeName = truncate(resolved?.trim(), 255)?.trim();
     if (!safeName || !isValidDmChatName(safeName, owner, chat.externalId, phoneJid)) continue;
     await handle.update(chats).set({ name: safeName, updatedAt: new Date() }).where(eq(chats.id, chat.id));
   }
@@ -454,7 +454,7 @@ async function updateChatName(
   name: string,
   isTenantWorld: boolean,
 ): Promise<boolean> {
-  const safeName = sanitizeText(name)?.trim();
+  const safeName = truncate(name.trim(), 255)?.trim();
   if (!safeName || isRawJidName(safeName)) return false;
 
   const owner = await loadInstanceOwner(db, instanceId);

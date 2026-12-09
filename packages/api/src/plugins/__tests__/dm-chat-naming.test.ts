@@ -15,7 +15,7 @@ import { type SQL, getTableName } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { Services } from '../../services';
 import { ChatService } from '../../services/chats';
-import { setupContactNamesListener, setupLidMappingListener } from '../event-listeners';
+import { lookupRememberedContactName, setupContactNamesListener, setupLidMappingListener } from '../event-listeners';
 import { setupMessagePersistence } from '../message-persistence';
 import { setupSyncWorker } from '../sync-worker';
 
@@ -554,6 +554,37 @@ describe('message-persistence DM naming (#1831)', () => {
       dmEvent('e-ab', LID_AB, { pushName: 'Alice Push', chatName: LID_AB, resolvedPhoneJid: PHONE_AB }),
     );
     expect(chatsById.get('c-ab')?.name).toBe('Alice AddressBook');
+
+    // Subsequent inbound messages with raw/missing chatName keep the remembered name with 0 extra DB reads
+    const ownerReads = (services.instances.getById as ReturnType<typeof mock>).mock.calls.length;
+    await fire('message.received', dmEvent('e-ab-2', LID_AB, { pushName: 'Alice Push', chatName: LID_AB }));
+    await fire('message.received', dmEvent('e-ab-3', LID_AB, { pushName: 'Alice Push 2' }));
+    expect(chatsById.get('c-ab')?.name).toBe('Alice AddressBook');
+    expect(services.instances.getById).toHaveBeenCalledTimes(ownerReads);
+  });
+
+  test('inbound stale DM with pushName and resolvedPhoneJid prefers known contact name, else keeps pushName', async () => {
+    const run = async (id: string, lid: string, phone: string, name: string, identity?: Record<string, string>) => {
+      const { bus, fire } = captureBus();
+      const { services, chatsById } = makePersistenceHarness({
+        existingChat: { id, externalId: lid, canonicalId: null, name },
+        contactNameByIdentity: identity,
+      });
+      await setupMessagePersistence(bus, services);
+      await fire('message.received', dmEvent(`e-${id}`, lid, { pushName: 'Dan Push', resolvedPhoneJid: phone }));
+      return chatsById.get(id)?.name;
+    };
+    const [p1, p2, p3] = ['5511900001236', '5511900001237', '5511900001238'].map((n) => `${n}@s.whatsapp.net`) as [
+      string,
+      string,
+      string,
+    ];
+    const long = 'K'.repeat(300);
+    expect(await run('k1', '178590734150953@lid', p1, OWNER_NAME, { [p1]: 'Carol AddressBook' })).toBe(
+      'Carol AddressBook',
+    );
+    expect(await run('k2', '178590734150954@lid', p2, '178590734150954@lid')).toBe('Dan Push');
+    expect(await run('k3', '178590734150955@lid', p3, '178590734150955@lid', { [p3]: long })).toBe(long.slice(0, 255));
   });
 
   test('valid DM adds 0 instances.getById reads', async () => {
@@ -953,5 +984,37 @@ describe('event-listeners DM naming & late canonicalId resolution (#1831)', () =
     store.instances = saved;
     await fire('custom.lid-mapping.batch', ev(TENANT_A, { mappings: [{ lidJid: LID_T, phoneJid: PHONE_T }] }));
     expect(store.chats[0]?.name).toBe('Nora');
+  });
+
+  test('300-character contact names are bounded to 255 characters in updateChatName, cache, and backfill', async () => {
+    const [ld, lc, li] = ['D'.repeat(300), 'C'.repeat(300), 'I'.repeat(300)];
+    const [pd, pc, pi] = [
+      '5511900009003@s.whatsapp.net',
+      '5511900009001@s.whatsapp.net',
+      '5511900009002@s.whatsapp.net',
+    ];
+    const store = dmStore('c-d', pd, pd, null);
+    store.chats.push(
+      ...dmStore('c-c', '901@lid', null, '901@lid').chats,
+      ...dmStore('c-i', '902@lid', null, '902@lid').chats,
+    );
+    store.identities.push({ instanceId: INSTANCE_ID, platformUserId: pi, platformUsername: li });
+    const { bus, fire } = captureBus();
+    const db = createFakeDb(store);
+    await setupContactNamesListener(bus, db);
+    await setupLidMappingListener(bus, db);
+    const meta = { instanceId: INSTANCE_ID };
+    const names = [
+      { jid: pd, name: ld },
+      { jid: pc, name: lc },
+    ];
+    const mappings = [
+      { lidJid: '901@lid', phoneJid: pc },
+      { lidJid: '902@lid', phoneJid: pi },
+    ];
+    await fire('custom.contacts.names', { metadata: meta, payload: { names } });
+    expect(lookupRememberedContactName(INSTANCE_ID, [pc])).toBe(lc.slice(0, 255));
+    await fire('custom.lid-mapping.batch', { metadata: meta, payload: { mappings } });
+    expect(store.chats.map((c) => c.name)).toEqual([ld.slice(0, 255), lc.slice(0, 255), li.slice(0, 255)]);
   });
 });

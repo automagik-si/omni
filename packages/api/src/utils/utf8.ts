@@ -29,6 +29,13 @@ export function sanitizeText(str: string | undefined | null): string | undefined
   return new TextDecoder().decode(new TextEncoder().encode(cleaned));
 }
 
+/** Truncate string to max length (safe for varchar columns) after UTF-8 sanitization. */
+export function truncate(str: string | undefined | null, maxLength: number): string | undefined {
+  const safe = sanitizeText(str);
+  if (!safe) return undefined;
+  return safe.length > maxLength ? safe.slice(0, maxLength) : safe;
+}
+
 /**
  * Recursively sanitize all string values in an object for PostgreSQL UTF-8 storage.
  * Used on rawPayload (JSONB) to ensure no embedded string contains invalid bytes.
