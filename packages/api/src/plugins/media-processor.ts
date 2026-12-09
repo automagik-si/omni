@@ -877,8 +877,9 @@ async function processMessageMedia(
 }
 
 /**
- * Download and store deferred media without processing it. A failure is only
- * logged: nothing awaits this media, so no failure event or error marker.
+ * Download and store deferred media without processing it. A failure, or a row
+ * not stored in time, propagates so the consumer retries the delivery. Media with
+ * no way to download is skipped, as a retry finds the same thing.
  */
 async function storeDownloadOnlyMedia(
   ctx: MediaProcessorContext,
@@ -888,19 +889,22 @@ async function storeDownloadOnlyMedia(
 ): Promise<void> {
   const { content, externalId } = payload;
   const mimeType = getMimeType(content) ?? 'application/octet-stream';
-  try {
-    await resolveMediaPath(
-      ctx,
-      metadata.instanceId,
-      payload.chatId,
-      externalId,
-      content,
-      mimeType,
-      metadata.channelType,
-      envelopeTenantId(envelope),
-    );
-  } catch (error) {
-    log.error('Failed to store media', { externalId, contentType: content.type, error: String(error) });
+  if (!content.mediaUrl && !metadata.channelType) {
+    log.warn('Deferred media has no URL and no channel to download it, not stored', { externalId });
+    return;
+  }
+  const result = await resolveMediaPath(
+    ctx,
+    metadata.instanceId,
+    payload.chatId,
+    externalId,
+    content,
+    mimeType,
+    metadata.channelType,
+    envelopeTenantId(envelope),
+  );
+  if (!result || 'downloadError' in result) {
+    throw new Error('Failed to store deferred media');
   }
 }
 
@@ -1141,6 +1145,7 @@ export const __test__ = {
   downloadMediaFromUrl,
   downloadMediaViaPlugin,
   waitForPersistedRow,
+  persistedRowWait: PERSISTED_ROW_WAIT,
 };
 
 export type { MediaProcessorContext };

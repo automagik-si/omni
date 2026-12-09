@@ -76,15 +76,38 @@ export interface OnlineDdlReport {
   readonly built: string[];
 }
 
+export const olderMigrationColumns = [
+  'ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "thread_external_id" varchar(255);',
+  'ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "thread_root_message_id" uuid;',
+  'ALTER TABLE "omni_events" ADD COLUMN IF NOT EXISTS "causation_id" uuid;',
+];
+
+export const olderMigrationIndexes = [
+  {
+    name: 'messages_thread_external_idx',
+    table: 'messages',
+    columns: '"chat_id", "thread_external_id", "platform_timestamp"',
+  },
+  { name: 'messages_thread_root_idx', table: 'messages', columns: '"thread_root_message_id"' },
+  { name: 'omni_events_causation_idx', table: 'omni_events', columns: '"causation_id"' },
+].map(({ name, table, columns }) => ({
+  name,
+  table,
+  concurrent: `CREATE INDEX CONCURRENTLY IF NOT EXISTS "${name}" ON "${table}" (${columns});`,
+  volume: 'high' as const,
+}));
+
 /** Indexes this phase owns, in dependency-free order. */
 export function onlineIndexStatements(): { name: string; table: string; statement: string }[] {
-  return [...allIndexStatements().map(({ statement }) => statement), ...pairedAgentIndexStatements].map(
-    (statement) => ({
-      name: statement.name,
-      table: statement.table,
-      statement: statement.concurrent,
-    }),
-  );
+  return [
+    ...allIndexStatements().map(({ statement }) => statement),
+    ...pairedAgentIndexStatements,
+    ...olderMigrationIndexes,
+  ].map((statement) => ({
+    name: statement.name,
+    table: statement.table,
+    statement: statement.concurrent,
+  }));
 }
 
 /**
@@ -131,7 +154,7 @@ export async function applyOnlineTenantDdl(
   };
 
   // 1. Nullable columns. Catalog-only; no table rewrite.
-  for (const statement of [...addColumnStatements(), ...pairedAgentColumnStatements]) {
+  for (const statement of [...addColumnStatements(), ...pairedAgentColumnStatements, ...olderMigrationColumns]) {
     await db.execute(sql.raw(statement));
     record({ kind: 'column', name: statement, statement, skipped: false });
   }
@@ -196,6 +219,7 @@ function highVolumeIndexPlan(): Map<string, string[]> {
   for (const { statement, volume } of [
     ...allIndexStatements(),
     ...pairedAgentIndexStatements.map((statement) => ({ statement, volume: statement.volume })),
+    ...olderMigrationIndexes.map((statement) => ({ statement, volume: statement.volume })),
   ]) {
     if (volume !== 'high') continue;
     const list = plan.get(statement.table) ?? [];

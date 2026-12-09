@@ -74,6 +74,37 @@ describe('MessageDebouncer', () => {
     debouncer?.clear();
   });
 
+  it('flushes messages from separate threads as separate reply batches', async () => {
+    const batches: BufferedMessage[][] = [];
+    debouncer = new MessageDebouncer(async (_key, messages) => {
+      batches.push(messages);
+    });
+    const first = makeMessage('first question');
+    first.payload.rawPayload = { threadId: '100.001' };
+    const second = makeMessage('second question');
+    second.payload.rawPayload = { threadId: '100.002' };
+    second.payload.from = 'user-2';
+
+    debouncer.buffer('inst-1', 'chat-1', first, fixedConfig);
+    debouncer.buffer('inst-1', 'chat-1', second, fixedConfig);
+    await debouncer.flushAll();
+
+    expect(batches.map((messages) => messages.map((message) => message.payload.content.text))).toEqual([
+      ['first question'],
+      ['second question'],
+    ]);
+  });
+
+  it('does not mark a reply stale because another thread has pending input', () => {
+    debouncer = new MessageDebouncer(async () => {});
+    const pending = makeMessage('other thread');
+    pending.payload.rawPayload = { threadId: '100.002' };
+    debouncer.buffer('inst-1', 'chat-1', pending, fixedConfig);
+
+    expect(debouncer.hasPending('inst-1', 'chat-1', { threadId: '100.001' })).toBe(false);
+    expect(debouncer.hasPending('inst-1', 'chat-1', { threadId: '100.002' })).toBe(true);
+  });
+
   describe('fixed mode — in-flight hold-back', () => {
     it('messages arriving during in-flight processing are not lost', async () => {
       const flushCalls: { chatKey: string; messages: BufferedMessage[] }[] = [];
@@ -611,6 +642,89 @@ describe('MessageDebouncer', () => {
       expect(byKey['inst-1:chat-1']).toBe(1);
       expect(byKey['inst-1:chat-2']).toBe(1);
       expect(byKey['inst-2:chat-1']).toBe(1);
+    });
+
+    it('waits for a turn already running and flushes what arrived during it before returning', async () => {
+      const turns: string[][] = [];
+      let release = () => {};
+      const firstTurn = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        turns.push(messages.map((m) => m.payload.externalId.replace('ext-', '')));
+        if (turns.length === 1) await firstTurn;
+      });
+
+      // A turn started by its own timer just before shutdown, still running.
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('a'), fixedConfig);
+      await advance(150);
+      expect(turns).toEqual([['a']]);
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('b'), longConfig);
+
+      let drained = false;
+      const done = debouncer.flushAll().then(() => {
+        drained = true;
+      });
+      await advance(20);
+      // Shutdown waits for the running turn and does not start a second one for the chat.
+      expect(drained).toBe(false);
+      expect(turns).toEqual([['a']]);
+
+      release();
+      await done;
+      // 'b' went out before flushAll returned, not on a timer that dies with the process.
+      expect(turns).toEqual([['a'], ['b']]);
+    });
+
+    it("drains each chat on its own, so a slow turn does not hold another chat's batch", async () => {
+      const turns: string[][] = [];
+      let releaseB = () => {};
+      const slowA = new Promise<void>(() => {}); // never ends before the test does
+      const turnB = new Promise<void>((resolve) => {
+        releaseB = resolve;
+      });
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        const texts = messages.map((m) => m.payload.externalId.replace('ext-', ''));
+        turns.push(texts);
+        if (texts[0] === 'a1') await slowA;
+        if (texts[0] === 'b1') await turnB;
+      });
+
+      debouncer.buffer('inst-1', 'chat-a', makeMessage('a1'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-b', makeMessage('b1'), fixedConfig);
+      await advance(150);
+      debouncer.buffer('inst-1', 'chat-b', makeMessage('b2'), longConfig);
+
+      void debouncer.flushAll();
+      releaseB();
+      await advance(0);
+      // b2 goes out as soon as b1 ends, not after a1 and not on b's 10 s window.
+      expect(turns).toEqual([['a1'], ['b1'], ['b2']]);
+    });
+
+    it('dispatches a message buffered after flushAll at once instead of on a timer', async () => {
+      const turns: string[][] = [];
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        turns.push(messages.map((m) => m.payload.externalId.replace('ext-', '')));
+      });
+
+      await debouncer.flushAll({ final: true });
+      // A handler that outlived the subscription grace buffers after the flush.
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('late'), longConfig);
+      await advance(0);
+      expect(turns).toEqual([['late']]);
+    });
+
+    it('debounces again after a flushAll that is not final', async () => {
+      const turns: string[][] = [];
+      debouncer = new MessageDebouncer(async (_chatKey, messages) => {
+        turns.push(messages.map((m) => m.payload.externalId.replace('ext-', '')));
+      });
+
+      await debouncer.flushAll();
+      debouncer.buffer('inst-1', 'chat-1', makeMessage('a'), longConfig);
+      await advance(0);
+      expect(turns).toEqual([]);
     });
 
     it('clear() drops pending buffers — the shutdown gap flushAll closes', async () => {

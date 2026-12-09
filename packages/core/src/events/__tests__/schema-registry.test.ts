@@ -71,6 +71,42 @@ describe('isValidJsonSchema', () => {
 });
 
 describe('checkSchemaCompatibility (additive-optional evolution rule)', () => {
+  test.each([
+    ['minProperties', { minProperties: 1 }, {}],
+    ['maxProperties', { maxProperties: 0 }, { extra: true }],
+    ['propertyNames', { propertyNames: { pattern: '^allowed$' } }, { extra: true }],
+    ['patternProperties', { patternProperties: { '^extra$': { type: 'string' } } }, { extra: 1 }],
+    ['dependencies', { dependencies: { extra: ['required'] } }, { extra: true }],
+    ['allOf', { allOf: [{ required: ['extra'] }] }, {}],
+    ['anyOf', { anyOf: [{ required: ['extra'] }] }, {}],
+    ['oneOf', { oneOf: [{ required: ['extra'] }] }, {}],
+    ['not', { not: { required: ['extra'] } }, { extra: true }],
+    ['additionalProperties schema', { additionalProperties: { type: 'string' } }, { extra: 1 }],
+  ] as const)('refuses a new %s constraint that rejects an old payload', (_keyword, constraint, payload) => {
+    const previous = { type: 'object', properties: {} };
+    const next = { ...previous, ...constraint };
+    expect(validateEventPayload(previous, payload).valid).toBe(true);
+    expect(validateEventPayload(next, payload).valid).toBe(false);
+    expect(checkSchemaCompatibility(previous, next).compatible).toBe(false);
+  });
+
+  test('refuses changing an unmodeled constraint that rejects an old payload', () => {
+    const previous = { type: 'object', minProperties: 1 };
+    const next = { ...previous, minProperties: 2 };
+    expect(validateEventPayload(previous, { extra: true }).valid).toBe(true);
+    expect(validateEventPayload(next, { extra: true }).valid).toBe(false);
+    expect(checkSchemaCompatibility(previous, next).compatible).toBe(false);
+  });
+
+  test('refuses removing an unmodeled constraint when removal rejects an old payload', () => {
+    const previous = { type: 'object', additionalProperties: false, patternProperties: { '^extra$': {} } };
+    const next = { type: 'object', additionalProperties: false };
+    const payload = { extra: true };
+    expect(validateEventPayload(previous, payload).valid).toBe(true);
+    expect(validateEventPayload(next, payload).valid).toBe(false);
+    expect(checkSchemaCompatibility(previous, next).compatible).toBe(false);
+  });
+
   test('adding an optional property is compatible', () => {
     const next = {
       ...PUSH_SCHEMA,

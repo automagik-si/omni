@@ -39,7 +39,7 @@ import {
   chats,
   instances,
 } from '@omni/db';
-import { and, eq, isNull, notInArray, or, sql } from 'drizzle-orm';
+import { and, eq, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
 import { isChatInActiveCloseState } from '../lib/close-contact-state';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { runTenantWorkDb } from '../tenancy/worker-tenant-context';
@@ -813,10 +813,22 @@ export class FollowUpLifecycleService {
         )
       : isNull(chatFollowUpState.disarmReason);
 
+    // Independent inbound/outbound consumers may deliver an older inbound after a new arm.
+    const inboundGuard =
+      reason === 'customer_replied' && lastInboundCustomerMessageAt
+        ? lt(chatFollowUpState.lastAgentMessageAt, lastInboundCustomerMessageAt)
+        : undefined;
     const result = await this.db
       .update(chatFollowUpState)
       .set(set)
-      .where(and(eq(chatFollowUpState.chatId, chatId), eq(chatFollowUpState.instanceId, instanceId), reasonGuard))
+      .where(
+        and(
+          eq(chatFollowUpState.chatId, chatId),
+          eq(chatFollowUpState.instanceId, instanceId),
+          reasonGuard,
+          inboundGuard,
+        ),
+      )
       .returning({ id: chatFollowUpState.id });
 
     return { disarmed: result.length > 0 };

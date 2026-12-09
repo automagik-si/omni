@@ -73,6 +73,24 @@ function makePlugin() {
 }
 
 describe('handleTwilioWhatsAppWebhook', () => {
+  test('retries an inbound message after publication fails', async () => {
+    const { plugin, received } = makePlugin();
+    const original = plugin.handleMessageReceived.bind(plugin);
+    let attempt = 0;
+    plugin.handleMessageReceived = async (params) => {
+      if (attempt++ === 0) throw new Error('bus down');
+      return original(params);
+    };
+    const dedupe = createInboundDedupeCache();
+    const params = { MessageSid: 'SMretry', From: 'whatsapp:+15559998888', Body: 'hello' };
+    await expect(
+      handleTwilioWhatsAppWebhook(makeRequest(params), plugin, instanceId, baseConfig, dedupe),
+    ).rejects.toThrow('bus down');
+    await handleTwilioWhatsAppWebhook(makeRequest(params), plugin, instanceId, baseConfig, dedupe);
+    expect(received).toHaveLength(1);
+    dedupe.dispose();
+  });
+
   test('emits message.received for inbound text', async () => {
     const { plugin, received } = makePlugin();
     const dedupe = createInboundDedupeCache();

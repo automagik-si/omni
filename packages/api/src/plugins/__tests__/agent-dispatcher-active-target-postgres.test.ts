@@ -282,6 +282,7 @@ for (const enforced of [false, true]) {
       const bus = {
         subscribe: async (type: string, fn: (event: unknown) => Promise<void>) => {
           handlers.set(type, fn);
+          return { id: `sub-${type}`, pattern: `${type}.>`, isAlive: () => true, unsubscribe: async () => {} };
         },
         publish: mock(async () => ({})),
       } as unknown as EventBus;

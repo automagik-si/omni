@@ -212,6 +212,7 @@ function createFakeServices(options: {
       },
     },
     messages: {
+      findStoredInInstanceChat: async () => null,
       findOrCreate: async (chatId: string, externalId: string) => {
         const scope = currentTenantScope();
         calls.findOrCreateMessage.push({
@@ -273,7 +274,8 @@ describe('message-persistence message.sent LID chat resolution', () => {
     expect(calls.findOrCreateChat).toEqual([]);
     expect(calls.findOrCreateMessage).toHaveLength(1);
     expect(calls.findOrCreateMessage[0]?.chatId).toBe(EXISTING_PHONE_CHAT_ID);
-    expect(calls.updateLastMessage).toEqual([{ chatId: EXISTING_PHONE_CHAT_ID }]);
+    // The chat summary is written by messages.create, in the message transaction, never by a separate call.
+    expect(calls.updateLastMessage).toEqual([]);
 
     expect(calls.upsertLidMapping).toHaveLength(1);
     expect(calls.upsertLidMapping[0]?.instanceId).toBe(INSTANCE_ID);
@@ -300,7 +302,8 @@ describe('message-persistence message.sent LID chat resolution', () => {
     expect(calls.findByExternalIdSmart).toEqual([]);
     expect(calls.findOrCreateChat).toEqual([]);
     expect(calls.upsertLidMapping).toEqual([]);
-    expect(calls.updateLastMessage).toEqual([{ chatId: EXISTING_LID_CHAT_ID }]);
+    // The chat summary is written by messages.create, in the message transaction, never by a separate call.
+    expect(calls.updateLastMessage).toEqual([]);
   });
 
   test('falls back to chats.findOrCreate when chatId is @lid and to is a phone JID but no phone chat exists', async () => {
