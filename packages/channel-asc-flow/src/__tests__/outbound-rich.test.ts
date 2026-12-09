@@ -266,32 +266,131 @@ describe('outbound interactive through /sendMsgInterativaAvancado', () => {
     });
   });
 
-  it('degrades past 10 options to the numbered text in resposta', async () => {
+  it('degrades past 10 options to plain text with every option label appended', async () => {
     await boot();
-    await send({ type: 'text', text: 'Escolha:\n1. a\n2. b', buttons: options(11) });
+    const eleven = options(11);
+    await send({ type: 'text', text: 'Escolha:', buttons: eleven });
 
     expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
-    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n1. a\n2. b');
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe(
+      `Escolha:\n\n${eleven.map((o) => `- ${o.text}`).join('\n')}`,
+    );
   });
 
-  it('falls back to the numbered text when the platform refuses the component', async () => {
+  it('preserves button labels on fallback when body exceeds 1024 characters', async () => {
+    await boot();
+    const longBody = 'x'.repeat(1025);
+    await send({ type: 'text', text: longBody, buttons: [{ text: 'Confirmar' }, { text: 'Cancelar' }] });
+
+    expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe(`${longBody}\n\n- Confirmar\n- Cancelar`);
+  });
+
+  it('preserves list row labels on fallback when body exceeds 1024 characters', async () => {
+    await boot();
+    const longBody = 'x'.repeat(1025);
+    await send({
+      type: 'text',
+      text: longBody,
+      buttons: options(4),
+      list: { sectionTitle: 'Menu', buttonLabel: 'Escolher', forceList: true },
+    });
+
+    expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe(
+      `${longBody}\n\n- Opção 1\n- Opção 2\n- Opção 3\n- Opção 4`,
+    );
+  });
+
+  it('preserves option labels on fallback when titles collide after truncation', async () => {
+    await boot();
+    await send({
+      type: 'text',
+      text: 'Escolha:',
+      buttons: [{ text: 'Slot Monday 13/07 at 08:30' }, { text: 'slot monday 13/07 at 08:45' }],
+    });
+
+    expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe(
+      'Escolha:\n\n- Slot Monday 13/07 at 08:30\n- slot monday 13/07 at 08:45',
+    );
+  });
+
+  it('falls back to plain text with every button label when the platform refuses reply buttons', async () => {
     await boot({
       '/sendMsgInterativaAvancado': () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400),
     });
-    const result = await send({ type: 'text', text: 'Escolha:\n1. a\n2. b', buttons: options(3) });
+    const result = await send({ type: 'text', text: 'Escolha:', buttons: options(3) });
 
     expect(result.success).toBe(true);
-    // The bubble holding the options still has to reach the handset.
-    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n1. a\n2. b');
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n\n- Opção 1\n- Opção 2\n- Opção 3');
   });
 
-  it('sends nothing interactive when the atendimento has no account or phone', async () => {
+  it('falls back to plain text with every list row label when the platform refuses a list', async () => {
+    await boot({
+      '/sendMsgInterativaAvancado': () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400),
+    });
+    const result = await send({
+      type: 'text',
+      text: 'Escolha:',
+      buttons: options(4),
+      list: { sectionTitle: 'Menu', buttonLabel: 'Escolher' },
+    });
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n\n- Opção 1\n- Opção 2\n- Opção 3\n- Opção 4');
+  });
+
+  it('preserves list labels via POST /mensagem when buildInteractive refuses (>1024 chars)', async () => {
+    await boot({}, { ascFlowTextEndpoint: 'mensagem' });
+    const longBody = 'x'.repeat(1025);
+    const result = await send({
+      type: 'text',
+      text: longBody,
+      buttons: options(4),
+      list: { sectionTitle: 'Menu', buttonLabel: 'Escolher', forceList: true },
+    });
+
+    expect(result.success).toBe(true);
+    expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/mensagem')[0]?.body.mensagem).toBe(`${longBody}\n\n- Opção 1\n- Opção 2\n- Opção 3\n- Opção 4`);
+  });
+
+  it('preserves encoded button labels via POST /mensagem when the platform refuses interactive', async () => {
+    await boot(
+      { '/sendMsgInterativaAvancado': () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400) },
+      { ascFlowTextEndpoint: 'mensagem' },
+    );
+    const result = await send({
+      type: 'text',
+      text: 'Escolha:',
+      buttons: [{ text: 'Sim ✅' }, { text: 'Não — voltar' }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/mensagem')[0]?.body.mensagem).toBe('Escolha:\n\n- Sim ##2705##\n- Não - voltar');
+  });
+
+  it('keeps fallback labels in poll resposta when both interactive and text push fail', async () => {
+    await boot({
+      '/sendMsgInterativaAvancado': () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400),
+      '/callbackFlowMsg': () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400),
+    });
+    const result = await send({ type: 'text', text: 'Escolha:', buttons: options(2) });
+
+    expect(result.success).toBe(true);
+    expect(ready('42')).toMatchObject({ resposta: 'Escolha:\n\n- Opção 1\n- Opção 2' });
+  });
+
+  it('sends nothing interactive and preserves option labels when the atendimento has no account or phone', async () => {
     await boot({ '/atendimento': () => jsonResponse({ mensagens: [] }) });
     const result = await send({ type: 'text', text: 'Escolha:', buttons: options(3) });
 
     expect(result.success).toBe(true);
     expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
-    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:');
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n\n- Opção 1\n- Opção 2\n- Opção 3');
   });
 });
 

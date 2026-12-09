@@ -282,8 +282,63 @@ describe('textFallbackOf', () => {
     expect(textFallbackOf('Leia a Política.', params)).toBe(`Leia a Política.\n\nVer Política: ${url}`);
   });
 
-  it('leaves the bubble alone when it already has the URL, or for any other component', () => {
+  it('leaves the bubble alone when it already has the URL, for a Flow component, or with no options', () => {
     expect(textFallbackOf(`Leia: ${url}`, params)).toBe(`Leia: ${url}`);
-    expect(textFallbackOf('Escolha:', { tipo: 2, mensagem: 'Escolha:', button: ['a'] })).toBe('Escolha:');
+    expect(
+      textFallbackOf('Escolha:', {
+        tipo: 5,
+        mensagem: 'Escolha:',
+        fluxo: { texto_botao: 'Abrir', fluxo_id: '1', payload: {} },
+      }),
+    ).toBe('Escolha:');
+    expect(textFallbackOf('Escolha:', null)).toBe('Escolha:');
+  });
+
+  it('appends every reply button label one per line when tipo 2 falls back', () => {
+    expect(textFallbackOf('Escolha:', { tipo: 2, mensagem: 'Escolha:', button: ['Primeira', 'Segunda'] })).toBe(
+      'Escolha:\n\n- Primeira\n- Segunda',
+    );
+  });
+
+  it('appends every list row label across sections when tipo 1 falls back', () => {
+    const listParams = {
+      tipo: 1,
+      mensagem: 'Escolha:',
+      list: {
+        texto_botao: 'Opções',
+        secao: [
+          {
+            texto: 'Seção A',
+            linhas: [
+              { texto: 'Item 1', descricao: 'Detalhe 1' },
+              { texto: 'Item 2', descricao: '' },
+            ],
+          },
+          {
+            texto: 'Seção B',
+            linhas: [{ texto: 'Item 3', descricao: '' }],
+          },
+        ],
+      },
+    };
+    expect(textFallbackOf('Escolha:', listParams)).toBe('Escolha:\n\n- Item 1\n- Item 2\n- Item 3');
+  });
+
+  it('appends latin-1-safe option lines when buildInteractive refused (params is null)', () => {
+    const longBody = 'x'.repeat(1025);
+    const result = textFallbackOf(longBody, null, [{ text: 'Sim ✅' }, { text: 'Não — voltar' }, { text: '   ' }]);
+    expect(result).toBe(`${longBody}\n\n- Sim ##2705##\n- Não - voltar`);
+    expect(nonLatin1Left(result)).toEqual([]);
+  });
+
+  it('preserves URL button lines and skips URLs already present when falling back from buttons', () => {
+    expect(textFallbackOf('Leia a Política.', null, [{ text: 'Ver Política', url }])).toBe(
+      `Leia a Política.\n\nVer Política: ${url}`,
+    );
+    expect(textFallbackOf(`Leia: ${url}`, null, [{ text: 'Ver Política', url }])).toBe(`Leia: ${url}`);
+  });
+
+  it('returns only the option lines when the bubble text is empty', () => {
+    expect(textFallbackOf('', null, [{ text: 'Sim' }, { text: 'Não' }])).toBe('- Sim\n- Não');
   });
 });

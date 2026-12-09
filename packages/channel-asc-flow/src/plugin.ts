@@ -701,7 +701,12 @@ export class AscFlowPlugin extends BaseChannelPlugin {
       const lastBubble = bubbles[bubbles.length - 1] ?? '';
       const interativa = rich ? null : interactiveOf(content, meta, lastBubble);
 
-      const { delivered, interactiveSent } = await this.whileSending(held, () =>
+      const {
+        delivered,
+        interactiveSent,
+        bubbles: deliveredBubbles,
+        lastBubble: deliveredLastBubble,
+      } = await this.whileSending(held, () =>
         this.deliver(state, cod, { text, bubbles, lastBubble, rich, interativa, message: turnMessage }),
       );
 
@@ -715,7 +720,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
       const handoff =
         meta.isHandoff === true
           ? await this.whileSending(held, () =>
-              this.runHandoff(state, instanceId, cod, meta, delivered ? '' : lastBubble),
+              this.runHandoff(state, instanceId, cod, meta, delivered ? '' : deliveredLastBubble),
             )
           : null;
       // A handoff that did not hold must not read as one. `hand_off:'nao'` is
@@ -727,7 +732,13 @@ export class AscFlowPlugin extends BaseChannelPlugin {
       const answered = this.answerOrStage(
         state,
         to,
-        buildReadyBody({ delivered, lastBubble, bubbles, handoff, mode: state.config.ascFlowHandoffMode }),
+        buildReadyBody({
+          delivered,
+          lastBubble: deliveredLastBubble,
+          bubbles: deliveredBubbles,
+          handoff,
+          mode: state.config.ascFlowHandoffMode,
+        }),
         { held, answering, correlationId, delivered, meta },
       );
       // `polling` was read when the send started. When every push failed, the
@@ -744,7 +755,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
 
       await this.emitTurnSent(instanceId, turnMessage, messageId, {
         cod,
-        bubbles: bubbles.length,
+        bubbles: deliveredBubbles.length,
         interativa,
         interactiveSent,
         delivered,
@@ -1177,7 +1188,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
       interativa: Record<string, unknown> | null;
       message: OutgoingMessage;
     },
-  ): Promise<{ delivered: boolean; interactiveSent: boolean }> {
+  ): Promise<{ delivered: boolean; interactiveSent: boolean; bubbles: string[]; lastBubble: string }> {
     const reply = buildReplyField(turn.message.replyTo);
 
     // One `/mensagem` carries the file/pin/card plus its caption. When the
@@ -1186,32 +1197,56 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     // poll body carries no text of its own.
     if (turn.rich) {
       if (await this.sendMensagem(state, cod, turn.text, { ...turn.rich, ...reply })) {
-        return { delivered: true, interactiveSent: false };
+        return { delivered: true, interactiveSent: false, bubbles: turn.bubbles, lastBubble: turn.lastBubble };
       }
       // A file with no caption has no bubble of its own: say what happened
       // rather than leave the beneficiary looking at nothing.
       const texto = turn.bubbles.length > 0 ? turn.bubbles : [OUTBOUND_MEDIA_FALLBACK_TEXT];
-      return { delivered: (await this.pushBubbles(state, cod, texto)) > 0, interactiveSent: false };
+      return {
+        delivered: (await this.pushBubbles(state, cod, texto)) > 0,
+        interactiveSent: false,
+        bubbles: turn.bubbles,
+        lastBubble: turn.lastBubble,
+      };
     }
 
     // `/sendMsgInterativaAvancado` is the endpoint that renders a real
     // WhatsApp list or buttons INSIDE the running atendimento — with a
     // description under every row, which the URA fields on `/mensagem` cannot
     // express (see `utils/interactive.ts`). The last bubble goes out there;
-    // the numbered text it carries stays the canonical fallback.
+    // when refused, its option labels are appended as plain text lines.
     if (turn.interativa) {
       await this.pushBubbles(state, cod, turn.bubbles.slice(0, -1));
-      if (await this.sendInterativa(state, cod, turn.interativa)) return { delivered: true, interactiveSent: true };
-      // The component was refused. The bubble it carried holds the numbered
-      // options as text, so it still has to reach the handset — pushed like
-      // any other, never left to `resposta` (which the flow reads a cycle
-      // late). Without this the beneficiary reads the lead-up and never the
-      // question itself.
+      if (await this.sendInterativa(state, cod, turn.interativa)) {
+        return { delivered: true, interactiveSent: true, bubbles: turn.bubbles, lastBubble: turn.lastBubble };
+      }
+      // The component was refused. Append its option labels so no choice is
+      // lost, and push like any other text bubble rather than leaving it to
+      // `resposta` (which the flow reads a cycle late).
+      const fallback = textFallbackOf(turn.lastBubble, turn.interativa, turn.message.content.buttons);
+      const effectiveBubbles = turn.bubbles.length > 0 ? [...turn.bubbles.slice(0, -1), fallback] : [fallback];
       return {
-        delivered: (await this.pushBubbles(state, cod, [textFallbackOf(turn.lastBubble, turn.interativa)])) > 0,
+        delivered: (await this.pushBubbles(state, cod, [fallback])) > 0,
         interactiveSent: false,
+        bubbles: effectiveBubbles,
+        lastBubble: fallback,
       };
     }
+
+    // When `buildInteractive` refused a button/list message (e.g. body > 1024
+    // chars, > 10 options, or colliding titles), keep every option label as a
+    // plain text line on the last bubble before pushing via the active text
+    // endpoint. Plain text without options and Flow sends stay unchanged.
+    const fallback =
+      turn.message.content.type === 'flow'
+        ? turn.lastBubble
+        : textFallbackOf(turn.lastBubble, null, turn.message.content.buttons);
+    const effectiveBubbles =
+      fallback !== turn.lastBubble
+        ? turn.bubbles.length > 0
+          ? [...turn.bubbles.slice(0, -1), fallback]
+          : [fallback]
+        : turn.bubbles;
 
     // EVERY bubble is pushed, and `resposta` goes back empty.
     //
@@ -1229,8 +1264,8 @@ export class AscFlowPlugin extends BaseChannelPlugin {
     //
     // `hand_off` and the two Genesys variables still ride the body: those are
     // read by `dec_handoff` on a LATER cycle, which the lag does not break.
-    const pushed = await this.pushBubbles(state, cod, turn.bubbles);
-    return { delivered: pushed > 0, interactiveSent: false };
+    const pushed = await this.pushBubbles(state, cod, effectiveBubbles);
+    return { delivered: pushed > 0, interactiveSent: false, bubbles: effectiveBubbles, lastBubble: fallback };
   }
 
   /**

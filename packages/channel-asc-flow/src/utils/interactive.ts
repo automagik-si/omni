@@ -218,16 +218,73 @@ function isLinkLine(line: string, label: string, url: string): boolean {
   return !rest || foldTitle(rest) === foldTitle(encodeAscEmoji(label));
 }
 
+/** Extract latin-1-safe fallback lines from the caller's interactive buttons. */
+function fallbackLinesFromButtons(bubble: string, buttons: InteractiveButton[]): string[] {
+  const lines: string[] = [];
+  for (const button of buttons) {
+    const label = button.text?.trim();
+    if (!label) continue;
+    const encoded = encodeAscEmoji(label);
+    if (button.url) {
+      if (!bubble.includes(button.url)) lines.push(`${encoded}: ${button.url}`);
+      continue;
+    }
+    lines.push(`- ${encoded}`);
+  }
+  return lines;
+}
+
+/** Extract latin-1-safe fallback lines from a built list payload (`tipo: 1`). */
+function fallbackLinesFromList(list: unknown): string[] {
+  const sections = (list as { secao?: Array<{ linhas?: Array<{ texto?: unknown }> }> } | undefined)?.secao;
+  if (!Array.isArray(sections)) return [];
+  const rows = sections.flatMap((section) => (Array.isArray(section?.linhas) ? section.linhas : []));
+  return rows
+    .filter((row): row is { texto: string } => typeof row?.texto === 'string')
+    .map((row) => row.texto.trim())
+    .filter(Boolean)
+    .map((label) => `- ${encodeAscEmoji(label)}`);
+}
+
+/** Extract latin-1-safe fallback lines from an already-built interactive payload. */
+function fallbackLinesFromParams(bubble: string, params: Record<string, unknown> | null): string[] {
+  if (!params) return [];
+  if (params.tipo === TIPO_BOTAO_URL) {
+    const button = params.url_button as { texto_botao?: string; url?: string } | undefined;
+    if (!button?.url || bubble.includes(button.url)) return [];
+    const label = button.texto_botao?.trim();
+    return [label ? `${encodeAscEmoji(label)}: ${button.url}` : button.url];
+  }
+  if (params.tipo === TIPO_BOTOES && Array.isArray(params.button)) {
+    return params.button
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((label) => `- ${encodeAscEmoji(label)}`);
+  }
+  if (params.tipo === TIPO_LISTA) return fallbackLinesFromList(params.list);
+  return [];
+}
+
 /**
- * The bubble pushed when the platform refuses the component. A URL button whose
- * bubble does not write its URL takes it along as `label: url`, the shape
- * `planInteractive` folds a URL button into, so the link still reaches the
- * handset. Every other component falls back to its bubble as it is.
+ * Plain-text fallback pushed when an interactive component cannot be built or
+ * is refused by the platform.
+ *
+ * Reply buttons and list rows are appended one per line (`- <label>`) with
+ * latin-1-safe ASC encoding so no choice is lost on fallback. A URL button
+ * whose bubble does not write its URL appends `label: url`. A WhatsApp Flow
+ * (`tipo: 5`) returns its bubble unchanged.
  */
-export function textFallbackOf(bubble: string, params: Record<string, unknown>): string {
-  const button = params.url_button as { texto_botao?: string; url?: string } | undefined;
-  if (params.tipo !== TIPO_BOTAO_URL || !button?.url || bubble.includes(button.url)) return bubble;
-  return `${bubble}\n\n${button.texto_botao}: ${button.url}`;
+export function textFallbackOf(
+  bubble: string,
+  params: Record<string, unknown> | null,
+  buttons?: InteractiveButton[],
+): string {
+  if (params?.tipo === TIPO_FLUXO) return bubble;
+  const lines =
+    buttons && buttons.length > 0 ? fallbackLinesFromButtons(bubble, buttons) : fallbackLinesFromParams(bubble, params);
+  if (lines.length === 0) return bubble;
+  return bubble ? `${bubble}\n\n${lines.join('\n')}` : lines.join('\n');
 }
 
 /** The part of Omni's flow descriptor (`metadata.flow`) the ASC platform can carry. */

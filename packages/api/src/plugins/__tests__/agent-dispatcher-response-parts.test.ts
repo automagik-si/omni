@@ -74,7 +74,7 @@ describe('sendResponseParts stamps where each send sits in the reply', () => {
 });
 
 describe('agent option delivery', () => {
-  it.each(['slack', 'discord', 'asc-flow'] as const)('keeps every option as text on %s', async (channel) => {
+  it.each(['slack', 'discord'] as const)('keeps every option as text on %s', async (channel) => {
     await send(['Pick: [[options: First | Second]]'], channel);
 
     expect(sends.map((s) => s.text).join('\n')).toBe('Pick:\n\n• First\n• Second');
@@ -107,7 +107,7 @@ describe('agent option delivery', () => {
     expect(sends.map((s) => s.text)).toEqual(['• First\n• Second']);
     expect(sends.every((s) => s.content.buttons === undefined)).toBe(true);
   });
-  it.each(['whatsapp-business', 'telegram', 'hermes', 'asc', 'harness'] as const)(
+  it.each(['whatsapp-business', 'telegram', 'hermes', 'asc', 'asc-flow', 'harness'] as const)(
     'sends short distinct choices natively on %s',
     async (channel) => {
       await send([`${'x'.repeat(1024)} [[options: First | Second]]`], channel);
@@ -121,6 +121,7 @@ describe('agent option delivery', () => {
   );
   it.each([
     ['whatsapp-business', 'x'.repeat(1025), ['First', 'Second']],
+    ['asc-flow', 'x'.repeat(1025), ['First', 'Second']],
     ['telegram', 'Pick:', ['界'.repeat(22), 'Second']],
     ['whatsapp-business', 'Pick:', ['Consultation with specialist A', 'Consultation with specialist B']],
     ['telegram', 'Pick:', ['x'.repeat(21), 'Second']],
