@@ -15,6 +15,7 @@ import type { Database, JobStatus, SyncJobConfig, SyncJobProgress, SyncJobType }
 import { omniGroups } from '@omni/db';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Services } from '../services';
+import { isOwnerDmName, isRawJidName } from '../services/message-context';
 import { InflightRevocationError, createInflightRevocationMonitor } from '../tenancy/inflight-revocation';
 import { isTenantWorkAdmissible } from '../tenancy/periodic-tenant-work';
 import { scopedHandle } from '../tenancy/tenant-scope';
@@ -750,7 +751,7 @@ function mapContentType(
   }
 }
 
-/** Update a DM chat's name if it's missing or stale */
+/** Update a DM chat's name if it's missing, stale JID, or the owner's own profile name */
 async function updateDmChatName(
   services: Services,
   instanceId: string,
@@ -758,14 +759,18 @@ async function updateDmChatName(
   name: string,
   envelope: SyncEnvelope,
 ): Promise<void> {
+  if (!name || isRawJidName(name)) return;
   try {
     // Lookup + conditional rename are one work item, in the envelope's world.
     await inSyncWorkerScope(envelope, async () => {
       // Use smart lookup to handle LID/phone JID resolution
       const chat = await services.chats.findByExternalIdSmart(instanceId, jid);
       if (!chat) return;
-      const hasStaleJidName = chat.name?.endsWith('@s.whatsapp.net') || chat.name?.endsWith('@lid');
-      if (!chat.name || hasStaleJidName) {
+      const instance = await services.instances.getById(instanceId).catch(() => null);
+      if (isOwnerDmName(name, instance, chat.externalId, chat.canonicalId)) return;
+      const hasStaleJidName = isRawJidName(chat.name);
+      const hasOwnName = isOwnerDmName(chat.name, instance, chat.externalId, chat.canonicalId);
+      if (!chat.name || hasStaleJidName || hasOwnName) {
         await services.chats.update(chat.id, { name });
       }
     });

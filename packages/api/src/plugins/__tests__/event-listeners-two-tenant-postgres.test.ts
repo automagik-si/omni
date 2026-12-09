@@ -67,12 +67,15 @@ const CHAT_CANONICAL_A = '66666666-6666-4666-8666-6666666666ed';
 const CHAT_GROUP_A = '66666666-6666-4666-8666-6666666666ee';
 const CHAT_CONFLICT_OWNER_A = '66666666-6666-4666-8666-6666666666f0';
 const CHAT_CONFLICT_A = '66666666-6666-4666-8666-6666666666f1';
+const CHAT_LID_RAW_NAME_A = '66666666-6666-4666-8666-6666666666f2';
 
 const JID = '5511999990000@s.whatsapp.net';
 const LID = '123456789@lid';
 const LID_WITHOUT_CANONICAL = 'fixture-lid@lid';
 const LID_WITH_CANONICAL = 'fixture-existing-lid@lid';
 const LID_WITH_CANONICAL_CONFLICT = 'fixture-conflict-lid@lid';
+const LID_RAW_NAME = '199999999@lid';
+const PHONE_FOR_RAW_LID = '5511999998888@s.whatsapp.net';
 const GROUP_JID = 'fixture-group@g.us';
 const RESOLVED_PHONE = 'fixture-phone@s.whatsapp.net';
 const EXISTING_CANONICAL = 'fixture-existing@s.whatsapp.net';
@@ -206,7 +209,9 @@ postgresDescribe('two-tenant event-listeners containment (real PostgreSQL)', () 
         ('${CHAT_CONFLICT_OWNER_A}', '${INSTANCE_CONFLICT_A}', '${JID}', '${JID}', 'direct', 'whatsapp-baileys',
          NULL, '${TENANT_A}', '${SHARED_TIMESTAMP}'),
         ('${CHAT_CONFLICT_A}', '${INSTANCE_CONFLICT_A}', '${LID_WITH_CANONICAL_CONFLICT}', NULL, 'direct',
-         'whatsapp-baileys', NULL, '${TENANT_A}', '${SHARED_TIMESTAMP}');
+         'whatsapp-baileys', NULL, '${TENANT_A}', '${SHARED_TIMESTAMP}'),
+        ('${CHAT_LID_RAW_NAME_A}', '${INSTANCE_A}', '${LID_RAW_NAME}', NULL, 'dm', 'whatsapp-baileys',
+         '${LID_RAW_NAME}', '${TENANT_A}', '${SHARED_TIMESTAMP}');
       `,
     );
     if (seeded.exitCode !== 0) throw new Error(`seed failed: ${seeded.stderr}`);
@@ -341,6 +346,45 @@ postgresDescribe('two-tenant event-listeners containment (real PostgreSQL)', () 
       eventWith(TENANT_B, { names: [{ jid: JID, name: 'Mallory' }] }, { instanceId: INSTANCE_A }),
     );
     expect((await chatForTenant(TENANT_A, CHAT_A))[0]?.name).toBe('Alice');
+  });
+
+  test('late canonicalId backfill replaces raw @lid DM name using tenant-scoped contact name, without cross-tenant cache bleed', async () => {
+    // A forged B-envelope aiming at A's instance must not poison A's remembered contact names.
+    await fire(
+      'custom.contacts.names',
+      eventWith(TENANT_B, { names: [{ jid: PHONE_FOR_RAW_LID, name: 'Mallory' }] }, { instanceId: INSTANCE_A }),
+    );
+
+    // Raw JIDs and A's owner profileName ('A', set in instance.connected above) are ignored.
+    await fire(
+      'custom.contacts.names',
+      eventWith(
+        TENANT_A,
+        {
+          names: [
+            { jid: LID_RAW_NAME, name: LID_RAW_NAME },
+            { jid: LID_RAW_NAME, name: 'A' },
+            { jid: PHONE_FOR_RAW_LID, name: 'Nora' },
+          ],
+        },
+        { instanceId: INSTANCE_A },
+      ),
+    );
+    expect((await chatForTenant(TENANT_A, CHAT_LID_RAW_NAME_A))[0]?.name).toBe(LID_RAW_NAME);
+
+    // When the LID mapping arrives later, canonicalId is backfilled and the raw JID name becomes 'Nora'.
+    await fire(
+      'custom.lid-mapping.batch',
+      eventWith(
+        TENANT_A,
+        { mappings: [{ lidJid: LID_RAW_NAME, phoneJid: PHONE_FOR_RAW_LID }] },
+        { instanceId: INSTANCE_A },
+      ),
+    );
+
+    const updated = (await chatForTenant(TENANT_A, CHAT_LID_RAW_NAME_A))[0];
+    expect(updated?.canonicalId).toBe(PHONE_FOR_RAW_LID);
+    expect(updated?.name).toBe('Nora');
   });
 
   test("unread-updated under A updates A's chat; a B-envelope aiming at A's chat writes nothing", async () => {

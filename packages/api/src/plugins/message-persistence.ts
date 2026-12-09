@@ -66,6 +66,7 @@ import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { sentryEnabled } from '../lib/sentry-scrub';
 import type { Services } from '../services';
+import { isOwnerDmName, isRawJidName, isSelfChat, isValidDmChatName } from '../services/message-context';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import {
   WorkerTenantContextError,
@@ -74,6 +75,7 @@ import {
 } from '../tenancy/worker-tenant-context';
 import { canonicalizeHandle, isPersonlessChannel } from '../utils/canonical-handle';
 import { deepSanitize, sanitizeText } from '../utils/utf8';
+import { lookupRememberedContactName } from './event-listeners';
 import { getPlugin } from './loader';
 
 const log = createLogger('message-persistence');
@@ -142,6 +144,24 @@ function isInternalWhatsAppJid(chatId: string): boolean {
  * Exported for unit testing. See also: packages/db/scripts/backfill-chat-names.ts
  * for fixing existing null-named DMs created before this fix.
  */
+function nonRawJid(value: string | undefined): string | undefined {
+  return value && !isRawJidName(value) ? value : undefined;
+}
+
+function isOutboundRawPayload(rawPayload: Record<string, unknown> | undefined): boolean {
+  return rawPayload?.isFromMe === true || (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
+}
+
+/**
+ * True for WhatsApp history-sync outbound messages where Baileys sets `key.fromMe = true`
+ * without a top-level `isFromMe`, while `from` carries the contact's JID and `pushName`
+ * carries the account owner's name. Stamping that `pushName` onto `from`'s identity or
+ * participant row would poison the contact with the owner's name.
+ */
+function isHistorySyncFromMePayload(rawPayload: Record<string, unknown> | undefined): boolean {
+  return rawPayload?.isFromMe !== true && (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
+}
+
 export function resolveEffectiveChatName(params: {
   chatType: string;
   isFromMe: boolean;
@@ -155,17 +175,17 @@ export function resolveEffectiveChatName(params: {
     // History-sync events carry no `isFromMe`: their only direction marker is the
     // WhatsApp key. Trusting the flag alone named the contact's chat after the
     // owner, whose pushName the history messages we sent carry.
-    const fromMe = isFromMe || (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
+    const fromMe = isFromMe || isOutboundRawPayload(rawPayload);
     if (!fromMe) {
-      // Inbound: chatName > pushName (sender's display name)
-      return chatName || pushName;
+      // Inbound: chatName > pushName (sender's display name), skipping raw JIDs
+      return nonRawJid(chatName) || nonRawJid(pushName);
     }
-    // Outbound: chatName > recipientName > verifiedBizName
+    // Outbound: chatName > recipientName > verifiedBizName, skipping raw JIDs
     // pushName is our own name here — not the contact's — so skip it
     return (
-      chatName ||
-      truncate(rawPayload?.recipientName as string | undefined, 255) ||
-      truncate(rawPayload?.verifiedBizName as string | undefined, 255)
+      nonRawJid(chatName) ||
+      nonRawJid(truncate(rawPayload?.recipientName as string | undefined, 255)) ||
+      nonRawJid(truncate(rawPayload?.verifiedBizName as string | undefined, 255))
     );
   }
 
@@ -366,7 +386,9 @@ async function processSenderIdentity(
     return { personId: metadata.personId, platformIdentityId: metadata.platformIdentityId };
   }
 
-  const displayName = truncate(payload.senderName ?? (payload.rawPayload?.pushName as string | undefined), 255);
+  const displayName = isHistorySyncFromMePayload(payload.rawPayload)
+    ? undefined
+    : truncate(payload.senderName ?? (payload.rawPayload?.pushName as string | undefined), 255);
   // Canonicalize the sender handle ONCE before keying: bare `5511...`,
   // `5511...@s.whatsapp.net` and device-suffixed `5511...:3@s.whatsapp.net` all
   // collapse to one identity; Twilio's `whatsapp:+E164` and Gupshup/Hermes bare
@@ -515,8 +537,9 @@ interface MessageMetadata {
 
 /** Check if a chat name should be updated given a new incoming name */
 function shouldUpdateChatName(current: string | null | undefined, incoming: string): boolean {
+  if (isRawJidName(incoming)) return false;
   if (!current) return true;
-  if (current.endsWith('@s.whatsapp.net') || current.endsWith('@lid')) return true;
+  if (isRawJidName(current)) return true;
   return incoming !== current; // Name changed (e.g. Discord channel/thread rename)
 }
 
@@ -576,11 +599,11 @@ async function persistLidMappings(
 
 /**
  * Post-process a chat after findOrCreate: populate canonicalId, persist LID mappings,
- * and fix stale names (raw JIDs).
+ * and fix stale names (raw JIDs or owner profileName).
  */
 async function postProcessChat(
   services: Services,
-  chat: { id: string; canonicalId?: string | null; name?: string | null },
+  chat: { id: string; canonicalId?: string | null; name?: string | null; externalId?: string },
   chatCreated: boolean,
   chatExternalId: string,
   chatType: ChatType,
@@ -604,36 +627,114 @@ async function postProcessChat(
   // For outbound DMs: also resolve from rawPayload (recipientName, verifiedBizName)
   // Note: we process both new and existing chats — new chats may have been created
   // without a name if effectiveName was not available at findOrCreate time.
-  {
-    const chatNameLocal = chatName ?? (rawPayload?.chatName as string | undefined);
-    const effectiveNameLocal = resolveEffectiveChatName({
-      chatType,
-      isFromMe,
-      chatName: chatNameLocal,
-      pushName,
-      rawPayload,
-    });
-    if (effectiveNameLocal) {
-      await applyChatName(services, chat, chatCreated, instanceId, chatType, effectiveNameLocal);
+  const chatRef = { ...chat, externalId: chat.externalId ?? chatExternalId };
+  const fromMe = isFromMe || isOutboundRawPayload(rawPayload);
+  const chatNameLocal = chatName ?? (rawPayload?.chatName as string | undefined);
+  const effectiveNameLocal = resolveEffectiveChatName({
+    chatType,
+    isFromMe: fromMe,
+    chatName: chatNameLocal,
+    pushName,
+    rawPayload,
+  });
+  if (effectiveNameLocal) {
+    await applyChatName(services, chatRef, chatCreated, instanceId, chatType, effectiveNameLocal);
+    chat.name = chatRef.name;
+  }
+
+  if (chatType !== 'dm') return;
+
+  // On inbound DM, if chatName was rejected (e.g. equaled the owner's profileName),
+  // fall back to the contact's pushName when it is valid.
+  const needsName =
+    !chat.name || isRawJidName(chat.name) || (await isOwnProfileName(services, instanceId, chat.name, chatRef));
+  if (needsName && !fromMe) {
+    const safePushName = nonRawJid(pushName);
+    if (safePushName && safePushName !== effectiveNameLocal) {
+      await applyChatName(services, chatRef, false, instanceId, chatType, safePushName);
+      chat.name = chatRef.name;
+    }
+  }
+
+  // If the DM still has no valid contact name (e.g. raw-JID chat that just gained canonicalId,
+  // or outbound message without recipientName), resolve from known contact names for either identity.
+  const stillNeedsName =
+    !chat.name || isRawJidName(chat.name) || (await isOwnProfileName(services, instanceId, chat.name, chatRef));
+  if (stillNeedsName) {
+    const knownContactName = await resolveKnownDmContactName(services, instanceId, chatRef);
+    if (knownContactName) {
+      await applyChatName(services, chatRef, false, instanceId, chatType, knownContactName);
+      chat.name = chatRef.name;
     }
   }
 }
 
 /**
+ * Resolve a known valid contact name for a DM across either identity (`canonicalId` / `externalId`),
+ * preferring address-book / contact-sync names over push names.
+ */
+async function resolveKnownDmContactName(
+  services: Services,
+  instanceId: string,
+  chat: { id: string; externalId: string; canonicalId?: string | null },
+): Promise<string | null> {
+  const candidates = [...new Set([chat.canonicalId, chat.externalId].filter((id): id is string => !!id))];
+  if (candidates.length === 0) return null;
+
+  const owner = await loadInstanceOwnerFromServices(services, instanceId);
+  const selfChat =
+    isSelfChat(chat.externalId, owner?.ownerIdentifier) ||
+    (!!chat.canonicalId && isSelfChat(chat.canonicalId, owner?.ownerIdentifier));
+  const excludeOwnerName = selfChat ? null : (owner?.profileName ?? null);
+
+  // 1. Address-book name remembered from custom.contacts.names
+  const remembered = lookupRememberedContactName(instanceId, candidates, excludeOwnerName);
+  if (isValidDmChatName(remembered, owner, chat.externalId, chat.canonicalId)) return remembered;
+
+  // 2. Synced identity name from platform_identities
+  const findByIdentities = services.persons?.findContactNameByIdentities;
+  if (typeof findByIdentities === 'function') {
+    const fromIdentity = await findByIdentities
+      .call(services.persons, instanceId, candidates, { excludeName: excludeOwnerName })
+      .catch(() => null);
+    if (isValidDmChatName(fromIdentity, owner, chat.externalId, chat.canonicalId)) return fromIdentity;
+  }
+
+  // 3. Sibling chat name or non-owner participant displayName
+  const resolveFromChat = services.chats?.resolveDmContactName;
+  if (typeof resolveFromChat === 'function') {
+    const fromChat = await resolveFromChat
+      .call(services.chats, instanceId, chat.id, candidates, owner)
+      .catch(() => null);
+    if (isValidDmChatName(fromChat, owner, chat.externalId, chat.canonicalId)) return fromChat;
+  }
+
+  return null;
+}
+
+/**
  * Write a resolved chat name when it is missing, stale, or changed. A DM is never
- * named after the account itself (the instance's profileName): the write is skipped,
- * and a chat just created with that name is cleared. Exported for unit testing.
+ * named after the account itself (the instance's profileName) and never named with
+ * a raw WhatsApp JID: the write is skipped, and a chat just created with that name
+ * is cleared. Exported for unit testing.
  */
 export async function applyChatName(
   services: Services,
-  chat: { id: string; name?: string | null },
+  chat: { id: string; name?: string | null; externalId?: string; canonicalId?: string | null },
   chatCreated: boolean,
   instanceId: string,
   chatType: ChatType,
   name: string,
 ): Promise<void> {
+  if (chatType === 'dm' && isRawJidName(name)) {
+    if (chatCreated && chat.name === name) {
+      await services.chats.update(chat.id, { name: null });
+      chat.name = null;
+    }
+    return;
+  }
   const writesName = chatCreated || shouldUpdateChatName(chat.name, name);
-  if (writesName && chatType === 'dm' && (await isOwnProfileName(services, instanceId, name))) {
+  if (writesName && chatType === 'dm' && (await isOwnProfileName(services, instanceId, name, chat))) {
     if (chatCreated && chat.name === name) {
       await services.chats.update(chat.id, { name: null });
       chat.name = null;
@@ -646,17 +747,35 @@ export async function applyChatName(
   }
 }
 
+async function loadInstanceOwnerFromServices(
+  services: Services,
+  instanceId: string,
+): Promise<{ profileName: string | null; ownerIdentifier: string | null } | null> {
+  try {
+    if (!services.instances?.getById) return null;
+    const instance = await services.instances.getById(instanceId);
+    return {
+      profileName: instance.profileName ?? null,
+      ownerIdentifier: instance.ownerIdentifier ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * True when `name` is the instance's own profile name — the owner's pushName, or a
- * verifiedBizName that is the owner's. Read only when a DM name is about to be written.
+ * verifiedBizName that is the owner's (outside the self-chat). Read only when a DM
+ * name is about to be written.
  */
-async function isOwnProfileName(services: Services, instanceId: string, name: string): Promise<boolean> {
-  try {
-    const instance = await services.instances.getById(instanceId);
-    return !!instance.profileName && instance.profileName === name;
-  } catch {
-    return false;
-  }
+async function isOwnProfileName(
+  services: Services,
+  instanceId: string,
+  name: string,
+  chat?: { externalId?: string; canonicalId?: string | null },
+): Promise<boolean> {
+  const owner = await loadInstanceOwnerFromServices(services, instanceId);
+  return isOwnerDmName(name, owner, chat?.externalId, chat?.canonicalId);
 }
 
 /**
@@ -707,8 +826,11 @@ async function maybeFindOrCreateParticipant(
   if (!from) return undefined;
 
   const participantUserId = truncate(from, 255) ?? from;
+  const displayName = isHistorySyncFromMePayload(rawPayload)
+    ? undefined
+    : truncate(senderName ?? (rawPayload?.pushName as string | undefined), 255);
   return services.chats.findOrCreateParticipant(chatId, participantUserId, {
-    displayName: truncate(senderName ?? (rawPayload?.pushName as string | undefined), 255),
+    displayName,
     personId,
     platformIdentityId,
   });
@@ -772,7 +894,7 @@ function maybeUpdateRecency(
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
 
   const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
-  const isFromMe = rawPayload?.isFromMe === true;
+  const isFromMe = isOutboundRawPayload(rawPayload);
   // Both writes are unawaited and outlive the handler transaction, so each opens
   // its own worker scope rather than inheriting one that is about to commit.
   runTenantWorkDb(services.db, trustedTenantId, () =>
@@ -1020,7 +1142,7 @@ async function handleMessageReceived(
 
   // Step 1: Find or create chat
   const chatType = inferChatType(payload.chatId, rawPayload?.isGroup as boolean | undefined);
-  const isFromMe = rawPayload?.isFromMe === true;
+  const isFromMe = isOutboundRawPayload(rawPayload);
 
   // Resolve the chat name based on direction and chat type.
   // For outbound DMs, we look at rawPayload fields (recipientName, verifiedBizName)
@@ -1104,7 +1226,7 @@ async function handleMessageReceived(
     senderDisplayName,
     senderPersonId: personId,
     senderPlatformIdentityId: platformIdentityId,
-    isFromMe: rawPayload?.isFromMe === true,
+    isFromMe,
     hasMedia: !!(payload.content.mediaUrl || payload.content.mimeType),
     mediaMimeType: truncate(payload.content.mimeType, 100),
     mediaUrl: payload.content.mediaUrl,

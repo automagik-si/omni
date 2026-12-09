@@ -22,6 +22,51 @@ export function isSelfChat(chatId: string, ownerIdentifier: string | null | unde
   return extractPhoneFromJid(chatId) === extractPhoneFromJid(ownerIdentifier);
 }
 
+const RAW_WHATSAPP_JID_SUFFIXES = ['@lid', '@s.whatsapp.net', '@g.us', '@c.us'] as const;
+
+/**
+ * True when a chat/contact display name is a raw WhatsApp JID
+ * (e.g. `<digits>@lid`, `<digits>@s.whatsapp.net`) rather than a human name.
+ */
+export function isRawJidName(name: string | null | undefined): boolean {
+  if (!name) return false;
+  const trimmed = name.trim().toLowerCase();
+  return RAW_WHATSAPP_JID_SUFFIXES.some((suffix) => trimmed.endsWith(suffix));
+}
+
+/**
+ * True when `name` matches the instance owner's own profile name on a non-self DM.
+ * The self-chat is exempt because messaging oneself legitimately displays the owner's name.
+ */
+export function isOwnerDmName(
+  name: string | null | undefined,
+  owner: { profileName?: string | null; ownerIdentifier?: string | null } | null | undefined,
+  chatExternalId?: string | null,
+  chatCanonicalId?: string | null,
+): boolean {
+  if (!name || !owner?.profileName || name !== owner.profileName) return false;
+  const selfChat =
+    (!!chatExternalId && isSelfChat(chatExternalId, owner.ownerIdentifier)) ||
+    (!!chatCanonicalId && isSelfChat(chatCanonicalId, owner.ownerIdentifier));
+  return !selfChat;
+}
+
+/**
+ * True when `name` is a usable DM chat display name: non-empty, not a raw WhatsApp JID,
+ * and not the instance owner's own profile name (outside the self-chat).
+ */
+export function isValidDmChatName(
+  name: string | null | undefined,
+  owner?: { profileName?: string | null; ownerIdentifier?: string | null } | null,
+  chatExternalId?: string | null,
+  chatCanonicalId?: string | null,
+): name is string {
+  if (typeof name !== 'string' || name.trim().length === 0) return false;
+  if (isRawJidName(name)) return false;
+  if (isOwnerDmName(name, owner, chatExternalId, chatCanonicalId)) return false;
+  return true;
+}
+
 /** Build message context for WhatsApp / default channels */
 export function buildWhatsAppMessageContext(
   rawPayload: Record<string, unknown>,

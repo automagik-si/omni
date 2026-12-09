@@ -152,4 +152,42 @@ describe('POST /chats/sync-names — owner-named DMs', () => {
 
     expect(updates).toEqual([]);
   });
+
+  test('ignores raw @lid JID entries from fetchContacts so canonicalId contact name resolves', async () => {
+    const { run, updates } = mountHarness(
+      [
+        {
+          id: 'c8',
+          externalId: '100000007669@lid',
+          canonicalId: '5511900008006@s.whatsapp.net',
+          name: '100000007669@lid',
+        },
+      ],
+      [
+        { platformUserId: '100000007669@lid', name: '100000007669@lid', isGroup: false },
+        { platformUserId: '5511900008006@s.whatsapp.net', name: 'Carol', isGroup: false },
+      ],
+    );
+
+    const res = await run();
+    expect(res.status).toBe(200);
+    expect(updates).toEqual([{ id: 'c8', data: { name: 'Carol' } }]);
+  });
+
+  test('never writes a raw JID from fetchContacts onto an unnamed DM', async () => {
+    const { run, updates } = mountHarness(
+      [
+        { id: 'c9', externalId: '100000007669@lid', canonicalId: null, name: null },
+        { id: 'c10', externalId: '5511900009999@s.whatsapp.net', canonicalId: null, name: null },
+      ],
+      [
+        { platformUserId: '100000007669@lid', name: '100000007669@lid', isGroup: false },
+        { platformUserId: '5511900009999@s.whatsapp.net', name: '5511900009999@s.whatsapp.net', isGroup: false },
+      ],
+    );
+
+    await run();
+
+    expect(updates).toEqual([]);
+  });
 });
