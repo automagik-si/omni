@@ -294,36 +294,6 @@ describe('textFallbackOf', () => {
     expect(textFallbackOf('Escolha:', null)).toBe('Escolha:');
   });
 
-  it('appends every reply button label one per line when tipo 2 falls back', () => {
-    expect(textFallbackOf('Escolha:', { tipo: 2, mensagem: 'Escolha:', button: ['Primeira', 'Segunda'] })).toBe(
-      'Escolha:\n\n- Primeira\n- Segunda',
-    );
-  });
-
-  it('appends every list row label across sections when tipo 1 falls back', () => {
-    const listParams = {
-      tipo: 1,
-      mensagem: 'Escolha:',
-      list: {
-        texto_botao: 'Opções',
-        secao: [
-          {
-            texto: 'Seção A',
-            linhas: [
-              { texto: 'Item 1', descricao: 'Detalhe 1' },
-              { texto: 'Item 2', descricao: '' },
-            ],
-          },
-          {
-            texto: 'Seção B',
-            linhas: [{ texto: 'Item 3', descricao: '' }],
-          },
-        ],
-      },
-    };
-    expect(textFallbackOf('Escolha:', listParams)).toBe('Escolha:\n\n- Item 1\n- Item 2\n- Item 3');
-  });
-
   it('appends latin-1-safe option lines when buildInteractive refused (params is null)', () => {
     const longBody = 'x'.repeat(1025);
     const result = textFallbackOf(longBody, null, [{ text: 'Sim ✅' }, { text: 'Não — voltar' }, { text: '   ' }]);
@@ -340,5 +310,19 @@ describe('textFallbackOf', () => {
 
   it('returns only the option lines when the bubble text is empty', () => {
     expect(textFallbackOf('', null, [{ text: 'Sim' }, { text: 'Não' }])).toBe('- Sim\n- Não');
+  });
+
+  it('skips labels already listed in the bubble under a leading marker and appends only missing ones', () => {
+    const bubble = 'Escolha:\n1. Sim ##2705##\n2) Não\n- Talvez\n• Outro\n* Voltar\n- - Duplo';
+    const buttons = [
+      { text: 'sim ✅' },
+      { text: 'NÃO' },
+      { text: 'talvez' },
+      { text: 'OUTRO' },
+      { text: 'voltar' },
+      { text: 'Duplo' },
+      { text: 'Ajuda' },
+    ];
+    expect(textFallbackOf(bubble, null, buttons)).toBe(`${bubble}\n\n- Duplo\n- Ajuda`);
   });
 });

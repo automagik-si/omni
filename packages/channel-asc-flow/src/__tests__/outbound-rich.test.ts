@@ -266,14 +266,14 @@ describe('outbound interactive through /sendMsgInterativaAvancado', () => {
     });
   });
 
-  it('degrades past 10 options to plain text with every option label appended', async () => {
+  it('degrades past 10 options to plain text without duplicating listed labels', async () => {
     await boot();
-    const eleven = options(11);
-    await send({ type: 'text', text: 'Escolha:', buttons: eleven });
+    const extra = options(9);
+    await send({ type: 'text', text: 'Escolha:\n1. a\n2. b', buttons: [{ text: 'a' }, { text: 'b' }, ...extra] });
 
     expect(of('/sendMsgInterativaAvancado')).toHaveLength(0);
     expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe(
-      `Escolha:\n\n${eleven.map((o) => `- ${o.text}`).join('\n')}`,
+      `Escolha:\n1. a\n2. b\n\n${extra.map((o) => `- ${o.text}`).join('\n')}`,
     );
   });
 
@@ -316,14 +316,18 @@ describe('outbound interactive through /sendMsgInterativaAvancado', () => {
     );
   });
 
-  it('falls back to plain text with every button label when the platform refuses reply buttons', async () => {
+  it('falls back to plain text without duplicating listed labels when the platform refuses reply buttons', async () => {
     await boot({
       '/sendMsgInterativaAvancado': () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400),
     });
-    const result = await send({ type: 'text', text: 'Escolha:', buttons: options(3) });
+    const result = await send({
+      type: 'text',
+      text: 'Escolha:\n1. a\n2. b',
+      buttons: [{ text: 'a' }, { text: 'b' }],
+    });
 
     expect(result.success).toBe(true);
-    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n\n- Opção 1\n- Opção 2\n- Opção 3');
+    expect(of('/callbackFlowMsg')[0]?.body.msg_usuario).toBe('Escolha:\n1. a\n2. b');
   });
 
   it('falls back to plain text with every list row label when the platform refuses a list', async () => {

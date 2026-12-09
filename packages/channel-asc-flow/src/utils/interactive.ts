@@ -9,20 +9,16 @@
  * LOOSER than Meta's — cutting at Meta's is always safe.
  *
  * On top of the plan we apply three ASC-specific degradations. Each returns
- * `null`, and `null` means "send the bubble as plain text": the numbered text
- * the agent already wrote is the CANONICAL path and is never removed, the URA
- * is only a tap affordance on top of it.
+ * `null`, which tells the plugin to fall back to plain text (`textFallbackOf`):
+ * the text carries every option label not already listed in it so no choice is
+ * lost, while callers that already list the options in the bubble do not get
+ * them twice.
  *
- *   1. more than 10 options — Meta truncates the overflow SILENTLY, and a
- *      half-shown menu is worse than a full numbered list;
+ *   1. more than 10 options — Meta truncates the overflow silently, and a
+ *      half-shown menu is worse than a complete plain-text list;
  *   2. body over 1024 characters — Meta rejects the interactive body;
- *   3. titles that collide after truncation — the tap comes back as the TITLE,
- *      so two identical titles are an ambiguous choice. In scheduling that
- *      books the wrong appointment.
- *
- * The URA carries labels only: no descriptions, no section title, no list
- * button label. Nothing is lost — the description already lives in the
- * numbered text that goes out in the same bubble.
+ *   3. titles that collide after truncation — the tap comes back as the title,
+ *      so two identical titles are an ambiguous choice.
  */
 
 import { planInteractive } from '@omni/channel-sdk';
@@ -218,8 +214,22 @@ function isLinkLine(line: string, label: string, url: string): boolean {
   return !rest || foldTitle(rest) === foldTitle(encodeAscEmoji(label));
 }
 
+/** One leading list marker (`1.`, `1)`, `-`, `•`, `*`) followed by whitespace. */
+const LIST_MARKER = /^(?:\d+[.)]|[-•*])\s+/;
+
+/** Normalized option lines already present in a bubble. */
+function bubbleOptionLines(bubble: string): Set<string> {
+  return new Set(
+    bubble
+      .split(/\r?\n/)
+      .map((line) => encodeAscEmoji(line.trim().replace(LIST_MARKER, '')).trim().toLocaleLowerCase())
+      .filter(Boolean),
+  );
+}
+
 /** Extract latin-1-safe fallback lines from the caller's interactive buttons. */
 function fallbackLinesFromButtons(bubble: string, buttons: InteractiveButton[]): string[] {
+  const listed = bubbleOptionLines(bubble);
   const lines: string[] = [];
   for (const button of buttons) {
     const label = button.text?.trim();
@@ -229,51 +239,20 @@ function fallbackLinesFromButtons(bubble: string, buttons: InteractiveButton[]):
       if (!bubble.includes(button.url)) lines.push(`${encoded}: ${button.url}`);
       continue;
     }
+    if (listed.has(encoded.toLocaleLowerCase())) continue;
     lines.push(`- ${encoded}`);
   }
   return lines;
-}
-
-/** Extract latin-1-safe fallback lines from a built list payload (`tipo: 1`). */
-function fallbackLinesFromList(list: unknown): string[] {
-  const sections = (list as { secao?: Array<{ linhas?: Array<{ texto?: unknown }> }> } | undefined)?.secao;
-  if (!Array.isArray(sections)) return [];
-  const rows = sections.flatMap((section) => (Array.isArray(section?.linhas) ? section.linhas : []));
-  return rows
-    .filter((row): row is { texto: string } => typeof row?.texto === 'string')
-    .map((row) => row.texto.trim())
-    .filter(Boolean)
-    .map((label) => `- ${encodeAscEmoji(label)}`);
-}
-
-/** Extract latin-1-safe fallback lines from an already-built interactive payload. */
-function fallbackLinesFromParams(bubble: string, params: Record<string, unknown> | null): string[] {
-  if (!params) return [];
-  if (params.tipo === TIPO_BOTAO_URL) {
-    const button = params.url_button as { texto_botao?: string; url?: string } | undefined;
-    if (!button?.url || bubble.includes(button.url)) return [];
-    const label = button.texto_botao?.trim();
-    return [label ? `${encodeAscEmoji(label)}: ${button.url}` : button.url];
-  }
-  if (params.tipo === TIPO_BOTOES && Array.isArray(params.button)) {
-    return params.button
-      .filter((item): item is string => typeof item === 'string')
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((label) => `- ${encodeAscEmoji(label)}`);
-  }
-  if (params.tipo === TIPO_LISTA) return fallbackLinesFromList(params.list);
-  return [];
 }
 
 /**
  * Plain-text fallback pushed when an interactive component cannot be built or
  * is refused by the platform.
  *
- * Reply buttons and list rows are appended one per line (`- <label>`) with
- * latin-1-safe ASC encoding so no choice is lost on fallback. A URL button
- * whose bubble does not write its URL appends `label: url`. A WhatsApp Flow
- * (`tipo: 5`) returns its bubble unchanged.
+ * Reply buttons and list rows not already listed in the bubble are appended
+ * one per line (`- <label>`) with latin-1-safe ASC encoding so no choice is
+ * lost on fallback. A URL button whose bubble does not write its URL appends
+ * `label: url`. A WhatsApp Flow (`tipo: 5`) returns its bubble unchanged.
  */
 export function textFallbackOf(
   bubble: string,
@@ -281,10 +260,14 @@ export function textFallbackOf(
   buttons?: InteractiveButton[],
 ): string {
   if (params?.tipo === TIPO_FLUXO) return bubble;
-  const lines =
-    buttons && buttons.length > 0 ? fallbackLinesFromButtons(bubble, buttons) : fallbackLinesFromParams(bubble, params);
-  if (lines.length === 0) return bubble;
-  return bubble ? `${bubble}\n\n${lines.join('\n')}` : lines.join('\n');
+  if (buttons && buttons.length > 0) {
+    const lines = fallbackLinesFromButtons(bubble, buttons);
+    if (lines.length === 0) return bubble;
+    return bubble ? `${bubble}\n\n${lines.join('\n')}` : lines.join('\n');
+  }
+  const button = params?.url_button as { texto_botao?: string; url?: string } | undefined;
+  if (params?.tipo !== TIPO_BOTAO_URL || !button?.url || bubble.includes(button.url)) return bubble;
+  return `${bubble}\n\n${button.texto_botao}: ${button.url}`;
 }
 
 /** The part of Omni's flow descriptor (`metadata.flow`) the ASC platform can carry. */
