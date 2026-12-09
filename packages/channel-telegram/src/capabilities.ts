@@ -53,6 +53,7 @@ export const TELEGRAM_CAPABILITIES: ChannelCapabilities = {
   canSendEmbed: false, // No rich embeds
   canSendPoll: true,
   canSendButtons: true, // Inline keyboards
+  textSendRendersButtons: true,
   canSendSelectMenu: false,
   canShowModal: false,
   canUseSlashCommands: true, // Bot commands

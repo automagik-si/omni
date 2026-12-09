@@ -31,6 +31,7 @@ export const ASC_CAPABILITIES: ChannelCapabilities = {
   canSendLocation: true,
   canSendSticker: true,
   canSendButtons: true,
+  textSendRendersButtons: true,
   canHandleGroups: false,
   canHandleBroadcast: false,
   canHandleDMs: true,

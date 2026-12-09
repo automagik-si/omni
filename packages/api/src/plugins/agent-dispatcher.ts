@@ -28,7 +28,7 @@ import {
   sanitizeOutboundText,
   startAck,
 } from '@omni/channel-sdk';
-import type { FetchHistoryResult, HistorySyncMessage } from '@omni/channel-sdk';
+import type { ChannelCapabilities, FetchHistoryResult, HistorySyncMessage } from '@omni/channel-sdk';
 import type { StreamSender } from '@omni/channel-sdk';
 import {
   A2AAgentProvider,
@@ -598,12 +598,14 @@ export class OutboundDeliveryError extends Error {
   }
 }
 
-/** Send paths verified to consume content.buttons; canSendButtons alone is not sufficient. */
-function rendersAgentOptionButtons(channel: ChannelType, canSendButtons: boolean | undefined): boolean {
-  return (
-    canSendButtons === true &&
-    ['whatsapp-business', 'telegram', 'hermes', 'asc', 'asc-flow', 'harness'].includes(channel)
-  );
+/**
+ * Both capabilities are required: `canSendButtons` alone may mean buttons only
+ * work via dedicated builders rather than the plain text send path.
+ */
+function rendersAgentOptionButtons(
+  capabilities: Pick<ChannelCapabilities, 'canSendButtons' | 'textSendRendersButtons'> | undefined,
+): boolean {
+  return capabilities?.canSendButtons === true && capabilities?.textSendRendersButtons === true;
 }
 
 async function sendTextMessage(
@@ -641,7 +643,7 @@ async function sendTextMessage(
   const reply = preparedReply
     ? { ...preparedReply, text: sanitized }
     : extractAgentOptions(sanitized, {
-        buttonsSupported: rendersAgentOptionButtons(channel, plugin.capabilities?.canSendButtons),
+        buttonsSupported: rendersAgentOptionButtons(plugin.capabilities),
       });
 
   const sendResult = await plugin.sendMessage(instanceId, {
@@ -1724,7 +1726,7 @@ async function sendResponseParts(
 ): Promise<void> {
   const messageLimit = getMessageLimit(channel);
   const plugin = await getPlugin(channel);
-  const buttonsSupported = rendersAgentOptionButtons(channel, plugin?.capabilities?.canSendButtons);
+  const buttonsSupported = rendersAgentOptionButtons(plugin?.capabilities);
   // Parse the whole sanitized reply before chunkText can split its marker.
   // Empty metadata-only parts must not affect the actual send numbering.
   const { parts: replyParts, ...options } = extractAgentReplyOptions(
@@ -7020,6 +7022,7 @@ export const __test__ = {
   flushBufferedMessages: () => activeMessageDebouncer?.flushAll(),
   /** The one funnel every agent reply leaves through — pins the part stamping. */
   sendResponseParts,
+  sendTextMessage,
   awaitMediaProcessing,
   selectProcessableMedia,
   collectProcessedMedia,

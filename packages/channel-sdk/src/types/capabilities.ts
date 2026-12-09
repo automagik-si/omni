@@ -76,6 +76,14 @@ export interface ChannelCapabilities {
   /** Can send action buttons */
   canSendButtons?: boolean;
 
+  /**
+   * Whether the channel's plain text send path (`content.type === 'text'`)
+   * renders `content.buttons`. Distinct from `canSendButtons` (channels may
+   * support buttons only through dedicated interactive builders). Absent
+   * means false.
+   */
+  textSendRendersButtons?: boolean;
+
   /** Can send select menus / dropdowns */
   canSendSelectMenu?: boolean;
 
