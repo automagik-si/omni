@@ -597,6 +597,42 @@ async function persistLidMappings(
   }
 }
 
+type InstanceOwner = { profileName: string | null; ownerIdentifier: string | null };
+
+function createOwnerLoader(services: Services, instanceId: string) {
+  let cached: InstanceOwner | null | undefined;
+  return {
+    loaded: () => cached !== undefined,
+    value: () => cached ?? null,
+    get: async () => {
+      if (cached === undefined) cached = await loadInstanceOwnerFromServices(services, instanceId);
+      return cached;
+    },
+  };
+}
+
+async function applyWaDmNameFallbacks(
+  services: Services,
+  chatRef: { id: string; externalId: string; canonicalId?: string | null; name?: string | null },
+  instanceId: string,
+  candidates: string[],
+  ctx: { fromMe: boolean; pushName?: string; effectiveName?: string; remembered: string | null },
+  owner: ReturnType<typeof createOwnerLoader>,
+): Promise<void> {
+  const needs = () =>
+    !chatRef.name ||
+    isRawJidName(chatRef.name) ||
+    (owner.loaded() && isOwnerDmName(chatRef.name, owner.value(), chatRef.externalId, chatRef.canonicalId));
+  if (needs() && !ctx.fromMe) {
+    const fb = (ctx.remembered ? null : lookupRememberedContactName(instanceId, candidates)) ?? nonRawJid(ctx.pushName);
+    if (fb && fb !== ctx.effectiveName) await applyChatName(services, chatRef, false, instanceId, 'dm', fb, owner.get);
+  }
+  if (needs()) {
+    const known = await resolveKnownDmContactName(services, instanceId, chatRef, owner.get);
+    if (known) await applyChatName(services, chatRef, false, instanceId, 'dm', known, owner.get);
+  }
+}
+
 /**
  * Post-process a chat after findOrCreate: populate canonicalId, persist LID mappings,
  * and fix stale names (raw JIDs or owner profileName).
@@ -607,6 +643,7 @@ async function postProcessChat(
   chatCreated: boolean,
   chatExternalId: string,
   chatType: ChatType,
+  channel: ChannelType,
   pushName: string | undefined,
   instanceId: string,
   rawPayload: Record<string, unknown> | undefined,
@@ -623,50 +660,37 @@ async function postProcessChat(
 
   await persistLidMappings(services, chat, chatExternalId, instanceId, rawPayload, trustedTenantId);
 
-  // Update chat name if missing, stale, or changed (e.g. Discord thread/channel renames)
-  // For outbound DMs: also resolve from rawPayload (recipientName, verifiedBizName)
-  // Note: we process both new and existing chats — new chats may have been created
-  // without a name if effectiveName was not available at findOrCreate time.
   const chatRef = { ...chat, externalId: chat.externalId ?? chatExternalId };
   const fromMe = isFromMe || isOutboundRawPayload(rawPayload);
   const chatNameLocal = chatName ?? (rawPayload?.chatName as string | undefined);
-  const effectiveNameLocal = resolveEffectiveChatName({
-    chatType,
-    isFromMe: fromMe,
-    chatName: chatNameLocal,
-    pushName,
-    rawPayload,
-  });
-  if (effectiveNameLocal) {
-    await applyChatName(services, chatRef, chatCreated, instanceId, chatType, effectiveNameLocal);
+  const isWaDm = chatType === 'dm' && (channel === 'whatsapp-baileys' || channel === 'whatsapp-business');
+  const candidates = isWaDm
+    ? [...new Set([chatRef.canonicalId, chatRef.externalId].filter((id): id is string => !!id))]
+    : [];
+  const owner = createOwnerLoader(services, instanceId);
+
+  const canPreferRemembered = isWaDm && !fromMe && !nonRawJid(chatNameLocal);
+  const remembered =
+    canPreferRemembered && (!chat.name || isRawJidName(chat.name) || chatCreated)
+      ? lookupRememberedContactName(instanceId, candidates)
+      : null;
+  const effectiveName =
+    remembered ??
+    resolveEffectiveChatName({ chatType, isFromMe: fromMe, chatName: chatNameLocal, pushName, rawPayload });
+  if (effectiveName) {
+    await applyChatName(services, chatRef, chatCreated, instanceId, chatType, effectiveName, owner.get);
     chat.name = chatRef.name;
   }
-
-  if (chatType !== 'dm') return;
-
-  // On inbound DM, if chatName was rejected (e.g. equaled the owner's profileName),
-  // fall back to the contact's pushName when it is valid.
-  const needsName =
-    !chat.name || isRawJidName(chat.name) || (await isOwnProfileName(services, instanceId, chat.name, chatRef));
-  if (needsName && !fromMe) {
-    const safePushName = nonRawJid(pushName);
-    if (safePushName && safePushName !== effectiveNameLocal) {
-      await applyChatName(services, chatRef, false, instanceId, chatType, safePushName);
-      chat.name = chatRef.name;
-    }
-  }
-
-  // If the DM still has no valid contact name (e.g. raw-JID chat that just gained canonicalId,
-  // or outbound message without recipientName), resolve from known contact names for either identity.
-  const stillNeedsName =
-    !chat.name || isRawJidName(chat.name) || (await isOwnProfileName(services, instanceId, chat.name, chatRef));
-  if (stillNeedsName) {
-    const knownContactName = await resolveKnownDmContactName(services, instanceId, chatRef);
-    if (knownContactName) {
-      await applyChatName(services, chatRef, false, instanceId, chatType, knownContactName);
-      chat.name = chatRef.name;
-    }
-  }
+  if (!isWaDm) return;
+  await applyWaDmNameFallbacks(
+    services,
+    chatRef,
+    instanceId,
+    candidates,
+    { fromMe, pushName, effectiveName, remembered },
+    owner,
+  );
+  chat.name = chatRef.name;
 }
 
 /**
@@ -677,11 +701,12 @@ async function resolveKnownDmContactName(
   services: Services,
   instanceId: string,
   chat: { id: string; externalId: string; canonicalId?: string | null },
+  getOwner: () => Promise<InstanceOwner | null>,
 ): Promise<string | null> {
   const candidates = [...new Set([chat.canonicalId, chat.externalId].filter((id): id is string => !!id))];
   if (candidates.length === 0) return null;
 
-  const owner = await loadInstanceOwnerFromServices(services, instanceId);
+  const owner = await getOwner();
   const selfChat =
     isSelfChat(chat.externalId, owner?.ownerIdentifier) ||
     (!!chat.canonicalId && isSelfChat(chat.canonicalId, owner?.ownerIdentifier));
@@ -725,6 +750,7 @@ export async function applyChatName(
   instanceId: string,
   chatType: ChatType,
   name: string,
+  getOwner?: () => Promise<InstanceOwner | null>,
 ): Promise<void> {
   if (chatType === 'dm' && isRawJidName(name)) {
     if (chatCreated && chat.name === name) {
@@ -734,7 +760,7 @@ export async function applyChatName(
     return;
   }
   const writesName = chatCreated || shouldUpdateChatName(chat.name, name);
-  if (writesName && chatType === 'dm' && (await isOwnProfileName(services, instanceId, name, chat))) {
+  if (writesName && chatType === 'dm' && (await isOwnProfileName(services, instanceId, name, chat, getOwner))) {
     if (chatCreated && chat.name === name) {
       await services.chats.update(chat.id, { name: null });
       chat.name = null;
@@ -747,10 +773,7 @@ export async function applyChatName(
   }
 }
 
-async function loadInstanceOwnerFromServices(
-  services: Services,
-  instanceId: string,
-): Promise<{ profileName: string | null; ownerIdentifier: string | null } | null> {
+async function loadInstanceOwnerFromServices(services: Services, instanceId: string): Promise<InstanceOwner | null> {
   try {
     if (!services.instances?.getById) return null;
     const instance = await services.instances.getById(instanceId);
@@ -773,8 +796,9 @@ async function isOwnProfileName(
   instanceId: string,
   name: string,
   chat?: { externalId?: string; canonicalId?: string | null },
+  getOwner?: () => Promise<InstanceOwner | null>,
 ): Promise<boolean> {
-  const owner = await loadInstanceOwnerFromServices(services, instanceId);
+  const owner = getOwner ? await getOwner() : await loadInstanceOwnerFromServices(services, instanceId);
   return isOwnerDmName(name, owner, chat?.externalId, chat?.canonicalId);
 }
 
@@ -894,7 +918,7 @@ function maybeUpdateRecency(
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
 
   const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
-  const isFromMe = isOutboundRawPayload(rawPayload);
+  const isFromMe = rawPayload?.isFromMe === true;
   // Both writes are unawaited and outlive the handler transaction, so each opens
   // its own worker scope rather than inheriting one that is about to commit.
   runTenantWorkDb(services.db, trustedTenantId, () =>
@@ -1142,7 +1166,7 @@ async function handleMessageReceived(
 
   // Step 1: Find or create chat
   const chatType = inferChatType(payload.chatId, rawPayload?.isGroup as boolean | undefined);
-  const isFromMe = isOutboundRawPayload(rawPayload);
+  const isFromMe = rawPayload?.isFromMe === true;
 
   // Resolve the chat name based on direction and chat type.
   // For outbound DMs, we look at rawPayload fields (recipientName, verifiedBizName)
@@ -1173,6 +1197,7 @@ async function handleMessageReceived(
     chatCreated,
     chatExternalId,
     chatType,
+    channel,
     pushName,
     metadata.instanceId,
     rawPayload,
@@ -1226,7 +1251,7 @@ async function handleMessageReceived(
     senderDisplayName,
     senderPersonId: personId,
     senderPlatformIdentityId: platformIdentityId,
-    isFromMe,
+    isFromMe: rawPayload?.isFromMe === true,
     hasMedia: !!(payload.content.mediaUrl || payload.content.mimeType),
     mediaMimeType: truncate(payload.content.mimeType, 100),
     mediaUrl: payload.content.mediaUrl,

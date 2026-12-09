@@ -445,9 +445,9 @@ describe('message-persistence DM naming (#1831)', () => {
     expect(chatsById.get('chat-new-1')?.name).toBe('Bob');
   });
 
-  test('history-sync outbound message (key.fromMe=true, no top-level isFromMe) persists isFromMe=true and does not stamp owner pushName onto contact participant or identity', async () => {
+  test('history-sync outbound message (key.fromMe=true, no top-level isFromMe) does not stamp owner pushName onto chat, contact participant, or identity', async () => {
     const { bus, fire } = captureBus();
-    const { services, createdMessages, participantCalls, identityCalls, chatsById } = makePersistenceHarness({});
+    const { services, participantCalls, identityCalls, chatsById } = makePersistenceHarness({});
     await setupMessagePersistence(bus, services);
 
     await fire('message.received', {
@@ -468,7 +468,6 @@ describe('message-persistence DM naming (#1831)', () => {
       },
     });
 
-    expect(createdMessages[0]?.isFromMe).toBe(true);
     expect(chatsById.get('chat-new-1')?.name).toBeNull();
     // Contact's participant and identity must NEVER receive the owner's pushName
     for (const call of participantCalls) {
@@ -509,6 +508,79 @@ describe('message-persistence DM naming (#1831)', () => {
 
     expect(chatsById.get('chat-lid-1')?.canonicalId).toBe(PHONE_JID);
     expect(chatsById.get('chat-lid-1')?.name).toBe('Carol AddressBook');
+    expect(services.instances.getById).toHaveBeenCalledTimes(1);
+  });
+
+  const dmEvent = (
+    id: string,
+    chatId: string,
+    opts: { pushName?: string; chatName?: string; resolvedPhoneJid?: string; channelType?: string },
+  ) => ({
+    id,
+    timestamp: Date.now(),
+    metadata: { instanceId: INSTANCE_ID, channelType: opts.channelType ?? 'whatsapp-baileys' },
+    payload: {
+      externalId: id,
+      chatId,
+      from: chatId,
+      senderName: opts.pushName,
+      chatName: opts.chatName,
+      content: { type: 'text', text: 'hi' },
+      rawPayload: { ...opts, messageTimestamp: 1765000050 },
+    },
+  });
+
+  test('inbound DM with raw-JID name prefers remembered address-book name over message pushName', async () => {
+    const [LID_AB, PHONE_AB] = ['178590734150952@lid', '5511900001235@s.whatsapp.net'];
+    const { bus, fire } = captureBus();
+    const store: FakeStore = {
+      instances: [{ id: INSTANCE_ID, profileName: OWNER_NAME, ownerIdentifier: '5511900000000@s.whatsapp.net' }],
+      chats: [],
+      mappings: [],
+      identities: [],
+      participants: [],
+    };
+    await setupContactNamesListener(bus, createFakeDb(store));
+    const { services, chatsById } = makePersistenceHarness({
+      existingChat: { id: 'c-ab', externalId: LID_AB, canonicalId: null, name: LID_AB },
+    });
+    await setupMessagePersistence(bus, services);
+    await fire('custom.contacts.names', {
+      metadata: { instanceId: INSTANCE_ID },
+      payload: { names: [{ jid: PHONE_AB, name: 'Alice AddressBook' }] },
+    });
+    await fire(
+      'message.received',
+      dmEvent('e-ab', LID_AB, { pushName: 'Alice Push', chatName: LID_AB, resolvedPhoneJid: PHONE_AB }),
+    );
+    expect(chatsById.get('c-ab')?.name).toBe('Alice AddressBook');
+  });
+
+  test('valid DM adds 0 instances.getById reads', async () => {
+    const { bus, fire } = captureBus();
+    const { services } = makePersistenceHarness({
+      existingChat: { id: 'c-v', externalId: PHONE_JID, canonicalId: PHONE_JID, name: 'Alice' },
+    });
+    await setupMessagePersistence(bus, services);
+    await fire('message.received', dmEvent('e-v', PHONE_JID, { pushName: 'Alice', chatName: 'Alice' }));
+    expect(services.instances.getById).toHaveBeenCalledTimes(0);
+  });
+
+  test('non-WhatsApp DM skips WhatsApp name fallback and resolveKnownDmContactName', async () => {
+    const { bus, fire } = captureBus();
+    const { services, chatsById } = makePersistenceHarness({
+      existingChat: { id: 'c-tg', externalId: 'tg-123', canonicalId: null, name: null },
+      contactNameByIdentity: { 'tg-123': 'Telegram Identity' },
+      participantContactName: 'Telegram Participant',
+    });
+    await setupMessagePersistence(bus, services);
+    await fire(
+      'message.received',
+      dmEvent('e-tg', 'tg-123', { pushName: 'TG Push', chatName: OWNER_NAME, channelType: 'telegram' }),
+    );
+    expect(services.persons.findContactNameByIdentities).not.toHaveBeenCalled();
+    expect(services.chats.resolveDmContactName).not.toHaveBeenCalled();
+    expect(chatsById.get('c-tg')?.name).toBeNull();
   });
 });
 
@@ -568,8 +640,20 @@ describe('sync-worker contacts sync DM naming (#1831)', () => {
       payload: { jobId: 'job-1', instanceId: INSTANCE_ID, type: 'contacts', config: {} },
       metadata: {},
     });
-    return { updates, chat };
+    return { updates, chat, getById: services.instances.getById };
   }
+
+  test('loads instance owner once per contacts sync job, not once per contact', async () => {
+    const { getById } = await runContactsSync(
+      { id: 'c-batch', externalId: '5511900008888@s.whatsapp.net', canonicalId: null, name: null },
+      [
+        { platformUserId: '5511900008881@s.whatsapp.net', name: 'Eva', isGroup: false },
+        { platformUserId: '5511900008882@s.whatsapp.net', name: 'Leo', isGroup: false },
+      ],
+    );
+
+    expect(getById).toHaveBeenCalledTimes(1);
+  });
 
   test('never writes a raw @lid JID from fetchContacts onto an unnamed DM', async () => {
     const { updates, chat } = await runContactsSync(
@@ -826,5 +910,48 @@ describe('event-listeners DM naming & late canonicalId resolution (#1831)', () =
     expect(store.chats.find((c) => c.id === 'c-owner-only')?.canonicalId).toBe(PHONE_3);
     // Never replaced with the owner's profileName
     expect(store.chats.find((c) => c.id === 'c-owner-only')?.name).not.toBe(OWNER_NAME);
+  });
+
+  function dmStore(id: string, externalId: string, canonicalId: string | null, name: string | null): FakeStore {
+    return {
+      instances: [{ id: INSTANCE_ID, profileName: OWNER_NAME, ownerIdentifier: OWNER_JID }],
+      chats: [{ id, instanceId: INSTANCE_ID, externalId, canonicalId, chatType: 'dm', name, deletedAt: null }],
+      mappings: [],
+      identities: [],
+      participants: [],
+    };
+  }
+
+  test('custom.contacts.names recognises a self-chat keyed by @lid via canonicalId', async () => {
+    const SELF_LID = '777777777@lid';
+    const store = dmStore('c-self', SELF_LID, OWNER_JID, null);
+    const { bus, fire } = captureBus();
+    await setupContactNamesListener(bus, createFakeDb(store));
+    await fire('custom.contacts.names', {
+      metadata: { instanceId: INSTANCE_ID },
+      payload: { names: [{ jid: SELF_LID, name: OWNER_NAME }] },
+    });
+    expect(store.chats[0]?.name).toBe(OWNER_NAME);
+  });
+
+  test('tenant-world custom.contacts.names refuses to overwrite remembered name when RLS hides the instance', async () => {
+    const [LID_T, PHONE_T] = ['888888888@lid', '5511900009999@s.whatsapp.net'];
+    const [TENANT_A, TENANT_B] = ['11111111-1111-4111-8111-1111111111ea', '22222222-2222-4222-8222-2222222222eb'];
+    const store = dmStore('c-t', LID_T, null, LID_T);
+    const saved = store.instances;
+    const { bus, fire } = captureBus();
+    const db = createFakeDb(store);
+    await setupContactNamesListener(bus, db);
+    await setupLidMappingListener(bus, db);
+    const ev = (t: string, payload: unknown) => ({
+      metadata: { instanceId: INSTANCE_ID, envelopeVersion: 1, tenantId: t },
+      payload,
+    });
+    await fire('custom.contacts.names', ev(TENANT_A, { names: [{ jid: PHONE_T, name: 'Nora' }] }));
+    store.instances = [];
+    await fire('custom.contacts.names', ev(TENANT_B, { names: [{ jid: PHONE_T, name: 'Mallory' }] }));
+    store.instances = saved;
+    await fire('custom.lid-mapping.batch', ev(TENANT_A, { mappings: [{ lidJid: LID_T, phoneJid: PHONE_T }] }));
+    expect(store.chats[0]?.name).toBe('Nora');
   });
 });

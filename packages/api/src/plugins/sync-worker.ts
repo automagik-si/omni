@@ -252,7 +252,7 @@ export async function setupSyncWorker(
               // which G2 classifies `unowned` (tenant_id stays NULL until the G6
               // backfill), so there is no registered sync-worker site here to
               // ratchet. Left byte-identical.
-              await processContactsSync(jobId, instanceId, channelType, config, services, channelRegistry, event);
+              await processContactsSync(jobId, instance, config, services, channelRegistry, event);
               break;
             case 'groups':
               await processGroupsSync(jobId, instanceId, channelType, config, services, channelRegistry, event);
@@ -758,6 +758,7 @@ async function updateDmChatName(
   jid: string,
   name: string,
   envelope: SyncEnvelope,
+  owner: { profileName?: string | null; ownerIdentifier?: string | null } | null,
 ): Promise<void> {
   if (!name || isRawJidName(name)) return;
   try {
@@ -766,10 +767,9 @@ async function updateDmChatName(
       // Use smart lookup to handle LID/phone JID resolution
       const chat = await services.chats.findByExternalIdSmart(instanceId, jid);
       if (!chat) return;
-      const instance = await services.instances.getById(instanceId).catch(() => null);
-      if (isOwnerDmName(name, instance, chat.externalId, chat.canonicalId)) return;
+      if (isOwnerDmName(name, owner, chat.externalId, chat.canonicalId)) return;
       const hasStaleJidName = isRawJidName(chat.name);
-      const hasOwnName = isOwnerDmName(chat.name, instance, chat.externalId, chat.canonicalId);
+      const hasOwnName = isOwnerDmName(chat.name, owner, chat.externalId, chat.canonicalId);
       if (!chat.name || hasStaleJidName || hasOwnName) {
         await services.chats.update(chat.id, { name });
       }
@@ -784,13 +784,13 @@ async function updateDmChatName(
  */
 async function processContactsSync(
   jobId: string,
-  instanceId: string,
-  channelType: ChannelType,
+  instance: { id: string; channel: ChannelType; profileName?: string | null; ownerIdentifier?: string | null },
   config: SyncJobConfig,
   services: Services,
   channelRegistry: ChannelRegistry,
   envelope: SyncEnvelope,
 ): Promise<void> {
+  const { id: instanceId, channel: channelType } = instance;
   const plugin = channelRegistry.get(channelType);
   if (!plugin) {
     throw new Error(`No plugin found for channel type: ${channelType}`);
@@ -893,7 +893,7 @@ async function processContactsSync(
 
         // Update DM chat name if missing or stale
         if (c.name && !c.isGroup) {
-          await updateDmChatName(services, instanceId, c.platformUserId, c.name, envelope);
+          await updateDmChatName(services, instanceId, c.platformUserId, c.name, envelope, instance);
         }
       } catch (error) {
         log.warn('Failed to store synced contact', {

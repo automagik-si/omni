@@ -461,12 +461,13 @@ async function updateChatName(
   // In tenant world, a missing instance row means RLS hid another tenant's instance —
   // never cache or write a forged cross-tenant contact name.
   if (isTenantWorld && !owner) return false;
-  if (isOwnerDmName(safeName, owner, jid)) return false;
+
+  const chat = await findChatForContactName(db, instanceId, jid);
+  if (isOwnerDmName(safeName, owner, chat?.externalId ?? jid, chat?.canonicalId)) return false;
 
   // Remember valid address-book names even if the chat or LID mapping hasn't landed yet
   rememberContactName(instanceId, jid, safeName);
 
-  const chat = await findChatForContactName(db, instanceId, jid);
   if (!chat) return false;
 
   if (!isValidDmChatName(safeName, owner, chat.externalId, chat.canonicalId)) return false;

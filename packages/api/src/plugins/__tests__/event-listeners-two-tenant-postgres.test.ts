@@ -349,12 +349,6 @@ postgresDescribe('two-tenant event-listeners containment (real PostgreSQL)', () 
   });
 
   test('late canonicalId backfill replaces raw @lid DM name using tenant-scoped contact name, without cross-tenant cache bleed', async () => {
-    // A forged B-envelope aiming at A's instance must not poison A's remembered contact names.
-    await fire(
-      'custom.contacts.names',
-      eventWith(TENANT_B, { names: [{ jid: PHONE_FOR_RAW_LID, name: 'Mallory' }] }, { instanceId: INSTANCE_A }),
-    );
-
     // Raw JIDs and A's owner profileName ('A', set in instance.connected above) are ignored.
     await fire(
       'custom.contacts.names',
@@ -371,6 +365,12 @@ postgresDescribe('two-tenant event-listeners containment (real PostgreSQL)', () 
       ),
     );
     expect((await chatForTenant(TENANT_A, CHAT_LID_RAW_NAME_A))[0]?.name).toBe(LID_RAW_NAME);
+
+    // A forged B-envelope arriving AFTER A's names must not overwrite A's remembered name.
+    await fire(
+      'custom.contacts.names',
+      eventWith(TENANT_B, { names: [{ jid: PHONE_FOR_RAW_LID, name: 'Mallory' }] }, { instanceId: INSTANCE_A }),
+    );
 
     // When the LID mapping arrives later, canonicalId is backfilled and the raw JID name becomes 'Nora'.
     await fire(
