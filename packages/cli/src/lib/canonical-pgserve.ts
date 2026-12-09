@@ -404,8 +404,13 @@ export async function resolveCanonicalPgservePreference(
 
   if (isReinstall) {
     const existing = readServerConfig();
-    if (existing.useCanonicalPgserve !== true && !isLegacyEmbeddedDatabaseUrl(existing.databaseUrl, existing)) {
-      cfg.databaseUrl = existing.databaseUrl.trim();
+    const savedUrl = existing.databaseUrl?.trim() ?? '';
+    const keepExplicit = existing.databaseUrlExplicit === true && savedUrl.length > 0;
+    if (
+      existing.useCanonicalPgserve !== true &&
+      (keepExplicit || !isLegacyEmbeddedDatabaseUrl(existing.databaseUrl, existing))
+    ) {
+      cfg.databaseUrl = savedUrl;
       output.raw('  Preserving configured external PostgreSQL URL from previous install');
       output.raw('');
       return { ok: true, useCanonicalPgserve: false };

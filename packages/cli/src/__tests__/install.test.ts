@@ -706,7 +706,33 @@ describe('runInstall — fail-closed database prerequisite (#1844) and health ve
     const saved = loadServerConfig();
     expect(saved.useCanonicalPgserve).toBe(true);
     expect(saved.databaseUrl).toBe(canonicalUrl);
+    expect(saved.databaseUrlExplicit).toBe(false);
     expect(allOutput()).toContain('is installed');
+  });
+
+  test('#1883: plain reinstall preserves an explicit --database-url even when it matches a legacy URL', async () => {
+    const localUrl = 'postgresql://postgres:postgres@localhost:5432/omni';
+    await invokeRunInstall({ databaseUrl: localUrl }, makeDeps({ setupCanonicalPgserve: async () => null }));
+    expect(process.exitCode).toBe(0);
+
+    let setupCalled = false;
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        detectReinstall: async () => ({ isReinstall: true, hasConfig: true, hasPm2Process: false, hasDataDir: false }),
+        setupCanonicalPgserve: async () => {
+          setupCalled = true;
+          return 'postgresql://postgres:postgres@localhost:8432/omni';
+        },
+      }),
+    );
+
+    expect(setupCalled).toBe(false);
+    expect(process.exitCode).toBe(0);
+    const saved = loadServerConfig();
+    expect(saved.databaseUrl).toBe(localUrl);
+    expect(saved.useCanonicalPgserve).toBe(false);
+    expect(saved.databaseUrlExplicit).toBe(true);
   });
 
   test('#1845: failed API health check exits non-zero, lists omni-api, and prints incomplete handoff', async () => {

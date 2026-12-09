@@ -31,6 +31,8 @@ export interface ServerConfig {
    * embedded mode continues. Operators migrate via `omni doctor --fix`.
    */
   useCanonicalPgserve?: boolean;
+  /** True when `databaseUrl` was explicitly supplied via `omni install --database-url`. */
+  databaseUrlExplicit?: boolean;
   /**
    * Bind address of the CLI-managed nats-server (`-a`), used by `omni start`,
    * `omni install` and the `--systemd` unit. Absent on older configs → the

@@ -226,8 +226,9 @@ async function startServices(
   return { mode: 'pm2', apiStarted: true, failedComponents };
 }
 
-function writeConfigFile(cfg: ResolvedConfig, useCanonicalPgserve: boolean): void {
+function writeConfigFile(cfg: ResolvedConfig, useCanonicalPgserve: boolean, explicitDatabaseUrl: boolean): void {
   const existing = loadLocalRuntimeConfig();
+  const isExplicit = !useCanonicalPgserve && (explicitDatabaseUrl || existing.server?.databaseUrlExplicit === true);
   saveLocalRuntimeConfig({
     ...existing,
     apiUrl: `http://localhost:${cfg.port}`,
@@ -239,6 +240,7 @@ function writeConfigFile(cfg: ResolvedConfig, useCanonicalPgserve: boolean): voi
     databaseUrl: cfg.databaseUrl,
     dataDir: cfg.dataDir,
     useCanonicalPgserve,
+    databaseUrlExplicit: isExplicit,
   });
 }
 
@@ -364,7 +366,7 @@ export async function runInstall(options: InstallOptions, deps: InstallDeps = {}
   await (deps.ensureNats ?? ensureNats)();
   const startResult = await startServices(cfg, forceCleanup, forceSystemd, pgRes.useCanonicalPgserve, deps);
 
-  writeConfigFile(cfg, pgRes.useCanonicalPgserve);
+  writeConfigFile(cfg, pgRes.useCanonicalPgserve, explicitDatabaseUrl);
   output.success(`Config written to ${getConfigPath()}`);
 
   const failedComponents = startResult.mode === 'pm2' ? [...startResult.failedComponents] : [];
