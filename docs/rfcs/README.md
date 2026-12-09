@@ -66,6 +66,7 @@ one more fails, and the list only shrinks.
 | [RFC-0005](0005-omni-plugin-revamp.md) | Omni plugin revamp | Draft | Accurate CLI skill surface | #1461 (follow-up) | [DESIGN](../../.genie/brainstorms/omni-plugin-revamp/DESIGN.md), [WISH](../../.genie/wishes/omni-plugin-revamp/WISH.md) |
 | [RFC-0006](0006-full-multitenancy.md) | Full multitenancy | Draft | Bounded tenant administration and isolation | #908 (delivery) | [Purpose/design](../../.genie/wishes/omni-full-multitenancy/PURPOSE_SPEC.md), [WISH](../../.genie/wishes/omni-full-multitenancy/WISH.md) |
 | [RFC-0007](0007-saas-platform-auth.md) | SaaS platform auth | Draft | Platform-session login | — | [WISH](../../.genie/wishes/saas-platform-auth/WISH.md) (direct plan) |
+| [RFC-0008](0008-automagik-id-pairing.md) | Automagik ID pairing | Draft | Pair an install by code and use models without copying a key | #1911 | Open for team brainstorm |
 
 ## Earlier records
 
