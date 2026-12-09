@@ -1,6 +1,6 @@
 {
   "name": "@omni/db",
-  "version": "2.261209.6",
+  "version": "2.261209.7",
   "type": "module",
   "exports": {
     ".": {
