@@ -45,6 +45,7 @@ const HARNESS_CAPABILITIES: ChannelCapabilities = {
   canSendText: true,
   canSendMedia: true,
   canSendButtons: true,
+  textSendRendersButtons: true,
   canSendSelectMenu: true,
   canReplyToMessage: true,
   supportedMediaTypes: [{ mimeType: '*/*' }],
