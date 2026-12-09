@@ -1,6 +1,6 @@
 {
   "name": "@omni/channel-sdk",
-  "version": "2.261209.19",
+  "version": "2.261209.20",
   "type": "module",
   "exports": {
     ".": {
