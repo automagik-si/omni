@@ -860,8 +860,23 @@ async function linkJournalRow(db: Database, eventId: string, link: JournalLink):
     .where(eq(omniEvents.id, eventId));
 }
 
+const WHATSAPP_PHONE_JID_SUFFIX = '@s.whatsapp.net';
+
 /**
- * Find or create the chat for an inbound message.
+ * Extract a phone JID from `message.sent`'s `to` field when `chatExternalId` is
+ * a WhatsApp LID, so outbound sends can probe for an existing phone-keyed chat
+ * via `resolveOrCreateChat` instead of creating a duplicate `@lid` chat.
+ */
+function extractSentResolvedPhoneJid(chatExternalId: string, to: string | undefined): string | undefined {
+  if (!chatExternalId.endsWith('@lid')) return undefined;
+  const normalizedTo = truncate(to, 255);
+  if (!normalizedTo || !normalizedTo.endsWith(WHATSAPP_PHONE_JID_SUFFIX)) return undefined;
+  if (normalizedTo.slice(0, -WHATSAPP_PHONE_JID_SUFFIX.length).trim().length === 0) return undefined;
+  return normalizedTo;
+}
+
+/**
+ * Find or create the chat for an inbound or outbound message.
  *
  * For LID-canonical messages (@lid chatExternalId with resolvedPhoneJid in rawPayload):
  * probes for a pre-existing phone chat BEFORE calling findOrCreate. Without this,
@@ -1438,11 +1453,32 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
 
           // The chat + message writes are one work item: one worker transaction.
           const { chat, message, created } = await runConsumerInTenantContext(services.db, event, async () => {
-            // Find or create chat
-            const { chat } = await services.chats.findOrCreate(sentInstanceId, chatExternalId, {
-              chatType: inferChatType(payload.chatId),
-              channel: (metadata.channelType ?? 'whatsapp') as ChannelType,
-            });
+            const chatType = inferChatType(payload.chatId);
+            const channel = (metadata.channelType ?? 'whatsapp') as ChannelType;
+            const sentResolvedPhoneJid = extractSentResolvedPhoneJid(chatExternalId, payload.to);
+            const existingLidChat = sentResolvedPhoneJid
+              ? await services.chats.getByExternalId(sentInstanceId, chatExternalId)
+              : null;
+
+            // Keep an existing @lid chat; otherwise reuse a phone-keyed chat when sending to a @lid with a phone `to`
+            const { chat } = existingLidChat
+              ? { chat: existingLidChat }
+              : sentResolvedPhoneJid
+                ? await resolveOrCreateChat(
+                    services,
+                    sentInstanceId,
+                    chatExternalId,
+                    chatType,
+                    channel,
+                    undefined,
+                    undefined,
+                    { resolvedPhoneJid: sentResolvedPhoneJid },
+                    sentTenantId,
+                  )
+                : await services.chats.findOrCreate(sentInstanceId, chatExternalId, {
+                    chatType,
+                    channel,
+                  });
 
             const sentContent = buildSentMessageContentFields(payload);
 
