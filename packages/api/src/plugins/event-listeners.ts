@@ -5,21 +5,122 @@
  * Updates database state and provides debug logging.
  */
 
-import { type EventBus, createLogger } from '@omni/core';
+import { type EventBus, classifyEnvelope, createLogger } from '@omni/core';
 import type { Database } from '@omni/db';
 import { chatIdMappings, chats, instances } from '@omni/db';
 import { and, eq, isNull } from 'drizzle-orm';
 import { sentryEnabled } from '../lib/sentry-scrub';
 import { AgentReplayService } from '../services/agent-replay';
+import { ChatService } from '../services/chats';
+import { isOwnerDmName, isRawJidName, isSelfChat, isValidDmChatName } from '../services/message-context';
+import { PersonService } from '../services/persons';
 import { runDetachedFromTenantScope, scopedHandle } from '../tenancy/tenant-scope';
 import { runConsumerInTenantContext, trustedEnvelopeTenant } from '../tenancy/worker-tenant-context';
-import { sanitizeText } from '../utils/utf8';
+import { truncate } from '../utils/utf8';
 import { emitConnectionGauge } from './connection-gauge';
 import { clearQrCode } from './qr-store';
 
 const instanceLog = createLogger('instance');
 const messageLog = createLogger('message');
 const lidLog = createLogger('lid-mapping');
+
+const MAX_REMEMBERED_CONTACTS_PER_INSTANCE = 5000;
+/**
+ * Bounded per-instance cache of contact names announced via `custom.contacts.names`.
+ * Preserves address-book names that arrive before a LID↔phone mapping or chat row exists
+ * so late `canonicalId` resolution can replace a raw-JID chat name immediately.
+ */
+const rememberedContactNames = new Map<string, Map<string, string>>();
+
+function rememberContactName(instanceId: string, jid: string, name: string): void {
+  const safeName = truncate(name.trim(), 255)?.trim();
+  if (!safeName || isRawJidName(safeName)) return;
+  let perInstance = rememberedContactNames.get(instanceId);
+  if (!perInstance) {
+    perInstance = new Map();
+    rememberedContactNames.set(instanceId, perInstance);
+  }
+  if (!perInstance.has(jid) && perInstance.size >= MAX_REMEMBERED_CONTACTS_PER_INSTANCE) {
+    const oldestKey = perInstance.keys().next().value;
+    if (oldestKey !== undefined) perInstance.delete(oldestKey);
+  }
+  perInstance.set(jid, safeName);
+}
+
+/**
+ * Look up a remembered contact name (from `custom.contacts.names`) for any candidate JID,
+ * in caller priority order (e.g. `[phoneJid, lidJid]`), skipping raw JIDs and excluded names.
+ */
+export function lookupRememberedContactName(
+  instanceId: string,
+  candidateJids: string[],
+  excludeName?: string | null,
+): string | null {
+  const perInstance = rememberedContactNames.get(instanceId);
+  if (!perInstance) return null;
+  for (const jid of candidateJids) {
+    if (!jid) continue;
+    const name = perInstance.get(jid);
+    if (!name || isRawJidName(name)) continue;
+    if (excludeName && name === excludeName) continue;
+    return name;
+  }
+  return null;
+}
+
+type InstanceOwnerRow = { profileName: string | null; ownerIdentifier: string | null };
+
+async function loadInstanceOwner(db: Database, instanceId: string): Promise<InstanceOwnerRow | null> {
+  const [row] = await db
+    .select({ profileName: instances.profileName, ownerIdentifier: instances.ownerIdentifier })
+    .from(instances)
+    .where(eq(instances.id, instanceId))
+    .limit(1);
+  return row ?? null;
+}
+
+function isDmChatType(chatType: string | null | undefined): boolean {
+  return chatType === 'dm' || chatType === 'direct';
+}
+
+function shouldReplaceDmName(
+  currentName: string | null | undefined,
+  owner: InstanceOwnerRow | null,
+  externalId: string,
+  canonicalId: string | null | undefined,
+): boolean {
+  if (!currentName) return true;
+  if (isRawJidName(currentName)) return true;
+  return isOwnerDmName(currentName, owner, externalId, canonicalId);
+}
+
+async function resolveNameForCanonicalizedDm(
+  db: Database,
+  instanceId: string,
+  chat: { id: string; externalId: string; canonicalId: string | null },
+  phoneJid: string,
+  owner: InstanceOwnerRow | null,
+): Promise<string | null> {
+  const selfChat = isSelfChat(chat.externalId, owner?.ownerIdentifier) || isSelfChat(phoneJid, owner?.ownerIdentifier);
+  const excludeOwnerName = selfChat ? null : (owner?.profileName ?? null);
+  const candidates = [phoneJid, chat.externalId];
+
+  // 1. Address-book name remembered from custom.contacts.names
+  const remembered = lookupRememberedContactName(instanceId, candidates, excludeOwnerName);
+  if (isValidDmChatName(remembered, owner, chat.externalId, phoneJid)) return remembered;
+
+  // 2. Synced identity name from platform_identities (address-book / contact sync, else push name)
+  const fromIdentity = await new PersonService(db, null).findContactNameByIdentities(instanceId, candidates, {
+    excludeName: excludeOwnerName,
+  });
+  if (isValidDmChatName(fromIdentity, owner, chat.externalId, phoneJid)) return fromIdentity;
+
+  // 3. Sibling chat name or non-owner participant displayName (contact push name)
+  const fromChat = await new ChatService(db, null).resolveDmContactName(instanceId, chat.id, candidates, owner);
+  if (isValidDmChatName(fromChat, owner, chat.externalId, phoneJid)) return fromChat;
+
+  return null;
+}
 
 /**
  * Set up event listener for connection events
@@ -193,6 +294,39 @@ export async function setupMessageListener(eventBus: EventBus): Promise<void> {
   }
 }
 
+async function backfillCanonicalChatAndName(
+  db: Database,
+  instanceId: string,
+  lidJid: string,
+  phoneJid: string,
+): Promise<void> {
+  const handle = scopedHandle(db);
+  const updatedChats = await handle
+    .update(chats)
+    .set({ canonicalId: phoneJid, updatedAt: new Date() })
+    .where(and(eq(chats.instanceId, instanceId), eq(chats.externalId, lidJid), isNull(chats.canonicalId)))
+    .returning({
+      id: chats.id,
+      externalId: chats.externalId,
+      canonicalId: chats.canonicalId,
+      chatType: chats.chatType,
+      name: chats.name,
+    });
+
+  if (updatedChats.length === 0) return;
+
+  const owner = await loadInstanceOwner(handle, instanceId);
+  for (const chat of updatedChats) {
+    if (!isDmChatType(chat.chatType)) continue;
+    if (!shouldReplaceDmName(chat.name, owner, chat.externalId, phoneJid)) continue;
+
+    const resolved = await resolveNameForCanonicalizedDm(db, instanceId, chat, phoneJid, owner);
+    const safeName = truncate(resolved?.trim(), 255)?.trim();
+    if (!safeName || !isValidDmChatName(safeName, owner, chat.externalId, phoneJid)) continue;
+    await handle.update(chats).set({ name: safeName, updatedAt: new Date() }).where(eq(chats.id, chat.id));
+  }
+}
+
 /**
  * Set up event listener for custom.lid-mapping.batch events
  * Persists LID→phone JID mappings discovered during contacts sync to chatIdMappings table
@@ -230,12 +364,9 @@ export async function setupLidMappingListener(eventBus: EventBus, db?: Database)
           // chat may already own this canonical id, and that uniqueness race
           // must not roll back the durable LID mapping above.
           try {
-            await runConsumerInTenantContext(db, event, async () => {
-              await scopedHandle(db)
-                .update(chats)
-                .set({ canonicalId: phoneJid, updatedAt: new Date() })
-                .where(and(eq(chats.instanceId, instanceId), eq(chats.externalId, lidJid), isNull(chats.canonicalId)));
-            });
+            await runConsumerInTenantContext(db, event, () =>
+              backfillCanonicalChatAndName(db, instanceId, lidJid, phoneJid),
+            );
           } catch (error) {
             lidLog.debug('Canonical chat backfill skipped', {
               instanceId,
@@ -259,36 +390,88 @@ export async function setupLidMappingListener(eventBus: EventBus, db?: Database)
 
 const contactsLog = createLogger('contacts-sync');
 
-/** Update a single chat name if it's missing or stale */
-async function updateChatName(db: Database, instanceId: string, jid: string, name: string): Promise<boolean> {
+/** Find the DM chat row for a JID via externalId, canonicalId, or chatIdMappings. */
+async function findChatForContactName(
+  db: Database,
+  instanceId: string,
+  jid: string,
+): Promise<{ id: string; externalId: string; canonicalId: string | null; name: string | null } | undefined> {
   // Primary: exact externalId match
-  let [chat] = await db
-    .select({ id: chats.id, name: chats.name })
+  const [byExternal] = await db
+    .select({ id: chats.id, externalId: chats.externalId, canonicalId: chats.canonicalId, name: chats.name })
     .from(chats)
     .where(and(eq(chats.instanceId, instanceId), eq(chats.externalId, jid)))
     .limit(1);
+  if (byExternal) return byExternal;
 
-  // Secondary: if jid is a phone JID, check if a LID chat maps to it
-  if (!chat && jid.endsWith('@s.whatsapp.net')) {
+  // Secondary: direct canonicalId match (e.g. an @lid chat whose canonicalId is this phone JID)
+  const [byCanonical] = await db
+    .select({ id: chats.id, externalId: chats.externalId, canonicalId: chats.canonicalId, name: chats.name })
+    .from(chats)
+    .where(and(eq(chats.instanceId, instanceId), eq(chats.canonicalId, jid)))
+    .limit(1);
+  if (byCanonical) return byCanonical;
+
+  // Tertiary: LID↔phone mapping lookup
+  if (jid.endsWith('@s.whatsapp.net')) {
     const [mapping] = await db
       .select({ lidId: chatIdMappings.lidId })
       .from(chatIdMappings)
       .where(and(eq(chatIdMappings.instanceId, instanceId), eq(chatIdMappings.phoneId, jid)))
       .limit(1);
     if (mapping) {
-      [chat] = await db
-        .select({ id: chats.id, name: chats.name })
+      const [byLid] = await db
+        .select({ id: chats.id, externalId: chats.externalId, canonicalId: chats.canonicalId, name: chats.name })
         .from(chats)
         .where(and(eq(chats.instanceId, instanceId), eq(chats.externalId, mapping.lidId)))
         .limit(1);
+      if (byLid) return byLid;
+    }
+  } else if (jid.endsWith('@lid')) {
+    const [mapping] = await db
+      .select({ phoneId: chatIdMappings.phoneId })
+      .from(chatIdMappings)
+      .where(and(eq(chatIdMappings.instanceId, instanceId), eq(chatIdMappings.lidId, jid)))
+      .limit(1);
+    if (mapping) {
+      const [byPhone] = await db
+        .select({ id: chats.id, externalId: chats.externalId, canonicalId: chats.canonicalId, name: chats.name })
+        .from(chats)
+        .where(and(eq(chats.instanceId, instanceId), eq(chats.externalId, mapping.phoneId)))
+        .limit(1);
+      if (byPhone) return byPhone;
     }
   }
 
+  return undefined;
+}
+
+/** Update a single chat name if it's missing, a raw JID, or the owner's own name */
+async function updateChatName(
+  db: Database,
+  instanceId: string,
+  jid: string,
+  name: string,
+  isTenantWorld: boolean,
+): Promise<boolean> {
+  const safeName = truncate(name.trim(), 255)?.trim();
+  if (!safeName || isRawJidName(safeName)) return false;
+
+  const owner = await loadInstanceOwner(db, instanceId);
+  // In tenant world, a missing instance row means RLS hid another tenant's instance —
+  // never cache or write a forged cross-tenant contact name.
+  if (isTenantWorld && !owner) return false;
+
+  const chat = await findChatForContactName(db, instanceId, jid);
+  if (isOwnerDmName(safeName, owner, chat?.externalId ?? jid, chat?.canonicalId)) return false;
+
+  // Remember valid address-book names even if the chat or LID mapping hasn't landed yet
+  rememberContactName(instanceId, jid, safeName);
+
   if (!chat) return false;
 
-  const hasStaleJidName = chat.name?.endsWith('@s.whatsapp.net') || chat.name?.endsWith('@lid');
-  if (!chat.name || hasStaleJidName) {
-    const safeName = sanitizeText(name) ?? name;
+  if (!isValidDmChatName(safeName, owner, chat.externalId, chat.canonicalId)) return false;
+  if (shouldReplaceDmName(chat.name, owner, chat.externalId, chat.canonicalId)) {
     await db.update(chats).set({ name: safeName, updatedAt: new Date() }).where(eq(chats.id, chat.id));
     return true;
   }
@@ -307,6 +490,7 @@ export async function setupContactNamesListener(eventBus: EventBus, db?: Databas
       const instanceId = event.metadata.instanceId;
       const names = (event.payload as { names: { jid: string; name: string }[] }).names;
       if (!instanceId || !names?.length) return;
+      const isTenantWorld = classifyEnvelope(event.metadata).world === 'tenant';
 
       let updated = 0;
       for (const { jid, name } of names) {
@@ -315,7 +499,9 @@ export async function setupContactNamesListener(eventBus: EventBus, db?: Databas
           // `updateChatName` receives the scope's handle, so its reads and its
           // write all run inside the same short tenant transaction.
           if (
-            await runConsumerInTenantContext(db, event, () => updateChatName(scopedHandle(db), instanceId, jid, name))
+            await runConsumerInTenantContext(db, event, () =>
+              updateChatName(scopedHandle(db), instanceId, jid, name, isTenantWorld),
+            )
           )
             updated++;
         } catch {

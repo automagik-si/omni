@@ -15,11 +15,12 @@ import {
   persons,
   platformIdentities,
 } from '@omni/db';
-import { and, desc, eq, isNotNull, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { canonicalizeHandle } from '../utils/canonical-handle';
+import { extractPhoneFromJid, isRawJidName } from './message-context';
 
 /**
  * Cursor for `listIdentitiesByInstance` (the `platform_identities` source of
@@ -1130,4 +1131,67 @@ export class PersonService {
   async getIdentitiesForAgent(agentId: string): Promise<PlatformIdentity[]> {
     return this.db.select().from(platformIdentities).where(eq(platformIdentities.agentId, agentId));
   }
+
+  /**
+   * Look up the first valid (non-raw-JID, non-excluded) contact display name stored
+   * in `platform_identities.platform_username` for any of the candidate user IDs
+   * on an instance (checking full JIDs and bare numeric handle variants in order).
+   */
+  async findContactNameByIdentities(
+    instanceId: string,
+    candidateIds: string[],
+    options?: { excludeName?: string | null },
+  ): Promise<string | null> {
+    const expanded = expandCandidateIdentityIds(candidateIds);
+    if (expanded.length === 0) return null;
+
+    const rows = await this.db
+      .select({
+        platformUserId: platformIdentities.platformUserId,
+        platformUsername: platformIdentities.platformUsername,
+      })
+      .from(platformIdentities)
+      .where(
+        and(
+          eq(platformIdentities.instanceId, instanceId),
+          inArray(platformIdentities.platformUserId, expanded),
+          isNotNull(platformIdentities.platformUsername),
+        ),
+      );
+
+    return pickFirstValidIdentityName(rows, expanded, options?.excludeName);
+  }
+}
+
+function expandCandidateIdentityIds(candidateIds: string[]): string[] {
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidateIds) {
+    if (!raw) continue;
+    for (const variant of [raw, extractPhoneFromJid(raw)]) {
+      if (variant && !seen.has(variant)) {
+        seen.add(variant);
+        expanded.push(variant);
+      }
+    }
+  }
+  return expanded;
+}
+
+function pickFirstValidIdentityName(
+  rows: Array<{ platformUserId: string; platformUsername: string | null }>,
+  orderedCandidates: string[],
+  excludeName?: string | null,
+): string | null {
+  const byUserId = new Map<string, string>();
+  for (const row of rows) {
+    const name = row.platformUsername?.trim();
+    if (!name || isRawJidName(name) || (excludeName && name === excludeName)) continue;
+    if (!byUserId.has(row.platformUserId)) byUserId.set(row.platformUserId, name);
+  }
+  for (const candidate of orderedCandidates) {
+    const found = byUserId.get(candidate);
+    if (found) return found;
+  }
+  return null;
 }

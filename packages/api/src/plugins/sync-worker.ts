@@ -15,6 +15,7 @@ import type { Database, JobStatus, SyncJobConfig, SyncJobProgress, SyncJobType }
 import { omniGroups } from '@omni/db';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Services } from '../services';
+import { isOwnerDmName, isRawJidName } from '../services/message-context';
 import { InflightRevocationError, createInflightRevocationMonitor } from '../tenancy/inflight-revocation';
 import { isTenantWorkAdmissible } from '../tenancy/periodic-tenant-work';
 import { scopedHandle } from '../tenancy/tenant-scope';
@@ -251,7 +252,7 @@ export async function setupSyncWorker(
               // which G2 classifies `unowned` (tenant_id stays NULL until the G6
               // backfill), so there is no registered sync-worker site here to
               // ratchet. Left byte-identical.
-              await processContactsSync(jobId, instanceId, channelType, config, services, channelRegistry, event);
+              await processContactsSync(jobId, instance, config, services, channelRegistry, event);
               break;
             case 'groups':
               await processGroupsSync(jobId, instanceId, channelType, config, services, channelRegistry, event);
@@ -750,22 +751,26 @@ function mapContentType(
   }
 }
 
-/** Update a DM chat's name if it's missing or stale */
+/** Update a DM chat's name if it's missing, stale JID, or the owner's own profile name */
 async function updateDmChatName(
   services: Services,
   instanceId: string,
   jid: string,
   name: string,
   envelope: SyncEnvelope,
+  owner: { profileName?: string | null; ownerIdentifier?: string | null } | null,
 ): Promise<void> {
+  if (!name || isRawJidName(name)) return;
   try {
     // Lookup + conditional rename are one work item, in the envelope's world.
     await inSyncWorkerScope(envelope, async () => {
       // Use smart lookup to handle LID/phone JID resolution
       const chat = await services.chats.findByExternalIdSmart(instanceId, jid);
       if (!chat) return;
-      const hasStaleJidName = chat.name?.endsWith('@s.whatsapp.net') || chat.name?.endsWith('@lid');
-      if (!chat.name || hasStaleJidName) {
+      if (isOwnerDmName(name, owner, chat.externalId, chat.canonicalId)) return;
+      const hasStaleJidName = isRawJidName(chat.name);
+      const hasOwnName = isOwnerDmName(chat.name, owner, chat.externalId, chat.canonicalId);
+      if (!chat.name || hasStaleJidName || hasOwnName) {
         await services.chats.update(chat.id, { name });
       }
     });
@@ -779,13 +784,13 @@ async function updateDmChatName(
  */
 async function processContactsSync(
   jobId: string,
-  instanceId: string,
-  channelType: ChannelType,
+  instance: { id: string; channel: ChannelType; profileName?: string | null; ownerIdentifier?: string | null },
   config: SyncJobConfig,
   services: Services,
   channelRegistry: ChannelRegistry,
   envelope: SyncEnvelope,
 ): Promise<void> {
+  const { id: instanceId, channel: channelType } = instance;
   const plugin = channelRegistry.get(channelType);
   if (!plugin) {
     throw new Error(`No plugin found for channel type: ${channelType}`);
@@ -888,7 +893,7 @@ async function processContactsSync(
 
         // Update DM chat name if missing or stale
         if (c.name && !c.isGroup) {
-          await updateDmChatName(services, instanceId, c.platformUserId, c.name, envelope);
+          await updateDmChatName(services, instanceId, c.platformUserId, c.name, envelope, instance);
         }
       } catch (error) {
         log.warn('Failed to store synced contact', {

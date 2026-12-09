@@ -25,7 +25,7 @@ import { and, asc, desc, eq, gt, ilike, inArray, isNull, or, sql } from 'drizzle
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { sanitizeText } from '../utils/utf8';
-import { extractPhoneFromJid, isSelfChat } from './message-context';
+import { extractPhoneFromJid, isRawJidName, isSelfChat, isValidDmChatName } from './message-context';
 
 const log = createLogger('chats');
 
@@ -361,8 +361,7 @@ export class ChatService {
   private async enrichDmNames(items: Chat[], instanceOwners?: InstanceOwnerLookup): Promise<void> {
     const needsName = items.filter((c) => {
       if (c.chatType !== 'dm') return false;
-      if (!c.name) return true;
-      return c.name.endsWith('@lid') || c.name.endsWith('@s.whatsapp.net') || c.name.endsWith('@g.us');
+      return !c.name || isRawJidName(c.name);
     });
     if (needsName.length === 0) return;
 
@@ -382,12 +381,17 @@ export class ChatService {
     const ownerOf = new Map(owners.map((o) => [o.id, o]));
     const chatById = new Map(needsName.map((c) => [c.id, c]));
 
-    // Pick first non-null displayName per chat that is not the owner's
+    // Pick first non-null, non-raw-JID displayName per chat that is not the owner's
     const nameMap = new Map<string, string>();
     for (const p of participants) {
       const chat = chatById.get(p.chatId);
       const owner = chat?.instanceId ? ownerOf.get(chat.instanceId) : undefined;
-      if (p.displayName && !nameMap.has(p.chatId) && !(chat && owner && isOwnerParticipant(chat, p, owner))) {
+      if (
+        p.displayName &&
+        !isRawJidName(p.displayName) &&
+        !nameMap.has(p.chatId) &&
+        !(chat && owner && isOwnerParticipant(chat, p, owner))
+      ) {
         nameMap.set(p.chatId, p.displayName);
       }
     }
@@ -398,6 +402,68 @@ export class ChatService {
         chat.name = participantName;
       }
     }
+  }
+
+  /**
+   * Resolve a valid (non-raw-JID, non-owner) contact name for a DM chat from:
+   * 1. A sibling chat sharing one of `candidateExternalIds` (e.g. a phone-keyed chat
+   *    for the same contact when naming an `@lid` chat), or
+   * 2. Non-owner `chat_participants.displayName` on this chat (or its sibling chat).
+   */
+  async resolveDmContactName(
+    instanceId: string,
+    chatId: string,
+    candidateExternalIds: string[],
+    owner?: { profileName: string | null; ownerIdentifier: string | null } | null,
+  ): Promise<string | null> {
+    const uniqueIds = [...new Set(candidateExternalIds.filter(Boolean))];
+    const siblingChatIds: string[] = [];
+
+    if (uniqueIds.length > 0) {
+      const siblingChats = await this.db
+        .select({
+          id: chats.id,
+          externalId: chats.externalId,
+          canonicalId: chats.canonicalId,
+          name: chats.name,
+        })
+        .from(chats)
+        .where(and(eq(chats.instanceId, instanceId), inArray(chats.externalId, uniqueIds), isNull(chats.deletedAt)));
+
+      for (const candidateId of uniqueIds) {
+        const sibling = siblingChats.find((row) => row.externalId === candidateId && row.id !== chatId);
+        if (!sibling) continue;
+        siblingChatIds.push(sibling.id);
+        if (isValidDmChatName(sibling.name, owner, sibling.externalId, sibling.canonicalId)) {
+          return sibling.name.trim();
+        }
+      }
+    }
+
+    const participantChatIds = [chatId, ...siblingChatIds];
+    const participants = await this.db
+      .select({
+        chatId: chatParticipants.chatId,
+        platformUserId: chatParticipants.platformUserId,
+        displayName: chatParticipants.displayName,
+      })
+      .from(chatParticipants)
+      .where(
+        and(inArray(chatParticipants.chatId, participantChatIds), sql`${chatParticipants.displayName} IS NOT NULL`),
+      )
+      .orderBy(asc(chatParticipants.chatId));
+
+    const primaryExternalId = uniqueIds[0] ?? '';
+    for (const p of participants) {
+      const name = p.displayName?.trim();
+      if (!name || isRawJidName(name)) continue;
+      if (owner && isOwnerParticipant({ externalId: primaryExternalId }, p, owner)) continue;
+      if (isValidDmChatName(name, owner, uniqueIds[0], uniqueIds[1])) {
+        return name;
+      }
+    }
+
+    return null;
   }
 
   /**

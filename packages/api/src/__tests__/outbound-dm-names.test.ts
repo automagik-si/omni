@@ -158,6 +158,63 @@ describe('resolveEffectiveChatName', () => {
     expect(result).toBe('Bob');
   });
 
+  // --- Raw JID filtering (#1831) ---
+
+  test('inbound DM ignores raw @lid chatName and falls back to pushName', () => {
+    const result = resolveEffectiveChatName({
+      chatType: 'dm',
+      isFromMe: false,
+      chatName: '178590734150951@lid',
+      pushName: 'Alice',
+      rawPayload: undefined,
+    });
+    expect(result).toBe('Alice');
+  });
+
+  test('inbound DM ignores raw @s.whatsapp.net chatName and falls back to pushName', () => {
+    const result = resolveEffectiveChatName({
+      chatType: 'dm',
+      isFromMe: false,
+      chatName: '5511900006521@s.whatsapp.net',
+      pushName: 'Alice',
+      rawPayload: undefined,
+    });
+    expect(result).toBe('Alice');
+  });
+
+  test('inbound DM returns undefined when chatName is a raw @lid and pushName is absent', () => {
+    const result = resolveEffectiveChatName({
+      chatType: 'dm',
+      isFromMe: false,
+      chatName: '178590734150951@lid',
+      pushName: undefined,
+      rawPayload: undefined,
+    });
+    expect(result).toBeUndefined();
+  });
+
+  test('outbound DM ignores raw @lid chatName and falls back to recipientName', () => {
+    const result = resolveEffectiveChatName({
+      chatType: 'dm',
+      isFromMe: true,
+      chatName: '178590734150951@lid',
+      pushName: undefined,
+      rawPayload: { recipientName: 'Bob Contact' },
+    });
+    expect(result).toBe('Bob Contact');
+  });
+
+  test('outbound DM returns undefined when chatName is a raw @lid and no other name is present', () => {
+    const result = resolveEffectiveChatName({
+      chatType: 'dm',
+      isFromMe: true,
+      chatName: '178590734150951@lid',
+      pushName: undefined,
+      rawPayload: undefined,
+    });
+    expect(result).toBeUndefined();
+  });
+
   // --- Group chats (no regression) ---
 
   test('group chat uses chatName', () => {
@@ -244,5 +301,35 @@ describe('applyChatName — a DM is never named after the account itself', () =>
     await applyChatName(services, chat, false, 'inst-1', 'dm', 'Bob');
 
     expect(update).toHaveBeenCalledWith('c3', { name: 'Bob' });
+  });
+
+  test('existing DM: a raw @lid JID never overwrites a real contact name', async () => {
+    const { services, update } = makeServices();
+    const chat = { id: 'c4', name: 'Bob' as string | null };
+
+    await applyChatName(services, chat, false, 'inst-1', 'dm', '178590734150951@lid');
+
+    expect(update).not.toHaveBeenCalled();
+    expect(chat.name).toBe('Bob');
+  });
+
+  test('unnamed DM: a raw @s.whatsapp.net JID is never written', async () => {
+    const { services, update } = makeServices();
+    const chat = { id: 'c5', name: null as string | null };
+
+    await applyChatName(services, chat, false, 'inst-1', 'dm', '5511900006521@s.whatsapp.net');
+
+    expect(update).not.toHaveBeenCalled();
+    expect(chat.name).toBeNull();
+  });
+
+  test('DM just created with a raw @lid JID is cleared', async () => {
+    const { services, update } = makeServices();
+    const chat = { id: 'c6', name: '178590734150951@lid' as string | null };
+
+    await applyChatName(services, chat, true, 'inst-1', 'dm', '178590734150951@lid');
+
+    expect(update).toHaveBeenCalledWith('c6', { name: null });
+    expect(chat.name).toBeNull();
   });
 });

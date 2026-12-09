@@ -17,7 +17,7 @@ import { clearAgentSession } from '../../plugins/session-cleaner';
 import { optionalDateParam } from '../../schemas/date-query';
 import type { Services } from '../../services';
 import { type InstanceOwner, withIsGroup } from '../../services/chats';
-import { isSelfChat } from '../../services/message-context';
+import { isRawJidName, isSelfChat } from '../../services/message-context';
 import { decodeChatMessagesCursor } from '../../services/messages';
 import type { AppVariables } from '../../types';
 
@@ -1043,10 +1043,10 @@ chatsRoutes.post('/sync-names', zValidator('json', syncNamesSchema), async (c) =
   // The account's own profile name. A DM never takes it: it would be the owner's pushName.
   const ownName = instance.profileName;
 
-  // Build a map of JID → contact name (DMs only)
+  // Build a map of JID → contact name (DMs only), skipping raw JIDs and the owner's own name
   const contactNames = new Map<string, string>();
   for (const contact of contacts) {
-    if (!contact.isGroup && contact.name && contact.name !== ownName) {
+    if (!contact.isGroup && contact.name && !isRawJidName(contact.name) && contact.name !== ownName) {
       contactNames.set(contact.platformUserId, contact.name);
     }
   }
@@ -1057,7 +1057,7 @@ chatsRoutes.post('/sync-names', zValidator('json', syncNamesSchema), async (c) =
   let updated = 0;
   let cleared = 0;
   for (const chat of storedChats) {
-    const hasStaleJidName = chat.name?.endsWith('@s.whatsapp.net') || chat.name?.endsWith('@lid');
+    const hasStaleJidName = isRawJidName(chat.name);
     const selfChat =
       isSelfChat(chat.externalId, instance.ownerIdentifier) ||
       (!!chat.canonicalId && isSelfChat(chat.canonicalId, instance.ownerIdentifier));
