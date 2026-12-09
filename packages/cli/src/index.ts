@@ -464,7 +464,7 @@ const COMMANDS: CommandDef[] = [
     helpDescription: 'Update CLI to latest version',
   },
   {
-    create: () => refuseOnNativeWindows(createStartCommand()),
+    create: createStartCommand,
     category: 'core',
     helpGroup: 'System',
     helpDescription: 'Start Omni services (API + NATS)',
@@ -482,7 +482,7 @@ const COMMANDS: CommandDef[] = [
     helpDescription: 'Restart Omni services',
   },
   {
-    create: () => refuseOnNativeWindows(createInstallCommand()),
+    create: createInstallCommand,
     category: 'standard',
     helpGroup: 'System',
     helpDescription: 'Bootstrap Omni server (non-interactive, reinstall-safe)',
@@ -583,6 +583,8 @@ const showAll = hasAllFlag();
 
 for (const def of COMMANDS) {
   const cmd = def.create();
+  // install and start launch the local server, which has no native Windows build (#1846).
+  if (cmd.name() === 'install' || cmd.name() === 'start') refuseOnNativeWindows(cmd);
 
   // Hide ALL commands from default help - we show our own grouped list
   // Unless --all is specified, then show the standard Commander list
