@@ -10,8 +10,14 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import type { ProviderOriginIdentity, ProviderRequest, WebhookPayload } from '../types';
-import { WebhookAgentClient, webhookProviderConfig } from '../webhook-provider';
+import type {
+  AgentTrigger,
+  ProviderOriginIdentity,
+  ProviderRequest,
+  TriggerMediaEntry,
+  WebhookPayload,
+} from '../types';
+import { WebhookAgentClient, WebhookAgentProvider, webhookProviderConfig } from '../webhook-provider';
 
 const WEBHOOK_URL = 'https://hook.example/agent';
 const WAMID = 'wamid.HBgMNTUxMTk5OTk5OTk5FQIAEhgg';
@@ -158,5 +164,79 @@ describe('WebhookAgentClient — inbound message identity (#1408)', () => {
     expect(payload.executionContext).toBeUndefined();
     // ...but the event identity is still the inbound message's.
     expect(payload.event.id).toBe('evt-inbound-1');
+  });
+});
+
+function triggerContext(content: { text?: string; emoji?: string; media?: TriggerMediaEntry[] }): AgentTrigger {
+  return {
+    traceId: 'trc-media-1',
+    type: 'dm',
+    event: {
+      id: 'evt-media-1',
+      type: 'message.received',
+      timestamp: 1700000000000,
+      payload: {},
+      metadata: { correlationId: 'corr-1' },
+    },
+    source: {
+      channelType: 'whatsapp-baileys',
+      instanceId: 'inst-1',
+      chatId: 'chat-1',
+      messageId: 'msg-1',
+    },
+    sender: {
+      platformUserId: '5511999999999',
+      personId: 'person-uuid',
+      displayName: 'User',
+    },
+    content,
+    sessionId: 'session-1',
+  };
+}
+
+describe('WebhookAgentProvider — content.media (#1817)', () => {
+  test('forwards content.media when present and preserves content.text byte-identically', async () => {
+    const provider = new WebhookAgentProvider('prov-1', 'hook', config());
+    const media: TriggerMediaEntry[] = [{ type: 'image', processed: 'description' }];
+
+    await provider.trigger(triggerContext({ text: '\u{1F5BC}\uFE0F: A receipt photo', media }));
+
+    const payload = posted[0] as WebhookPayload;
+    expect(payload.content.text).toBe('\u{1F5BC}\uFE0F: A receipt photo');
+    expect(payload.content.media).toEqual(media);
+  });
+
+  test('forwards multiple media entries in order for debounced batches', async () => {
+    const provider = new WebhookAgentProvider('prov-1', 'hook', config());
+    const media: TriggerMediaEntry[] = [
+      { type: 'image', processed: 'description' },
+      { type: 'audio', processed: 'transcription' },
+    ];
+
+    await provider.trigger(triggerContext({ text: '\u{1F5BC}\uFE0F: Front of card\n\u{1F3B5}: Spoken note', media }));
+
+    const payload = posted[0] as WebhookPayload;
+    expect(payload.content.text).toBe('\u{1F5BC}\uFE0F: Front of card\n\u{1F3B5}: Spoken note');
+    expect(payload.content.media).toEqual(media);
+  });
+
+  test('omits content.media key on text-only turns', async () => {
+    const provider = new WebhookAgentProvider('prov-1', 'hook', config());
+
+    await provider.trigger(triggerContext({ text: 'hello world' }));
+
+    const payload = posted[0] as WebhookPayload;
+    expect(payload.content.text).toBe('hello world');
+    expect('media' in payload.content).toBe(false);
+  });
+
+  test('omits content.media key when media array is empty', async () => {
+    const provider = new WebhookAgentProvider('prov-1', 'hook', config());
+
+    await provider.trigger(triggerContext({ text: 'hello world', media: [] }));
+
+    const payload = posted[0] as WebhookPayload;
+    expect(payload.content.text).toBe('hello world');
+    expect('media' in payload.content).toBe(false);
   });
 });

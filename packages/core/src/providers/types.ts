@@ -7,7 +7,7 @@
 
 import type { OmniEvent } from '../events/types';
 import type { ProviderSchema } from '../types/agent';
-import type { ChannelType } from '../types/channel';
+import type { ChannelType, ContentType } from '../types/channel';
 
 /**
  * Identity of the inbound message a run answers (#1408), as far as the caller
@@ -484,6 +484,13 @@ export interface IAgentProvider {
   resetSession?(sessionKey: string, chatId?: string, instanceId?: string): Promise<void>;
 }
 
+/** Structured media entry carried on trigger and webhook payloads. */
+export interface TriggerMediaEntry {
+  type: ContentType;
+  /** What `content.text` carries for it. */
+  processed: 'transcription' | 'description' | 'extraction' | 'unavailable' | 'not_fetched';
+}
+
 /**
  * Trigger context passed to an agent provider
  */
@@ -520,6 +527,8 @@ export interface AgentTrigger {
     referencedMessageId?: string;
     /** File attachments (media with paths) */
     files?: ProviderFile[];
+    /** One entry per media message of the turn (a debounced batch can have several). */
+    media?: TriggerMediaEntry[];
   };
   /** Session ID computed from instance's session strategy */
   sessionId: string;
@@ -613,6 +622,8 @@ export interface WebhookPayload {
   content: {
     text?: string;
     emoji?: string;
+    /** One entry per media message of the turn (a debounced batch can have several). */
+    media?: TriggerMediaEntry[];
   };
   traceId: string;
   /** Headers propagated from the AgentTrigger; webhook providers also send these as HTTP headers. */

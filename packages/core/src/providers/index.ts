@@ -40,6 +40,7 @@ export type {
   AgentTrigger,
   AgentTriggerType,
   AgentTriggerResult,
+  TriggerMediaEntry,
   StreamDelta,
   WebhookProviderConfig,
   WebhookPayload,

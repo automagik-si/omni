@@ -40,7 +40,9 @@ import {
   AgnoAgentProvider,
   type BeforeAgentStartContext,
   type BeforeMessageWriteContext,
+  CONTENT_TYPES,
   ClaudeCodeAgentProvider,
+  type ContentType,
   type EventBus,
   type EventMetadata,
   type IAgentProvider,
@@ -55,6 +57,7 @@ import {
   type ReactionReceivedPayload,
   type SessionResetConfig,
   type StreamDelta,
+  type TriggerMediaEntry,
   WebhookAgentProvider,
   agentUsageFromResult,
   assertProviderAvailable,
@@ -1807,15 +1810,56 @@ function selectProcessableMedia(messages: BufferedMessage[]): BufferedMessage[] 
   return messages.filter((m) => (m.payload.content?.mediaUrl || m.payload.content?.mediaId) && m.payload.content?.type);
 }
 
-/**
- * Wait for media processing on all media messages, returning formatted text.
- */
-async function collectProcessedMedia(
+const MEDIA_CONTENT_TYPES = new Set<ContentType>(['audio', 'image', 'video', 'document', 'sticker']);
+const VALID_CONTENT_TYPES = new Set<string>(CONTENT_TYPES);
+
+type ProcessedMediaKind = Exclude<TriggerMediaEntry['processed'], 'unavailable' | 'not_fetched'>;
+
+function getProcessedKind(contentType: ContentType): ProcessedMediaKind | null {
+  switch (contentType) {
+    case 'audio':
+      return 'transcription';
+    case 'image':
+    case 'video':
+      return 'description';
+    case 'document':
+      return 'extraction';
+    default:
+      return null;
+  }
+}
+
+function inferMediaTypeFromFilename(filename: string): ContentType {
+  const match = /\.([A-Za-z0-9]{2,5})$/.exec(filename.trim());
+  const ext = match?.[1]?.toLowerCase() ?? '';
+  if (['ogg', 'opus', 'mp3', 'm4a', 'wav', 'amr'].includes(ext)) return 'audio';
+  if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) return 'image';
+  if (['mp4', '3gp', 'mov'].includes(ext)) return 'video';
+  return 'document';
+}
+
+function getUnfetchedAscFlowMediaEntry(msg: BufferedMessage): TriggerMediaEntry | null {
+  const rawPayload = msg.payload.rawPayload;
+  if (!isRecord(rawPayload) || !isRecord(rawPayload.ascFlow)) return null;
+  const ascFlow = rawPayload.ascFlow;
+  if (ascFlow.mediaResolved !== false) return null;
+
+  const stampedType = typeof ascFlow.mediaType === 'string' ? ascFlow.mediaType : undefined;
+  if (stampedType && VALID_CONTENT_TYPES.has(stampedType)) {
+    return { type: stampedType as ContentType, processed: 'not_fetched' };
+  }
+
+  const filename = typeof ascFlow.mediaFilename === 'string' ? ascFlow.mediaFilename : '';
+  return { type: inferMediaTypeFromFilename(filename), processed: 'not_fetched' };
+}
+
+async function collectProcessedMediaWithStatus(
   services: Services,
   instance: Instance,
   messages: BufferedMessage[],
-): Promise<string[]> {
-  const results: string[] = [];
+): Promise<{ texts: string[]; statuses: Map<BufferedMessage, TriggerMediaEntry['processed']> }> {
+  const texts: string[] = [];
+  const statuses = new Map<BufferedMessage, TriggerMediaEntry['processed']>();
   const mediaMessages = selectProcessableMedia(messages);
 
   for (const m of mediaMessages) {
@@ -1838,7 +1882,7 @@ async function collectProcessedMedia(
     }
 
     if (result.content) {
-      results.push(
+      texts.push(
         formatProcessedMedia(
           contentType,
           result.localPath,
@@ -1847,12 +1891,52 @@ async function collectProcessedMedia(
           instance.agentSendMediaPathTypes,
         ),
       );
+      statuses.set(m, getProcessedKind(contentType) ?? 'unavailable');
     } else {
       const icon = MEDIA_ICONS[contentType] ?? '\u{1F4CE}';
-      results.push(`${icon}: [media processing unavailable]`);
+      texts.push(`${icon}: [media processing unavailable]`);
+      statuses.set(m, 'unavailable');
     }
   }
-  return results;
+  return { texts, statuses };
+}
+
+/**
+ * Wait for media processing on all media messages, returning formatted text.
+ */
+async function collectProcessedMedia(
+  services: Services,
+  instance: Instance,
+  messages: BufferedMessage[],
+): Promise<string[]> {
+  const { texts } = await collectProcessedMediaWithStatus(services, instance, messages);
+  return texts;
+}
+
+/**
+ * Derive structured `content.media` entries for the turn in chronological message order.
+ */
+function buildTurnMediaEntries(
+  messages: BufferedMessage[],
+  processedStatuses: Map<BufferedMessage, TriggerMediaEntry['processed']>,
+): TriggerMediaEntry[] {
+  const entries: TriggerMediaEntry[] = [];
+  for (const msg of messages) {
+    const ascUnfetched = getUnfetchedAscFlowMediaEntry(msg);
+    if (ascUnfetched) {
+      entries.push(ascUnfetched);
+      continue;
+    }
+
+    const contentType = msg.payload.content?.type;
+    if (!contentType || !MEDIA_CONTENT_TYPES.has(contentType)) continue;
+
+    entries.push({
+      type: contentType,
+      processed: processedStatuses.get(msg) ?? 'unavailable',
+    });
+  }
+  return entries;
 }
 
 /**
@@ -2032,13 +2116,13 @@ async function replaceMentionsWithContactNames(
 
 /**
  * Collect message texts, wait for media processing, and resolve quoted messages.
- * Returns { messageTexts, mediaFiles } ready for the agent runner.
+ * Returns { messageTexts, mediaFiles, media } ready for the agent runner.
  */
 async function prepareAgentContent(
   services: Services,
   instance: Instance,
   messages: BufferedMessage[],
-): Promise<{ messageTexts: string[]; mediaFiles: ProviderFile[] }> {
+): Promise<{ messageTexts: string[]; mediaFiles: ProviderFile[]; media: TriggerMediaEntry[] }> {
   const chatId = messages[0]?.payload.chatId ?? '';
   const messageEntries: Array<{ text: string; messageKey: string | null }> = [];
   const messageKeyByIndex = new Map<number, string>();
@@ -2081,6 +2165,7 @@ async function prepareAgentContent(
   }
 
   const processedMediaTexts: string[] = [];
+  const processedStatuses = new Map<BufferedMessage, TriggerMediaEntry['processed']>();
   const mediaFiles = await extractMediaFiles(
     messages,
     instance.agentSendMediaPath,
@@ -2089,17 +2174,22 @@ async function prepareAgentContent(
   );
 
   if (instance.agentWaitForMedia) {
-    const processed = await collectProcessedMedia(services, instance, messages);
-    processedMediaTexts.push(...processed);
+    const processed = await collectProcessedMediaWithStatus(services, instance, messages);
+    processedMediaTexts.push(...processed.texts);
+    for (const [msg, status] of processed.statuses) {
+      processedStatuses.set(msg, status);
+    }
     // Keep mediaFiles — agent gets both processed text AND file references
   }
+
+  const media = buildTurnMediaEntries(messages, processedStatuses);
 
   await prependQuotedContext(services, instance.id, chatId, messages, messageEntries, messageKeyByIndex);
 
   const finalTexts = messageEntries.map((entry) => entry.text);
   finalTexts.push(...processedMediaTexts);
 
-  return { messageTexts: finalTexts, mediaFiles };
+  return { messageTexts: finalTexts, mediaFiles, media };
 }
 
 /**
@@ -2739,6 +2829,7 @@ function buildMessageTrigger(
   customerContext: OmniCustomerContext | undefined,
   allContextMessages: string[],
   khalSessionId?: string,
+  media?: TriggerMediaEntry[],
 ): AgentTrigger {
   const threadId = extractThreadId(messages);
   // Instance-scoped env that any provider/bridge path should see, regardless
@@ -2786,6 +2877,7 @@ function buildMessageTrigger(
       text: messageTexts.join('\n'),
       files: triggerFiles,
       referencedMessageId: messages[0]?.payload.replyToId || undefined,
+      ...(media?.length ? { media } : {}),
     },
     sessionId,
     headers: buildTriggerHeaders(khalSessionId),
@@ -2818,7 +2910,7 @@ async function dispatchViaStreamingProvider(
   const resolved = await resolveStreamingCapabilities(services, instance, channel, chatId, traceId, db);
   if (!resolved) return false;
 
-  const { messageTexts, mediaFiles } = await prepareAgentContent(services, instance, messages);
+  const { messageTexts, mediaFiles, media } = await prepareAgentContent(services, instance, messages);
   if (!messageTexts.length && !mediaFiles.length) return false;
   if (!messageTexts.length && mediaFiles.length) messageTexts.push('[Media message]');
 
@@ -2889,6 +2981,7 @@ async function dispatchViaStreamingProvider(
     customerContext,
     allContextMessages,
     explicitKhalSessionId,
+    media,
   );
 
   const chatType = determineChatType(chatId, channel, rawPl);
@@ -3426,7 +3519,7 @@ async function dispatchViaProvider(
   const provider = await getAgentProvider(services, instance, db);
   if (!provider) return false;
 
-  const { messageTexts, mediaFiles } = await prepareAgentContent(services, instance, messages);
+  const { messageTexts, mediaFiles, media } = await prepareAgentContent(services, instance, messages);
 
   if (!messageTexts.length && !mediaFiles.length) {
     log.debug('No text or media content for provider trigger, skipping');
@@ -3502,6 +3595,7 @@ async function dispatchViaProvider(
     customerContext,
     allContextMessages,
     explicitKhalSessionId,
+    media,
   );
 
   const lifecycleBase = {
