@@ -600,7 +600,10 @@ export class OutboundDeliveryError extends Error {
 
 /** Send paths verified to consume content.buttons; canSendButtons alone is not sufficient. */
 function rendersAgentOptionButtons(channel: ChannelType, canSendButtons: boolean | undefined): boolean {
-  return canSendButtons === true && ['whatsapp-business', 'telegram', 'hermes', 'asc', 'harness'].includes(channel);
+  return (
+    canSendButtons === true &&
+    ['whatsapp-business', 'telegram', 'hermes', 'asc', 'asc-flow', 'harness'].includes(channel)
+  );
 }
 
 async function sendTextMessage(

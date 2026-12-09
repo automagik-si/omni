@@ -282,8 +282,47 @@ describe('textFallbackOf', () => {
     expect(textFallbackOf('Leia a Política.', params)).toBe(`Leia a Política.\n\nVer Política: ${url}`);
   });
 
-  it('leaves the bubble alone when it already has the URL, or for any other component', () => {
+  it('leaves the bubble alone when it already has the URL, for a Flow component, or with no options', () => {
     expect(textFallbackOf(`Leia: ${url}`, params)).toBe(`Leia: ${url}`);
-    expect(textFallbackOf('Escolha:', { tipo: 2, mensagem: 'Escolha:', button: ['a'] })).toBe('Escolha:');
+    expect(
+      textFallbackOf('Escolha:', {
+        tipo: 5,
+        mensagem: 'Escolha:',
+        fluxo: { texto_botao: 'Abrir', fluxo_id: '1', payload: {} },
+      }),
+    ).toBe('Escolha:');
+    expect(textFallbackOf('Escolha:', null)).toBe('Escolha:');
+  });
+
+  it('appends latin-1-safe option lines when buildInteractive refused (params is null)', () => {
+    const longBody = 'x'.repeat(1025);
+    const result = textFallbackOf(longBody, null, [{ text: 'Sim ✅' }, { text: 'Não — voltar' }, { text: '   ' }]);
+    expect(result).toBe(`${longBody}\n\n- Sim ##2705##\n- Não - voltar`);
+    expect(nonLatin1Left(result)).toEqual([]);
+  });
+
+  it('preserves URL button lines and skips URLs already present when falling back from buttons', () => {
+    expect(textFallbackOf('Leia a Política.', null, [{ text: 'Ver Política', url }])).toBe(
+      `Leia a Política.\n\nVer Política: ${url}`,
+    );
+    expect(textFallbackOf(`Leia: ${url}`, null, [{ text: 'Ver Política', url }])).toBe(`Leia: ${url}`);
+  });
+
+  it('returns only the option lines when the bubble text is empty', () => {
+    expect(textFallbackOf('', null, [{ text: 'Sim' }, { text: 'Não' }])).toBe('- Sim\n- Não');
+  });
+
+  it('skips labels already listed in the bubble under a leading marker and appends only missing ones', () => {
+    const bubble = 'Escolha:\n1. Sim ##2705##\n2) Não\n- Talvez\n• Outro\n* Voltar\n- - Duplo';
+    const buttons = [
+      { text: 'sim ✅' },
+      { text: 'NÃO' },
+      { text: 'talvez' },
+      { text: 'OUTRO' },
+      { text: 'voltar' },
+      { text: 'Duplo' },
+      { text: 'Ajuda' },
+    ];
+    expect(textFallbackOf(bubble, null, buttons)).toBe(`${bubble}\n\n- Duplo\n- Ajuda`);
   });
 });
