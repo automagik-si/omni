@@ -30,4 +30,5 @@ export { AscFlowApiError, AscFlowErrorCode, mapHttpStatusToAscFlowError, isRetry
 export type { AscFlowErrorCodeType } from './utils/errors';
 
 // Types
-export type { AscFlowConfig, AscFlowInboundBody, AscFlowResponse } from './types';
+export { ASC_FLOW_TEXT_ENDPOINTS, DEFAULT_ASC_FLOW_TEXT_ENDPOINT } from './types';
+export type { AscFlowConfig, AscFlowInboundBody, AscFlowResponse, AscFlowTextEndpoint } from './types';

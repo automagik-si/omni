@@ -5,8 +5,10 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 
 import { parseInboundTurn } from '../handlers/webhook';
+import { ASC_FLOW_TEXT_ENDPOINTS, DEFAULT_ASC_FLOW_TEXT_ENDPOINT } from '../index';
 import { AscFlowPlugin, normalizeBaseUrl } from '../plugin';
 import { decodeAscEmoji, encodeAscEmoji } from '../utils/emoji';
+import { AscFlowApiError, AscFlowErrorCode } from '../utils/errors';
 import {
   BASE_URL,
   HANDOFF_SERVICO,
@@ -991,5 +993,247 @@ describe('one typing per beneficiary message', () => {
     // A primeira saiu, a segunda foi recusada e a terceira nem foi tentada.
     expect(of('/callbackFlowMsg').map((c) => c.body.msg_usuario)).toEqual(['um', 'dois']);
     expect(sequence()).toEqual(['/callbackFlowMsg', '/callbackFlowMsg']);
+  });
+});
+
+describe('ascFlowTextEndpoint setting', () => {
+  const send = (content: Record<string, unknown>, metadata: Record<string, unknown> = {}) =>
+    plugin.sendMessage(instanceId, { to: '42', content: content as never, metadata });
+
+  const inbound = (text: string) =>
+    plugin.handleInboundTurn(instanceId, {
+      codAtendimento: '42',
+      text,
+      phone: '5551999',
+      fromFallback: false,
+      entradaDefasada: false,
+    });
+
+  it('exports the allowed text endpoints and default from the package entrypoint', () => {
+    expect(ASC_FLOW_TEXT_ENDPOINTS).toEqual(['callbackFlowMsg', 'mensagem']);
+    expect(DEFAULT_ASC_FLOW_TEXT_ENDPOINT).toBe('callbackFlowMsg');
+  });
+
+  it('rejects an invalid ascFlowTextEndpoint on connect without calling /authuser', async () => {
+    const stub = stubPlatform();
+    restore = stub.restore;
+    plugin = new AscFlowPlugin();
+    await plugin.initialize(createContext(new MockEventBus()));
+
+    let caught: unknown;
+    try {
+      await connectPlugin(plugin, { ascFlowTextEndpoint: 'invalid-endpoint' });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(AscFlowApiError);
+    expect((caught as AscFlowApiError).channelCode).toBe(AscFlowErrorCode.INVALID_REQUEST);
+    expect(stub.calls).toHaveLength(0);
+  });
+
+  for (const { label, creds } of [
+    { label: 'absent', creds: {} },
+    { label: 'explicit callbackFlowMsg', creds: { ascFlowTextEndpoint: 'callbackFlowMsg' } },
+  ] as Array<{ label: string; creds: Record<string, unknown> }>) {
+    it(`uses /callbackFlowMsg when ascFlowTextEndpoint is ${label}`, async () => {
+      await boot({}, creds);
+      const result = await send({ type: 'text', text: 'um\n\ndois\n\ntres' });
+
+      expect(result.success).toBe(true);
+      expect(sequence()).toEqual(['/callbackFlowMsg', '/callbackFlowMsg', '/callbackFlowMsg']);
+      expect(of('/mensagem')).toHaveLength(0);
+      expect(of('/callbackFlowMsg').map((c) => c.body)).toEqual([
+        { cod_atendimento: 42, sendMsg: 1, msg_usuario: 'um', entrante: 0 },
+        { cod_atendimento: 42, sendMsg: 1, msg_usuario: 'dois', entrante: 0 },
+        { cod_atendimento: 42, sendMsg: 1, msg_usuario: 'tres', entrante: 0 },
+      ]);
+      expect(ready('42')).toMatchObject({ pronto: 1, resposta: '', hand_off: 'nao', bolhas: ['um', 'dois', 'tres'] });
+    });
+  }
+
+  it('pushes multi-bubble text via POST /mensagem when ascFlowTextEndpoint is mensagem', async () => {
+    await boot({}, { ascFlowTextEndpoint: 'mensagem' });
+    const result = await send({ type: 'text', text: 'um\n\ndois\n\ntres' });
+
+    expect(result.success).toBe(true);
+    expect(sequence()).toEqual(['/mensagem', '/mensagem', '/mensagem']);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/mensagem').map((c) => c.body)).toEqual([
+      { cod: 42, mensagem: 'um', entrante: 0, bolFlow: true },
+      { cod: 42, mensagem: 'dois', entrante: 0, bolFlow: true },
+      { cod: 42, mensagem: 'tres', entrante: 0, bolFlow: true },
+    ]);
+    expect(of('/mensagem').every((c) => c.authorization === 'Bearer jwt-token')).toBe(true);
+    expect(ready('42')).toMatchObject({ pronto: 1, resposta: '', hand_off: 'nao', bolhas: ['um', 'dois', 'tres'] });
+  });
+
+  it('applies markdown, latin-1 transliteration, and emoji encoding in mensagem mode', async () => {
+    await boot({}, { ascFlowTextEndpoint: 'mensagem' });
+    const result = await send({
+      type: 'text',
+      text: 'Olá **mundo** — tudo bem?\n\n✅ Confirmado…',
+    });
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/mensagem').map((c) => c.body)).toEqual([
+      { cod: 42, mensagem: 'Olá *mundo* - tudo bem?', entrante: 0, bolFlow: true },
+      { cod: 42, mensagem: '##2705## Confirmado...', entrante: 0, bolFlow: true },
+    ]);
+    expect(ready('42')).toMatchObject({
+      pronto: 1,
+      resposta: '',
+      bolhas: ['Olá *mundo* - tudo bem?', '##2705## Confirmado...'],
+    });
+  });
+
+  it('preserves single inbound typing and no typing between bubbles in mensagem mode', async () => {
+    await boot({}, { ascFlowTextEndpoint: 'mensagem' });
+    await inbound('oi');
+    await plugin.sendTyping(instanceId, '42', 30000);
+    await send({ type: 'text', text: 'um\n\ndois\n\ntres' });
+    await plugin.sendTyping(instanceId, '42', 0);
+
+    expect(of('/sendIndicador').map((c) => c.body)).toEqual([{ cod: 42, tipo: 1 }]);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/mensagem').map((c) => c.body.mensagem)).toEqual(['um', 'dois', 'tres']);
+  });
+
+  it('stops at the first failed bubble on a business 401 without re-authenticating in mensagem mode', async () => {
+    let pushes = 0;
+    await boot(
+      {
+        '/mensagem': () =>
+          ++pushes === 2
+            ? jsonResponse({ cod_error: 10, msg: 'Atendimento já finalizado!' }, 401)
+            : jsonResponse(OK_BODY),
+      },
+      { ascFlowTextEndpoint: 'mensagem' },
+    );
+
+    const result = await send({ type: 'text', text: 'um\n\ndois\n\ntres' });
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/authuser')).toHaveLength(0);
+    expect(sequence()).toEqual(['/mensagem', '/mensagem']);
+    expect(of('/mensagem').map((c) => c.body.mensagem)).toEqual(['um', 'dois']);
+    expect(ready('42')).toMatchObject({ pronto: 1, resposta: '', bolhas: ['um', 'dois', 'tres'] });
+  });
+
+  it('keeps the fallback resposta when the first bubble fails in mensagem mode', async () => {
+    await boot(
+      {
+        '/mensagem': () => jsonResponse({ cod_error: 10, msg: 'Atendimento já finalizado!' }, 401),
+      },
+      { ascFlowTextEndpoint: 'mensagem' },
+    );
+
+    const result = await send({ type: 'text', text: 'um\n\ndois' });
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/authuser')).toHaveLength(0);
+    expect(of('/mensagem')).toHaveLength(1);
+    expect(ready('42')).toMatchObject({ pronto: 1, resposta: 'dois', bolhas: ['um', 'dois'] });
+  });
+
+  it('re-authenticates once on an auth 401 (no cod_error) in mensagem mode', async () => {
+    let attempts = 0;
+    await boot(
+      {
+        '/mensagem': () => (++attempts === 1 ? jsonResponse({ msg: 'Unauthorized' }, 401) : jsonResponse(OK_BODY)),
+      },
+      { ascFlowTextEndpoint: 'mensagem' },
+    );
+
+    const result = await send({ type: 'text', text: 'um' });
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/authuser')).toHaveLength(1);
+    expect(of('/mensagem')).toHaveLength(2);
+    expect(ready('42')).toMatchObject({ pronto: 1, resposta: '', bolhas: ['um'] });
+  });
+
+  it('pushes service-mode handoff text via /mensagem before /transferirHumano', async () => {
+    await boot({}, { ...SERVICE, ascFlowTextEndpoint: 'mensagem' });
+    const result = await send(
+      { type: 'text', text: 'Vou te transferir.' },
+      { isHandoff: true, handoffQueue: 'VQ_AGENDAMENTO', handoffReason: 'fora do escopo' },
+    );
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(sequence()).toEqual(['/mensagem', '/transferirHumano']);
+    expect(of('/mensagem')[0]?.body).toEqual({
+      cod: 42,
+      mensagem: 'Vou te transferir.',
+      entrante: 0,
+      bolFlow: true,
+    });
+    expect(ready('42')).toMatchObject({
+      pronto: 1,
+      resposta: '',
+      hand_off: 'sim',
+      fila_vq: 'VQ_AGENDAMENTO',
+      motivo_transf_vq: 'fora do escopo',
+    });
+  });
+
+  it('pushes the runHandoff farewell via /mensagem before /transferirHumano when initial push failed', async () => {
+    let attempts = 0;
+    await boot(
+      {
+        '/mensagem': () => (++attempts === 1 ? jsonResponse({ msg: 'boom' }, 500) : jsonResponse(OK_BODY)),
+      },
+      { ...SERVICE, ascFlowTextEndpoint: 'mensagem' },
+    );
+
+    const result = await send(
+      { type: 'text', text: 'Vou te transferir.' },
+      { isHandoff: true, handoffQueue: 'VQ_AGENDAMENTO' },
+    );
+
+    expect(result.success).toBe(true);
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(sequence()).toEqual(['/mensagem', '/mensagem', '/transferirHumano']);
+    expect(of('/mensagem')[1]?.body).toEqual({
+      cod: 42,
+      mensagem: 'Vou te transferir.',
+      entrante: 0,
+      bolFlow: true,
+    });
+  });
+
+  it('pushes a bubble displaced by a parked handoff via /mensagem in mensagem mode', async () => {
+    let attempts = 0;
+    await boot(
+      {
+        '/mensagem': () => {
+          attempts++;
+          // First call is the handoff turn (succeeds). Second call is the follow-up
+          // ordinary answer's deliver() (fails so ready.resposta carries its text and
+          // triggers pushDisplacedBubble). Third call is pushDisplacedBubble (succeeds).
+          if (attempts === 2) return jsonResponse({ cod_error: 10, msg: 'refused' }, 401);
+          return jsonResponse(OK_BODY);
+        },
+      },
+      { ascFlowTextEndpoint: 'mensagem' },
+    );
+
+    await send({ type: 'text', text: 'Transferindo agora.' }, { isHandoff: true, handoffQueue: 'VQ_X' });
+    await send({ type: 'text', text: 'Mensagem complementar.' });
+    // pushDisplacedBubble is fire-and-forget; yield a microtask for fetch to record it.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(of('/callbackFlowMsg')).toHaveLength(0);
+    expect(of('/mensagem').map((c) => c.body)).toEqual([
+      { cod: 42, mensagem: 'Transferindo agora.', entrante: 0, bolFlow: true },
+      { cod: 42, mensagem: 'Mensagem complementar.', entrante: 0, bolFlow: true },
+      { cod: 42, mensagem: 'Mensagem complementar.', entrante: 0, bolFlow: true },
+    ]);
+    expect(ready('42')).toMatchObject({ hand_off: 'sim', fila_vq: 'VQ_X' });
   });
 });

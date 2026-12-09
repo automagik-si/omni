@@ -322,6 +322,7 @@ function applyAscFlowOptions(
     ascFlowHandoffMode?: string | null;
     ascFlowHandoffServico?: number | null;
     webhookVerifyToken?: string | null;
+    profileMetadata?: Record<string, unknown> | null;
   },
 ): void {
   if (instance.ascFlowBaseUrl) options.ascFlowBaseUrl = instance.ascFlowBaseUrl;
@@ -330,6 +331,12 @@ function applyAscFlowOptions(
   if (instance.ascFlowHandoffMode) options.ascFlowHandoffMode = instance.ascFlowHandoffMode;
   if (instance.ascFlowHandoffServico != null) options.ascFlowHandoffServico = instance.ascFlowHandoffServico;
   if (instance.webhookVerifyToken) options.webhookVerifyToken = instance.webhookVerifyToken;
+  // Opt-in outbound text bubble endpoint. Lives in profileMetadata (generic
+  // jsonb, no migration). Absent = default callbackFlowMsg path.
+  const textEndpoint = instance.profileMetadata?.ascFlowTextEndpoint;
+  if (textEndpoint === 'callbackFlowMsg' || textEndpoint === 'mensagem') {
+    options.ascFlowTextEndpoint = textEndpoint;
+  }
 }
 
 /**

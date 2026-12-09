@@ -4,6 +4,15 @@
 
 import type { AscFlowHandoffMode } from './utils/handoff';
 
+/** Supported outbound endpoints for pushing text bubbles. */
+export const ASC_FLOW_TEXT_ENDPOINTS = ['callbackFlowMsg', 'mensagem'] as const;
+
+/** Default outbound endpoint for pushed text bubbles (preserves existing behavior). */
+export const DEFAULT_ASC_FLOW_TEXT_ENDPOINT = 'callbackFlowMsg';
+
+/** Allowed values for the per-instance `ascFlowTextEndpoint` setting. */
+export type AscFlowTextEndpoint = (typeof ASC_FLOW_TEXT_ENDPOINTS)[number];
+
 /** Per-instance configuration resolved on `connect()`. */
 export interface AscFlowConfig {
   /** Platform base URL including the `/rest/v2` prefix. */
@@ -20,6 +29,11 @@ export interface AscFlowConfig {
   ascFlowHandoffMode: AscFlowHandoffMode;
   /** `cod_servico` handed to `/transferirHumano` — used ONLY in `service` mode. */
   ascFlowHandoffServico: number;
+  /**
+   * Endpoint used to push text bubbles (`callbackFlowMsg` by default, or
+   * opt-in `mensagem` via `POST /mensagem`).
+   */
+  ascFlowTextEndpoint: AscFlowTextEndpoint;
   /** Optional shared secret the flow's api_rest node echoes on each call. */
   webhookVerifyToken?: string;
 }
