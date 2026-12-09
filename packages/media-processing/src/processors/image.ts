@@ -52,6 +52,7 @@ export class ImageProcessor extends BaseProcessor {
   private geminiClient: GoogleGenerativeAI | null = null;
   private geminiModel: GenerativeModel | null = null;
   private openaiClient: OpenAI | null = null;
+  private openaiCompatibleClient: OpenAI | null = null;
 
   /** Gemini model for image description: config override -> centralized default */
   private get geminiModelId(): string {
@@ -61,6 +62,15 @@ export class ImageProcessor extends BaseProcessor {
   /** OpenAI vision model for the fallback lane: config override -> centralized default */
   private get openaiVisionModelId(): string {
     return this.config.openaiVisionModel ?? DEFAULT_OPENAI_VISION;
+  }
+
+  /** Whether all three opt-in OpenAI-compatible vision settings are configured. */
+  private hasOpenAICompatibleVision(): boolean {
+    return Boolean(
+      this.config.openaiCompatibleBaseUrl?.trim() &&
+        this.config.openaiCompatibleApiKey?.trim() &&
+        this.config.openaiCompatibleVisionModel?.trim(),
+    );
   }
 
   /**
@@ -86,11 +96,27 @@ export class ImageProcessor extends BaseProcessor {
     return this.openaiClient;
   }
 
+  /**
+   * Get lazy-initialized OpenAI-compatible client (admin-configured baseURL)
+   */
+  private getOpenAICompatibleClient(): OpenAI | null {
+    if (!this.openaiCompatibleClient && this.hasOpenAICompatibleVision()) {
+      this.openaiCompatibleClient = new OpenAI({
+        apiKey: this.config.openaiCompatibleApiKey?.trim(),
+        baseURL: this.config.openaiCompatibleBaseUrl?.trim().replace(/\/+$/, ''),
+      });
+      this.log.info('OpenAI-compatible vision client initialized');
+    }
+    return this.openaiCompatibleClient;
+  }
+
   async process(filePath: string, mimeType: string, options?: ProcessOptions): Promise<ProcessingResult> {
     const startTime = performance.now();
 
-    // Check if any API keys are configured
-    if (!this.config.geminiApiKey && !this.config.openaiApiKey) {
+    const hasCompatVision = this.hasOpenAICompatibleVision();
+
+    // Check if any vision API is configured
+    if (!hasCompatVision && !this.config.geminiApiKey && !this.config.openaiApiKey) {
       return this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
     }
 
@@ -100,30 +126,48 @@ export class ImageProcessor extends BaseProcessor {
     // Read file
     const imageData = readFileSync(filePath);
 
-    // Try Gemini first (cheaper and often faster)
-    let result = await this.describeWithGemini(imageData, mimeType, prompt);
+    let result: ProcessingResult | undefined;
 
-    // If Gemini fails and we have OpenAI configured, try fallback
-    if (!result.success && this.config.openaiApiKey) {
-      this.log.info('Gemini description failed, trying OpenAI fallback...');
+    // When all three OpenAI-compatible vision settings are explicitly configured, use that server first.
+    // Installs that leave them unset keep today's Gemini -> OpenAI order unchanged.
+    if (hasCompatVision) {
+      result = await this.describeWithOpenAICompatible(imageData, mimeType, prompt);
+    }
+
+    // Try Gemini (primary when OpenAI-compatible is unset; fallback otherwise)
+    if (!result?.success && this.config.geminiApiKey) {
+      if (result) {
+        this.log.info('OpenAI-compatible description failed, trying Gemini fallback...');
+      }
+      result = await this.describeWithGemini(imageData, mimeType, prompt);
+    }
+
+    // If still unsuccessful and we have OpenAI configured, try fallback
+    if (!result?.success && this.config.openaiApiKey) {
+      if (result) {
+        this.log.info('Previous vision provider failed, trying OpenAI fallback...');
+      }
       result = await this.describeWithOpenAI(imageData, mimeType, prompt);
     }
 
-    // Update processing time
-    result.processingTimeMs = Math.round(performance.now() - startTime);
+    const finalResult =
+      result ?? this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
 
-    if (result.success) {
+    // Update processing time
+    finalResult.processingTimeMs = Math.round(performance.now() - startTime);
+
+    if (finalResult.success) {
       this.log.info('Image description successful', {
-        provider: result.provider,
-        model: result.model,
-        processingTimeMs: result.processingTimeMs,
-        costCents: result.costCents,
+        provider: finalResult.provider,
+        model: finalResult.model,
+        processingTimeMs: finalResult.processingTimeMs,
+        costCents: finalResult.costCents,
       });
     } else {
-      this.log.error('Image description failed', { error: result.errorMessage });
+      this.log.error('Image description failed', { error: finalResult.errorMessage });
     }
 
-    return result;
+    return finalResult;
   }
 
   /**
@@ -215,6 +259,26 @@ export class ImageProcessor extends BaseProcessor {
   }
 
   /**
+   * Describe image using an admin-configured OpenAI-compatible server with retry + circuit breaker
+   */
+  private async describeWithOpenAICompatible(
+    imageData: Buffer,
+    mimeType: string,
+    prompt: string,
+  ): Promise<ProcessingResult> {
+    const model = this.config.openaiCompatibleVisionModel?.trim() ?? 'unknown';
+    const client = this.getOpenAICompatibleClient();
+    if (!client) {
+      return this.createFailedResult(
+        'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',
+        'openai-compatible',
+        model,
+      );
+    }
+    return this.describeWithOpenAIClient(client, 'openai-compatible', model, imageData, mimeType, prompt);
+  }
+
+  /**
    * Describe image using OpenAI Vision API (fallback) with retry + circuit breaker
    */
   private async describeWithOpenAI(imageData: Buffer, mimeType: string, prompt: string): Promise<ProcessingResult> {
@@ -226,18 +290,28 @@ export class ImageProcessor extends BaseProcessor {
         this.openaiVisionModelId,
       );
     }
+    return this.describeWithOpenAIClient(client, 'openai', this.openaiVisionModelId, imageData, mimeType, prompt);
+  }
 
+  private async describeWithOpenAIClient(
+    client: OpenAI,
+    provider: 'openai' | 'openai-compatible',
+    model: string,
+    imageData: Buffer,
+    mimeType: string,
+    prompt: string,
+  ): Promise<ProcessingResult> {
     const timeouts = getMediaTimeouts();
 
     try {
       const { text, inputTokens, outputTokens } = await this.executeWithResilience(
-        'openai',
+        provider,
         async () => {
           const base64Data = imageData.toString('base64');
           const dataUrl = `data:${mimeType};base64,${base64Data}`;
 
           const response = await client.chat.completions.create({
-            model: this.openaiVisionModelId,
+            model,
             messages: [
               {
                 role: 'user',
@@ -265,18 +339,21 @@ export class ImageProcessor extends BaseProcessor {
         { timeoutMs: timeouts.imageTimeoutMs },
       );
 
-      const costCents = calculateCost('openai_vision', this.openaiVisionModelId, {
-        inputTokens,
-        outputTokens,
-      });
+      const costCents =
+        provider === 'openai'
+          ? calculateCost('openai_vision', model, {
+              inputTokens,
+              outputTokens,
+            })
+          : 0;
 
       return {
         success: true,
         content: text.trim(),
         contentFormat: 'text',
         processingType: 'description',
-        provider: 'openai',
-        model: this.openaiVisionModelId,
+        provider,
+        model,
         processingTimeMs: 0,
         inputTokens,
         outputTokens,
@@ -284,8 +361,10 @@ export class ImageProcessor extends BaseProcessor {
       };
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error);
-      this.log.error('OpenAI description error', { error: errorMsg });
-      return this.createFailedResult(errorMsg, 'openai', this.openaiVisionModelId);
+      this.log.error(`${provider === 'openai' ? 'OpenAI' : 'OpenAI-compatible'} description error`, {
+        error: errorMsg,
+      });
+      return this.createFailedResult(errorMsg, provider, model);
     }
   }
 

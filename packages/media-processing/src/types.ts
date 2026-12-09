@@ -44,7 +44,7 @@ export interface ProcessorConfig {
   groqApiKey?: string;
   /** OpenAI API key (fallback for audio, vision) */
   openaiApiKey?: string;
-  /** Preferred audio provider (openai, gemini, groq) */
+  /** Preferred audio provider (openai, gemini, groq, openai-compatible) */
   audioProvider?: string;
   /** Preferred OpenAI-chat audio model (used by the 'openai' provider; never sent to Gemini) */
   audioModel?: string;
@@ -60,6 +60,14 @@ export interface ProcessorConfig {
   geminiVisionModel?: string;
   /** Preferred OpenAI vision model for the image-description fallback (falls back to OPENAI_VISION_MODEL) */
   openaiVisionModel?: string;
+  /** Base URL of an OpenAI-compatible media server (admin-set) */
+  openaiCompatibleBaseUrl?: string;
+  /** API key for the OpenAI-compatible media server */
+  openaiCompatibleApiKey?: string;
+  /** Audio transcription model name for the OpenAI-compatible STT provider */
+  openaiCompatibleSttModel?: string;
+  /** Vision model name for OpenAI-compatible image description */
+  openaiCompatibleVisionModel?: string;
   /** Default language for transcription (default: 'pt') */
   defaultLanguage?: string;
   /** Maximum file size in MB (default: 25) */

@@ -76,6 +76,7 @@ const SKIP_FILES = new Set(['packages/core/src/egress/broker.ts', 'packages/core
 const EGRESS_SCAN_ROOTS = [
   'packages/core/src',
   'packages/api/src',
+  'packages/media-processing/src',
   'packages/channel-discord/src',
   'packages/channel-slack/src',
   'packages/channel-telegram/src',
@@ -375,6 +376,15 @@ export const REGISTERED_EGRESS: readonly RegisteredEgress[] = [
     justification:
       'Vendor base URL from the platform-admin `deepseek.anthropic_url` setting/env, not a per-tenant value; a ' +
       'tenant cannot influence the destination.',
+  },
+  {
+    file: 'packages/media-processing/src/processors/audio.ts',
+    class: 'platform-vendor',
+    sites: 4,
+    justification:
+      'Audio transcription endpoints: fixed OpenAI and Gemini vendor constants plus the platform-admin ' +
+      '`openai_compatible.base_url` setting/env for OpenAI-compatible STT. Admin-configured, not per-tenant ' +
+      'input; a tenant cannot influence the destination.',
   },
   {
     file: 'packages/api/src/providers/gemini/videogen.ts',

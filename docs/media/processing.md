@@ -106,6 +106,20 @@ await omni.settings.setMany({
 });
 ```
 
+### OpenAI-Compatible Media Server
+
+Set `stt.provider` to `openai-compatible` (alongside `openai`, `groq`, or `gemini`) to route inbound audio transcription to any OpenAI-compatible server — for example, a local transcription server or an internal gateway. Image description uses the same server when its vision model setting is also configured. When these settings are left unset, Omni's default provider selection and fallback order remain unchanged.
+
+| Setting key | Environment fallback | Type | Purpose |
+|-------------|----------------------|------|---------|
+| `stt.provider` | `STT_PROVIDER` | string | STT provider (`openai`, `groq`, `gemini`, or `openai-compatible`; default `openai`) |
+| `openai_compatible.base_url` | `OPENAI_COMPATIBLE_BASE_URL` | string | Base URL of the OpenAI-compatible server (no default) |
+| `openai_compatible.api_key` | `OPENAI_COMPATIBLE_API_KEY` | secret | Bearer API key for the server |
+| `stt.openai_compatible.model` | `OPENAI_COMPATIBLE_STT_MODEL` | string | Audio transcription model name sent to `POST <base>/audio/transcriptions` |
+| `media.openai_compatible.vision_model` | `OPENAI_COMPATIBLE_VISION_MODEL` | string | Vision model name for image description via the OpenAI-compatible chat completions API |
+
+Audio uploads larger than 25 MiB are refused before sending.
+
 ## Processor Implementations
 
 ### Audio Processor (Transcription)
