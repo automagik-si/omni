@@ -334,14 +334,23 @@ On Windows, install and run Omni inside a WSL 2 distro (for example Ubuntu from 
 steps above, from a WSL shell. Two WSL behaviours stop the server; neither is an Omni setting.
 
 **The server does not come back after `wsl --terminate` or a Windows restart.** The default PM2 mode writes no service
-unit, so nothing starts the processes again. Bring them back by hand with:
+unit, so nothing starts the processes again. Bring them back with:
 
 ```bash
-pm2 resurrect
+omni start
 ```
 
-To start them with the distro, enable systemd in WSL (`/etc/wsl.conf`: `[boot]` then `systemd=true`, followed by
-`wsl --shutdown` from Windows), then register PM2 as a service and save the process list:
+`omni install` does not save PM2's process list, so `pm2 resurrect` only works after you ran `pm2 save` yourself while
+Omni was running.
+
+To start them with the distro, first save the process list while Omni is running:
+
+```bash
+pm2 save
+```
+
+Then enable systemd in WSL (`/etc/wsl.conf`: `[boot]` then `systemd=true`, followed by `wsl --shutdown` from Windows),
+start Omni again with `omni start`, and register PM2 as a service:
 
 ```bash
 pm2 startup     # prints a sudo command; run it
