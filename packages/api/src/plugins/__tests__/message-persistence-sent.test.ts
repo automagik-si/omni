@@ -107,6 +107,7 @@ const INSTANCE_ID = 'instance-sent-1';
 const TENANT_ID = '11111111-1111-4111-8111-1111111111aa';
 const LID_CHAT_ID = '123456789012345@lid';
 const PHONE_JID = '5511999990001@s.whatsapp.net';
+const EXISTING_LID_CHAT_ID = 'chat-lid-existing';
 const EXISTING_PHONE_CHAT_ID = 'chat-phone-existing';
 const CREATED_CHAT_ID = 'chat-created-new';
 
@@ -145,6 +146,7 @@ async function drain(): Promise<void> {
 }
 
 interface RecordedCalls {
+  getByExternalId: Array<{ instanceId: string; externalId: string }>;
   findByExternalIdSmart: Array<{ instanceId: string; externalId: string }>;
   findOrCreateChat: Array<{ instanceId: string; externalId: string; defaults: Record<string, unknown> }>;
   upsertLidMapping: Array<{
@@ -163,8 +165,13 @@ interface RecordedCalls {
   updateLastMessage: Array<{ chatId: string }>;
 }
 
-function createFakeServices(options: { existingPhoneChat?: { id: string; externalId: string } | null; db?: unknown }) {
+function createFakeServices(options: {
+  existingLidChat?: { id: string; externalId: string } | null;
+  existingPhoneChat?: { id: string; externalId: string } | null;
+  db?: unknown;
+}) {
   const calls: RecordedCalls = {
+    getByExternalId: [],
     findByExternalIdSmart: [],
     findOrCreateChat: [],
     upsertLidMapping: [],
@@ -175,6 +182,10 @@ function createFakeServices(options: { existingPhoneChat?: { id: string; externa
   const services = {
     db: options.db ?? fakeDb(),
     chats: {
+      getByExternalId: async (instanceId: string, externalId: string) => {
+        calls.getByExternalId.push({ instanceId, externalId });
+        return options.existingLidChat?.externalId === externalId ? options.existingLidChat : null;
+      },
       findByExternalIdSmart: async (instanceId: string, externalId: string) => {
         calls.findByExternalIdSmart.push({ instanceId, externalId });
         if (options.existingPhoneChat && externalId === options.existingPhoneChat.externalId) {
@@ -271,6 +282,25 @@ describe('message-persistence message.sent LID chat resolution', () => {
     expect(calls.upsertLidMapping[0]?.tenantId).toBe(TENANT_ID);
     expect(calls.upsertLidMapping[0]?.tx).not.toBe(calls.findOrCreateMessage[0]?.tx);
     expect(stamped.every((t) => t === TENANT_ID)).toBe(true);
+  });
+
+  test('keeps an existing @lid chat when chatId is @lid, to is a phone JID and both chats exist', async () => {
+    const { services, calls } = createFakeServices({
+      existingLidChat: { id: EXISTING_LID_CHAT_ID, externalId: LID_CHAT_ID },
+      existingPhoneChat: { id: EXISTING_PHONE_CHAT_ID, externalId: PHONE_JID },
+    });
+    const { bus, fire } = captureBus();
+    await setupMessagePersistence(bus, services);
+
+    await fire('message.sent', sentEvent({ chatId: LID_CHAT_ID, to: PHONE_JID }));
+    await drain();
+
+    expect(calls.findOrCreateMessage[0]?.chatId).toBe(EXISTING_LID_CHAT_ID);
+    expect(calls.getByExternalId).toEqual([{ instanceId: INSTANCE_ID, externalId: LID_CHAT_ID }]);
+    expect(calls.findByExternalIdSmart).toEqual([]);
+    expect(calls.findOrCreateChat).toEqual([]);
+    expect(calls.upsertLidMapping).toEqual([]);
+    expect(calls.updateLastMessage).toEqual([{ chatId: EXISTING_LID_CHAT_ID }]);
   });
 
   test('falls back to chats.findOrCreate when chatId is @lid and to is a phone JID but no phone chat exists', async () => {

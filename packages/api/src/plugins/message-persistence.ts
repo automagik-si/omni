@@ -1456,24 +1456,29 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
             const chatType = inferChatType(payload.chatId);
             const channel = (metadata.channelType ?? 'whatsapp') as ChannelType;
             const sentResolvedPhoneJid = extractSentResolvedPhoneJid(chatExternalId, payload.to);
+            const existingLidChat = sentResolvedPhoneJid
+              ? await services.chats.getByExternalId(sentInstanceId, chatExternalId)
+              : null;
 
-            // Find or create chat (reusing an existing phone-keyed chat when sending to a @lid with a phone `to`)
-            const { chat } = sentResolvedPhoneJid
-              ? await resolveOrCreateChat(
-                  services,
-                  sentInstanceId,
-                  chatExternalId,
-                  chatType,
-                  channel,
-                  undefined,
-                  undefined,
-                  { resolvedPhoneJid: sentResolvedPhoneJid },
-                  sentTenantId,
-                )
-              : await services.chats.findOrCreate(sentInstanceId, chatExternalId, {
-                  chatType,
-                  channel,
-                });
+            // Keep an existing @lid chat; otherwise reuse a phone-keyed chat when sending to a @lid with a phone `to`
+            const { chat } = existingLidChat
+              ? { chat: existingLidChat }
+              : sentResolvedPhoneJid
+                ? await resolveOrCreateChat(
+                    services,
+                    sentInstanceId,
+                    chatExternalId,
+                    chatType,
+                    channel,
+                    undefined,
+                    undefined,
+                    { resolvedPhoneJid: sentResolvedPhoneJid },
+                    sentTenantId,
+                  )
+                : await services.chats.findOrCreate(sentInstanceId, chatExternalId, {
+                    chatType,
+                    channel,
+                  });
 
             const sentContent = buildSentMessageContentFields(payload);
 
