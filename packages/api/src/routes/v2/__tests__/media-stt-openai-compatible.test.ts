@@ -339,3 +339,38 @@ describe('POST /media/stt — provider resolution', () => {
     expect(captured).toEqual([]);
   });
 });
+
+describe('POST /media/stt — env-only provider choice and request signal (#1935, #1936)', () => {
+  it('routes to the compatible provider when only STT_PROVIDER names it', async () => {
+    const values = {
+      'openai_compatible.base_url': `${compatServer.url.origin}/v1`,
+      'openai_compatible.api_key': 'static-compat-key',
+      'stt.openai_compatible.model': 'test-stt-model',
+    };
+    const env: Record<string, string> = { STT_PROVIDER: 'openai-compatible' };
+    const { first } = wireRegistry(values);
+    // Same contract as SettingsService.getString: the stored value, then the env fallback name.
+    providerRegistry.setSettings({
+      getString: async (key: string, envFallback?: string) =>
+        (values as Record<string, string | undefined>)[key] ?? (envFallback ? env[envFallback] : undefined),
+    });
+
+    const res = await postStt();
+
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { data: { provider: string } };
+    expect(json.data.provider).toBe('openai-compatible');
+    expect(captured).toHaveLength(1);
+    expect(first.transcribe).not.toHaveBeenCalled();
+  });
+
+  it("passes the request's abort signal to the provider", async () => {
+    const { first } = wireRegistry({});
+
+    const res = await postStt();
+
+    expect(res.status).toBe(200);
+    const options = first.transcribe.mock.calls[0]?.[2] as { signal?: unknown } | undefined;
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+  });
+});

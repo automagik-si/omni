@@ -71,6 +71,8 @@ export interface SttOptions {
   prompt?: string;
   context?: string;
   glossary?: string[];
+  /** Aborts the outbound request, e.g. when the caller's HTTP request ends. */
+  signal?: AbortSignal;
 }
 
 export interface SttSegment {

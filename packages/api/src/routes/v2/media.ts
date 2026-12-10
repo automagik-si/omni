@@ -243,6 +243,7 @@ mediaRoutes.post('/stt', zValidator('json', sttRequestSchema), async (c) => {
       prompt: body.prompt,
       context: body.context,
       glossary: body.glossary,
+      signal: c.req.raw.signal,
     });
 
     return c.json({
