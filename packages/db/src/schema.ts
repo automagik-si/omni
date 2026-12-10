@@ -5387,32 +5387,39 @@ export type NewConfigAuditLog = typeof configAuditLogs.$inferInsert;
  * `global_settings` so token rotations never enter `setting_change_history`
  * and `/api/v2/settings` never exposes pairing credentials.
  */
-export const installPairing = pgTable('install_pairing', {
-  id: varchar('id', { length: 32 }).primaryKey().default('default'),
-  status: varchar('status', { length: 32 }).notNull().default('unpaired'),
-  issuerUrl: text('issuer_url'),
-  clientId: varchar('client_id', { length: 255 }),
-  resource: text('resource'),
-  deviceAuthorizationEndpoint: text('device_authorization_endpoint'),
-  tokenEndpoint: text('token_endpoint'),
-  revocationEndpoint: text('revocation_endpoint'),
-  deviceCode: text('device_code'),
-  userCode: varchar('user_code', { length: 64 }),
-  verificationUri: text('verification_uri'),
-  verificationUriComplete: text('verification_uri_complete'),
-  deviceExpiresAt: timestamp('device_expires_at', { withTimezone: true }),
-  pollIntervalSeconds: integer('poll_interval_seconds'),
-  lastPollAt: timestamp('last_poll_at', { withTimezone: true }),
-  grantId: varchar('grant_id', { length: 255 }),
-  accountName: varchar('account_name', { length: 255 }),
-  accessToken: text('access_token'),
-  accessTokenExpiresAt: timestamp('access_token_expires_at', { withTimezone: true }),
-  refreshToken: text('refresh_token'),
-  pairedAt: timestamp('paired_at', { withTimezone: true }),
-  lastRefreshAt: timestamp('last_refresh_at', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const installPairing = pgTable(
+  'install_pairing',
+  {
+    id: varchar('id', { length: 32 }).primaryKey().default('default'),
+    status: varchar('status', { length: 32 }).notNull().default('unpaired'),
+    issuerUrl: text('issuer_url'),
+    clientId: varchar('client_id', { length: 255 }),
+    resource: text('resource'),
+    deviceAuthorizationEndpoint: text('device_authorization_endpoint'),
+    tokenEndpoint: text('token_endpoint'),
+    revocationEndpoint: text('revocation_endpoint'),
+    deviceCode: text('device_code'),
+    userCode: varchar('user_code', { length: 64 }),
+    verificationUri: text('verification_uri'),
+    verificationUriComplete: text('verification_uri_complete'),
+    deviceExpiresAt: timestamp('device_expires_at', { withTimezone: true }),
+    pollIntervalSeconds: integer('poll_interval_seconds'),
+    lastPollAt: timestamp('last_poll_at', { withTimezone: true }),
+    grantId: varchar('grant_id', { length: 255 }),
+    accountName: varchar('account_name', { length: 255 }),
+    accessToken: text('access_token'),
+    accessTokenExpiresAt: timestamp('access_token_expires_at', { withTimezone: true }),
+    refreshToken: text('refresh_token'),
+    pairedAt: timestamp('paired_at', { withTimezone: true }),
+    lastRefreshAt: timestamp('last_refresh_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    // no-migration-needed: CHECK ("id" = 'default') already exists in 0104_install_pairing.sql
+    singletonCheck: check('install_pairing_singleton', sql`${table.id} = 'default'`),
+  }),
+);
 
 export type InstallPairing = typeof installPairing.$inferSelect;
 export type NewInstallPairing = typeof installPairing.$inferInsert;

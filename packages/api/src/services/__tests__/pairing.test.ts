@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { configureLogging, getLogBuffer, getLogConfig } from '@omni/core';
 import type { Database } from '@omni/db';
 import { installPairing, settingChangeHistory } from '@omni/db';
+import { createMediaProcessingService } from '@omni/media-processing';
 import { Param, type SQL } from 'drizzle-orm';
 import { PairingService, resolveOpenAICompatibleMediaConfig } from '../pairing';
 import { SettingsService } from '../settings';
@@ -53,7 +58,9 @@ type PairingRow = Record<string, unknown> & { id: string };
  * In-memory fake DB supporting both `global_settings` and singleton `install_pairing`
  * with serialized `transaction()` execution and advisory-lock tracking.
  */
-function makePairingTestDb() {
+function makePairingTestDb(options?: {
+  onPairingWrite?: (op: 'insert' | 'update', values: Record<string, unknown>) => void;
+}) {
   const settingsRows: SettingsRow[] = [];
   let pairingRow: PairingRow | null = null;
   let nextSettingId = 1;
@@ -108,6 +115,7 @@ function makePairingTestDb() {
           };
           return {
             onConflictDoUpdate: (opts: { set: Record<string, unknown> }) => {
+              options?.onPairingWrite?.('insert', opts.set);
               if (pairingRow) {
                 const defined = Object.fromEntries(Object.entries(opts.set).filter(([, val]) => val !== undefined));
                 Object.assign(pairingRow, defined);
@@ -116,7 +124,10 @@ function makePairingTestDb() {
               }
               return { returning: async () => (pairingRow ? [structuredClone(pairingRow)] : []) };
             },
-            returning: async () => [structuredClone(insertRow())],
+            returning: async () => {
+              options?.onPairingWrite?.('insert', v);
+              return [structuredClone(insertRow())];
+            },
           };
         }
         const row: SettingsRow = {
@@ -134,6 +145,7 @@ function makePairingTestDb() {
       set: (v: Record<string, unknown>) => ({
         where: (condition: unknown) => {
           if (table === installPairing) {
+            options?.onPairingWrite?.('update', v);
             if (!pairingRow) return { returning: async () => [] };
             const defined = Object.fromEntries(Object.entries(v).filter(([, val]) => val !== undefined));
             Object.assign(pairingRow, defined);
@@ -231,6 +243,11 @@ interface MockAuthServerOptions {
   refreshMode?: 'ok' | 'invalid_grant' | 'server_error' | 'timeout' | 'delay';
   refreshDelayMs?: number;
   revocationStatus?: number;
+  refreshResponseOverride?: (ctx: {
+    accessToken: string;
+    refreshToken: string;
+    expiresIn: number;
+  }) => Record<string, unknown>;
 }
 
 function startMockAuthServer(initial: MockAuthServerOptions = {}) {
@@ -247,6 +264,7 @@ function startMockAuthServer(initial: MockAuthServerOptions = {}) {
     refreshMode: initial.refreshMode ?? 'ok',
     refreshDelayMs: initial.refreshDelayMs ?? 0,
     revocationStatus: initial.revocationStatus ?? 200,
+    refreshResponseOverride: initial.refreshResponseOverride,
     activeRefreshToken: null as string | null,
     usedRefreshTokens: new Set<string>(),
     revokedGrant: false,
@@ -315,6 +333,16 @@ function startMockAuthServer(initial: MockAuthServerOptions = {}) {
     const nextAccess = `at-refreshed-${state.tokenCounter}`;
     const nextRefresh = `rt-${state.tokenCounter}`;
     state.activeRefreshToken = nextRefresh;
+
+    if (state.refreshResponseOverride) {
+      return Response.json(
+        state.refreshResponseOverride({
+          accessToken: nextAccess,
+          refreshToken: nextRefresh,
+          expiresIn: state.refreshExpiresIn,
+        }),
+      );
+    }
 
     return Response.json({
       access_token: nextAccess,
@@ -826,6 +854,174 @@ describe('PairingService', () => {
       await pairing.unpair();
       const afterUnpair = await resolveOpenAICompatibleMediaConfig(settings, pairing, 'image');
       expect(afterUnpair.apiKey).toBeUndefined();
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('sanitizes database write errors so tokens never appear in thrown errors, logs, or media failure results', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 120,
+    });
+    let failNextUpdate = false;
+    const { db } = makePairingTestDb({
+      onPairingWrite: (op, values) => {
+        if (op === 'update' && failNextUpdate) {
+          const cause = Object.assign(new Error('value too long for type character varying(255)'), {
+            code: '22001',
+          });
+          const err = new Error(
+            `Failed query: update "install_pairing" set "access_token" = $1, "refresh_token" = $2\nparams: ${String(values.accessToken)},${String(values.refreshToken)}`,
+            { cause },
+          );
+          err.name = 'DrizzleQueryError';
+          throw err;
+        }
+      },
+    });
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('openai_compatible.base_url', 'https://gateway.example.com/v1');
+    await settings.setValue('stt.openai_compatible.model', 'stt-1');
+
+    let nowMs = 1_700_000_000_000;
+    const pairing = new PairingService(db, settings, { now: () => nowMs });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-pairing-f1-'));
+    const audioPath = join(dir, 'voice.mp3');
+    await writeFile(audioPath, Buffer.from('mock-audio-bytes'));
+
+    const capturedOutput: string[] = [];
+    const capturedEntries: string[] = [];
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const prevLogLevel = getLogConfig().level;
+    const captureWrite = (chunk: string | Uint8Array): boolean => {
+      capturedOutput.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    };
+    const unsubscribeLogs = getLogBuffer().subscribe((entry) => {
+      capturedEntries.push(JSON.stringify(entry));
+    });
+
+    try {
+      await pairing.start();
+      await pairing.poll();
+
+      // Advance past leeway so the next getAccessToken() triggers a refresh + DB update
+      nowMs += 45_000;
+      failNextUpdate = true;
+
+      configureLogging({ level: 'info' });
+      process.stdout.write = captureWrite as typeof process.stdout.write;
+      process.stderr.write = captureWrite as typeof process.stderr.write;
+
+      let thrownError: unknown;
+      try {
+        await pairing.getAccessToken();
+      } catch (err) {
+        thrownError = err;
+      }
+
+      expect(thrownError).toBeInstanceOf(Error);
+      const thrownMsg = (thrownError as Error).message;
+      expect(thrownMsg).toBe('Pairing state update failed');
+      expect(thrownMsg).not.toContain('at-refreshed-');
+      expect(thrownMsg).not.toContain('rt-2');
+
+      // Also verify the media processing error path never leaks tokens into ProcessingResult.errorMessage
+      // Reset mock auth state so the second refresh attempt issues fresh tokens and hits the failing DB update
+      auth.state.activeRefreshToken = 'rt-1';
+      auth.state.usedRefreshTokens.clear();
+      auth.state.revokedGrant = false;
+
+      const mediaService = createMediaProcessingService({
+        defaultLanguage: 'en',
+        resolveAudioProvider: async () => 'openai-compatible',
+        resolveOpenAICompatible: (capability) => resolveOpenAICompatibleMediaConfig(settings, pairing, capability),
+      });
+
+      const mediaResult = await mediaService.process(audioPath, 'audio/mpeg');
+      expect(mediaResult.success).toBe(false);
+      expect(mediaResult.errorMessage).toBe('Pairing state update failed');
+      expect(mediaResult.errorMessage).not.toContain('at-refreshed-');
+      expect(mediaResult.errorMessage).not.toContain('rt-3');
+
+      const combinedLogs = [...capturedOutput, ...capturedEntries].join('\n');
+      expect(combinedLogs).not.toContain('at-refreshed-');
+      expect(combinedLogs).not.toContain('rt-2');
+      expect(combinedLogs).not.toContain('rt-3');
+      expect(combinedLogs).toContain('DrizzleQueryError');
+      expect(combinedLogs).toContain('22001');
+    } finally {
+      unsubscribeLogs();
+      configureLogging({ level: prevLogLevel });
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+      auth.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('persists rotated refresh tokens when optional refresh fields are null, absent, or malformed, and accepts numeric-string expires_in', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 120,
+      accountName: 'Acme Support',
+      refreshResponseOverride: ({ accessToken, refreshToken }) => ({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: '120',
+        grant_id: null,
+        // id_token intentionally omitted
+      }),
+    });
+    const { db, getPairingRow } = makePairingTestDb();
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('pairing.resource', 'https://gateway.example.com');
+
+    let nowMs = 1_700_000_000_000;
+    const service = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await service.start();
+      await service.poll();
+      expect(getPairingRow()?.grantId).toBe('grant-001');
+      expect(getPairingRow()?.accountName).toBe('Acme Support');
+
+      // First refresh returns grant_id: null, no id_token, expires_in: "120"
+      nowMs += 45_000;
+      const t1 = await service.getAccessToken();
+      expect(t1).toBe('at-refreshed-2');
+
+      const rowAfterFirst = getPairingRow();
+      expect(rowAfterFirst?.refreshToken).toBe('rt-2');
+      expect(rowAfterFirst?.grantId).toBe('grant-001');
+      expect(rowAfterFirst?.accountName).toBe('Acme Support');
+      expect((rowAfterFirst?.accessTokenExpiresAt as Date).getTime()).toBe(nowMs + 120_000);
+
+      // Second refresh returns malformed non-string optional fields; must send rt-2 (the rotated token)
+      auth.state.refreshResponseOverride = ({ accessToken, refreshToken }) => ({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: 90,
+        grant_id: 99999,
+        id_token: { malformed: true },
+      });
+
+      nowMs += 100_000;
+      const t2 = await service.getAccessToken();
+      expect(t2).toBe('at-refreshed-3');
+      expect(auth.state.requests.refresh).toHaveLength(2);
+      expect(auth.state.requests.refresh[1]?.params.get('refresh_token')).toBe('rt-2');
+      expect(auth.state.revokedGrant).toBe(false);
+      expect(getPairingRow()?.refreshToken).toBe('rt-3');
+      expect(getPairingRow()?.grantId).toBe('grant-001');
     } finally {
       auth.stop();
     }

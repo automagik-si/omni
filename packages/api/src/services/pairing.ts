@@ -53,13 +53,48 @@ const DeviceAuthorizationResponseSchema = z.object({
   interval: z.number().finite().positive().optional(),
 });
 
+const PositiveNumberSchema = z.preprocess((value) => {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return Number.NaN;
+    return Number(trimmed);
+  }
+  return value;
+}, z.number().finite().positive());
+
 const TokenResponseSchema = z.object({
   access_token: z.string().min(1),
   refresh_token: z.string().min(1),
-  id_token: z.string().optional(),
-  expires_in: z.number().finite().positive(),
-  grant_id: z.string().min(1).optional(),
+  expires_in: PositiveNumberSchema,
+  id_token: z.string().min(1).optional().catch(undefined),
+  grant_id: z.string().trim().min(1).max(255).optional().catch(undefined),
 });
+
+class PairingServiceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PairingServiceError';
+  }
+}
+
+function readErrorCode(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || !('code' in value)) return undefined;
+  const code = (value as { code?: unknown }).code;
+  if (typeof code === 'string' && /^[A-Za-z0-9_.-]{1,32}$/.test(code)) {
+    return code;
+  }
+  return undefined;
+}
+
+function extractSafeErrorMeta(error: unknown): { errorName: string; errorCode?: string } {
+  const errorName =
+    error instanceof Error && typeof error.name === 'string' && error.name.length > 0 && error.name.length <= 64
+      ? error.name
+      : 'UnknownError';
+  const rawCode = readErrorCode(error) ?? readErrorCode(error instanceof Error ? error.cause : undefined);
+  return rawCode ? { errorName, errorCode: rawCode } : { errorName };
+}
 
 const OAuthErrorSchema = z.object({
   error: z.string().min(1),
@@ -149,10 +184,10 @@ function parseHttpUrl(raw: string, label: string): URL {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`Invalid ${label}: must be an http(s) URL`);
+    throw new PairingServiceError(`Invalid ${label}: must be an http(s) URL`);
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`Invalid ${label}: protocol must be http or https`);
+    throw new PairingServiceError(`Invalid ${label}: protocol must be http or https`);
   }
   return parsed;
 }
@@ -160,7 +195,7 @@ function parseHttpUrl(raw: string, label: string): URL {
 function assertSameOrigin(endpoint: string, endpointName: string, issuerOrigin: string): void {
   const parsed = parseHttpUrl(endpoint, endpointName);
   if (parsed.origin !== issuerOrigin) {
-    throw new Error(`OIDC discovery ${endpointName} must be on issuer origin "${issuerOrigin}"`);
+    throw new PairingServiceError(`OIDC discovery ${endpointName} must be on issuer origin "${issuerOrigin}"`);
   }
 }
 
@@ -199,12 +234,12 @@ async function safeParseOAuthError(response: Response): Promise<{ error: string;
 
 function formatTimeoutOrNetworkError(error: unknown, operation: string): Error {
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-    return new Error(`Pairing ${operation} timed out`);
+    return new PairingServiceError(`Pairing ${operation} timed out`);
   }
   if (error instanceof Error && error.message.toLowerCase().includes('timed out')) {
-    return new Error(`Pairing ${operation} timed out`);
+    return new PairingServiceError(`Pairing ${operation} timed out`);
   }
-  return new Error(`Pairing ${operation} failed due to a network error`);
+  return new PairingServiceError(`Pairing ${operation} failed due to a network error`);
 }
 
 function isTokenStillFresh(expiresAtMs: number, nowMs: number): boolean {
@@ -247,10 +282,18 @@ export class PairingService {
   }
 
   private async withPairingLock<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
-    return this.db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${PAIRING_LOCK_KEY}))`);
-      return fn(tx as unknown as Database);
-    });
+    try {
+      return await this.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${PAIRING_LOCK_KEY}))`);
+        return fn(tx as unknown as Database);
+      });
+    } catch (error) {
+      if (error instanceof PairingServiceError) {
+        throw error;
+      }
+      log.error('Pairing state update failed', extractSafeErrorMeta(error));
+      throw new PairingServiceError('Pairing state update failed');
+    }
   }
 
   private async readSingletonRow(tx: Database): Promise<InstallPairing | null> {
@@ -261,7 +304,9 @@ export class PairingService {
   private async resolveIssuerUrl(override?: string): Promise<string> {
     const raw = (override ?? (await this.settings.getString('pairing.issuer_url', 'OMNI_PAIRING_ISSUER_URL')))?.trim();
     if (!raw) {
-      throw new Error('Pairing issuer URL is not configured (set pairing.issuer_url or OMNI_PAIRING_ISSUER_URL)');
+      throw new PairingServiceError(
+        'Pairing issuer URL is not configured (set pairing.issuer_url or OMNI_PAIRING_ISSUER_URL)',
+      );
     }
     parseHttpUrl(raw, 'pairing.issuer_url');
     return raw;
@@ -291,7 +336,9 @@ export class PairingService {
   private async resolveRequiredResource(): Promise<string> {
     const resource = await this.resolveResourceOptional();
     if (!resource) {
-      throw new Error('Pairing resource is not configured (set pairing.resource or openai_compatible.base_url)');
+      throw new PairingServiceError(
+        'Pairing resource is not configured (set pairing.resource or openai_compatible.base_url)',
+      );
     }
     return resource;
   }
@@ -312,23 +359,25 @@ export class PairingService {
       'discovery',
     );
     if (!response.ok) {
-      throw new Error(`OIDC discovery failed with HTTP ${response.status}`);
+      throw new PairingServiceError(`OIDC discovery failed with HTTP ${response.status}`);
     }
 
     let rawJson: unknown;
     try {
       rawJson = await response.json();
     } catch {
-      throw new Error('OIDC discovery returned invalid JSON');
+      throw new PairingServiceError('OIDC discovery returned invalid JSON');
     }
 
     const parsed = DiscoveryMetadataSchema.safeParse(rawJson);
     if (!parsed.success) {
-      throw new Error('OIDC discovery document is missing required device-flow endpoints');
+      throw new PairingServiceError('OIDC discovery document is missing required device-flow endpoints');
     }
 
     if (parsed.data.issuer !== issuerUrl) {
-      throw new Error(`OIDC discovery issuer mismatch: expected "${issuerUrl}", got "${parsed.data.issuer}"`);
+      throw new PairingServiceError(
+        `OIDC discovery issuer mismatch: expected "${issuerUrl}", got "${parsed.data.issuer}"`,
+      );
     }
 
     assertSameOrigin(parsed.data.device_authorization_endpoint, 'device_authorization_endpoint', parsedIssuer.origin);
@@ -375,19 +424,19 @@ export class PairingService {
       if (!response.ok) {
         const oauthError = await safeParseOAuthError(response);
         const suffix = oauthError?.error ? ` (${oauthError.error})` : '';
-        throw new Error(`Device authorization start failed with HTTP ${response.status}${suffix}`);
+        throw new PairingServiceError(`Device authorization start failed with HTTP ${response.status}${suffix}`);
       }
 
       let rawJson: unknown;
       try {
         rawJson = await response.json();
       } catch {
-        throw new Error('Device authorization start returned invalid JSON');
+        throw new PairingServiceError('Device authorization start returned invalid JSON');
       }
 
       const parsed = DeviceAuthorizationResponseSchema.safeParse(rawJson);
       if (!parsed.success) {
-        throw new Error('Device authorization response is missing required fields');
+        throw new PairingServiceError('Device authorization response is missing required fields');
       }
 
       const nowMs = this.now();
@@ -567,7 +616,7 @@ export class PairingService {
     }
 
     const suffix = code ? ` (${code})` : '';
-    throw new Error(`Device authorization poll failed with HTTP ${response.status}${suffix}`);
+    throw new PairingServiceError(`Device authorization poll failed with HTTP ${response.status}${suffix}`);
   }
 
   private async persistApprovedDeviceTokens(
@@ -579,12 +628,12 @@ export class PairingService {
     try {
       rawJson = await response.json();
     } catch {
-      throw new Error('Device authorization poll returned invalid JSON');
+      throw new PairingServiceError('Device authorization poll returned invalid JSON');
     }
 
     const parsed = TokenResponseSchema.safeParse(rawJson);
     if (!parsed.success) {
-      throw new Error('Device authorization token response is missing required token fields');
+      throw new PairingServiceError('Device authorization token response is missing required token fields');
     }
 
     const tokenData = parsed.data;
@@ -686,7 +735,9 @@ export class PairingService {
       }
 
       if (!effectiveResource) {
-        throw new Error('Pairing resource is not configured (set pairing.resource or openai_compatible.base_url)');
+        throw new PairingServiceError(
+          'Pairing resource is not configured (set pairing.resource or openai_compatible.base_url)',
+        );
       }
 
       return this.exchangeRefreshToken(tx, row, effectiveResource);
@@ -739,19 +790,19 @@ export class PairingService {
         return { kind: 'revoked' };
       }
       const suffix = oauthError?.error ? ` (${oauthError.error})` : '';
-      throw new Error(`Pairing token refresh failed with HTTP ${response.status}${suffix}`);
+      throw new PairingServiceError(`Pairing token refresh failed with HTTP ${response.status}${suffix}`);
     }
 
     let rawJson: unknown;
     try {
       rawJson = await response.json();
     } catch {
-      throw new Error('Pairing token refresh returned invalid JSON');
+      throw new PairingServiceError('Pairing token refresh returned invalid JSON');
     }
 
     const parsed = TokenResponseSchema.safeParse(rawJson);
     if (!parsed.success) {
-      throw new Error('Pairing token refresh response is missing required token fields');
+      throw new PairingServiceError('Pairing token refresh response is missing required token fields');
     }
 
     // Nothing between reading the validated token answer and writing the rotated
