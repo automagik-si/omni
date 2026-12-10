@@ -379,6 +379,31 @@ export class AudioProcessor extends BaseProcessor {
     }
   }
 
+  private validateOpenAICompatibleConfig(
+    compat: OpenAICompatibleConfig,
+    modelOverride: string | undefined,
+  ): { ok: true; baseUrl: string; apiKey: string; model: string } | { ok: false; message: string; model: string } {
+    const baseUrl = compat.baseUrl?.trim();
+    const apiKey = compat.apiKey?.trim();
+    const resolvedModel = (modelOverride ?? compat.sttModel)?.trim();
+
+    if (!baseUrl || !apiKey) {
+      return {
+        ok: false,
+        message: 'OpenAI-compatible client not configured (missing base URL or API key)',
+        model: resolvedModel || 'unknown',
+      };
+    }
+    if (!resolvedModel) {
+      return {
+        ok: false,
+        message: 'OpenAI-compatible STT not configured (missing model)',
+        model: 'unknown',
+      };
+    }
+    return { ok: true, baseUrl, apiKey, model: resolvedModel };
+  }
+
   private async runOpenAICompatibleTranscriptionAttempt(
     language: string,
     options: ProcessOptions | undefined,
@@ -405,22 +430,15 @@ export class AudioProcessor extends BaseProcessor {
         throw toAbortError(controller.signal);
       }
 
-      const baseUrl = compat.baseUrl?.trim();
-      const apiKey = compat.apiKey?.trim();
-      const resolvedModel = (modelOverride ?? compat.sttModel)?.trim();
-      if (resolvedModel) {
-        onModelResolved(resolvedModel);
+      const validated = this.validateOpenAICompatibleConfig(compat, modelOverride);
+      if (!validated.ok) {
+        if (validated.model !== 'unknown') {
+          onModelResolved(validated.model);
+        }
+        throw new OpenAICompatibleConfigError(validated.message, validated.model);
       }
-
-      if (!baseUrl || !apiKey) {
-        throw new OpenAICompatibleConfigError(
-          'OpenAI-compatible client not configured (missing base URL or API key)',
-          resolvedModel || 'unknown',
-        );
-      }
-      if (!resolvedModel) {
-        throw new OpenAICompatibleConfigError('OpenAI-compatible STT not configured (missing model)', 'unknown');
-      }
+      const { baseUrl, apiKey, model: resolvedModel } = validated;
+      onModelResolved(resolvedModel);
 
       const endpoint = `${baseUrl.replace(/\/+$/, '')}/audio/transcriptions`;
       const form = new FormData();
@@ -573,6 +591,14 @@ export class AudioProcessor extends BaseProcessor {
     const initial = await this.resolveInitialOpenAICompatibleConfig(timeouts.audioTimeoutMs, lastResolvedModel);
     if (!initial.ok) return initial.result;
 
+    // Validate configuration before entering resilience so missing key/URL/model
+    // records neither a provider success nor a provider failure on the shared breaker.
+    const initialValidation = this.validateOpenAICompatibleConfig(initial.compat, modelOverride);
+    if (!initialValidation.ok) {
+      return this.createFailedResult(initialValidation.message, 'openai-compatible', initialValidation.model);
+    }
+    lastResolvedModel = initialValidation.model;
+
     let attemptIndex = 0;
     try {
       const outcome = await this.executeWithResilience(
@@ -596,7 +622,11 @@ export class AudioProcessor extends BaseProcessor {
             },
           );
         },
-        { timeoutMs: 0 },
+        {
+          timeoutMs: 0,
+          shouldCountFailure: (error) =>
+            !(error instanceof PairingResolutionError || error instanceof OpenAICompatibleConfigError),
+        },
       );
       return this.createSuccessResult(outcome.text, 'openai-compatible', outcome.model, language);
     } catch (error) {

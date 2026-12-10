@@ -158,6 +158,44 @@ describe('CircuitBreaker', () => {
 
       expect(breaker.getState()).toBe('open');
     });
+
+    it('does not count excluded failures or reopen a half-open breaker', async () => {
+      class IgnoredError extends Error {}
+      const breaker = new CircuitBreaker({
+        name: 'test',
+        failureThreshold: 1,
+        resetTimeoutMs: 50,
+      });
+
+      // Excluded error on closed breaker leaves failures at 0 and breaker closed
+      await expect(
+        breaker.execute(() => Promise.reject(new IgnoredError('local')), {
+          shouldCountFailure: (err) => !(err instanceof IgnoredError),
+        }),
+      ).rejects.toThrow('local');
+      expect(breaker.getState()).toBe('closed');
+      expect(breaker.getStats().failures).toBe(0);
+
+      // Trip with a counted failure, then wait for half-open
+      await expect(breaker.execute(() => Promise.reject(new Error('provider 503')))).rejects.toThrow('provider 503');
+      expect(breaker.getState()).toBe('open');
+      await new Promise((r) => setTimeout(r, 60));
+      expect(breaker.getState()).toBe('half-open');
+
+      // Excluded error during half-open probe keeps breaker half-open and frees probe slot
+      await expect(
+        breaker.execute(() => Promise.reject(new IgnoredError('local during probe')), {
+          shouldCountFailure: (err) => !(err instanceof IgnoredError),
+        }),
+      ).rejects.toThrow('local during probe');
+      expect(breaker.getState()).toBe('half-open');
+      expect(breaker.getStats().failures).toBe(1);
+
+      // Subsequent successful probe closes the breaker
+      const recovered = await breaker.execute(() => Promise.resolve('ok'));
+      expect(recovered).toBe('ok');
+      expect(breaker.getState()).toBe('closed');
+    });
   });
 
   describe('rolling window', () => {

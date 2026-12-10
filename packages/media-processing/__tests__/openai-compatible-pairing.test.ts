@@ -557,4 +557,259 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  const visionJson = (content: string, model = 'compat-vision-1') =>
+    Response.json({
+      id: 'chatcmpl-test',
+      object: 'chat.completion',
+      created: 1700000000,
+      model,
+      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+
+  it('F1: five audio jobs with missing configuration leave the breaker closed with 0 failures and 0 successes and do not reject a configured job right after', async () => {
+    let serverHits = 0;
+    const compatServer = Bun.serve({
+      port: 0,
+      fetch: () => {
+        serverHits += 1;
+        return Response.json({ text: 'transcribed after unconfigured jobs' });
+      },
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-f1-'));
+    const audioPath = join(dir, 'voice.mp3');
+    await writeFile(audioPath, Buffer.from('mock-audio-bytes'));
+
+    let mode: 'missing-key' | 'missing-model' | 'configured' = 'missing-key';
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        defaultLanguage: 'en',
+        resolveAudioProvider: async () => 'openai-compatible',
+        resolveOpenAICompatible: async () => ({
+          baseUrl: `${compatServer.url.origin}/v1`,
+          apiKey: mode === 'missing-key' ? undefined : 'bearer-configured',
+          sttModel: mode === 'missing-model' ? undefined : 'compat-stt-1',
+        }),
+      });
+
+      for (let i = 0; i < 5; i++) {
+        mode = i < 3 ? 'missing-key' : 'missing-model';
+        const res = await service.process(audioPath, 'audio/mpeg');
+        expect(res.success).toBe(false);
+        expect(res.provider).toBe('openai-compatible');
+        expect(res.errorMessage).toBe(
+          i < 3
+            ? 'OpenAI-compatible client not configured (missing base URL or API key)'
+            : 'OpenAI-compatible STT not configured (missing model)',
+        );
+      }
+
+      const breaker = getCircuitBreaker('openai-compatible');
+      expect(breaker.getStats()).toEqual({ name: 'openai-compatible', state: 'closed', failures: 0, successes: 0 });
+      expect(serverHits).toBe(0);
+
+      mode = 'configured';
+      const ok = await service.process(audioPath, 'audio/mpeg');
+      expect(ok.success).toBe(true);
+      expect(ok.content).toBe('transcribed after unconfigured jobs');
+      expect(serverHits).toBe(1);
+      expect(breaker.getStats()).toEqual({ name: 'openai-compatible', state: 'closed', failures: 0, successes: 1 });
+    } finally {
+      compatServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('F2: retry-time pairing failure after a provider 503 stops retries without counting as a breaker failure or reopening a half-open breaker', async () => {
+    let serverMode: '503' | '200' | '400' = '503';
+    const compatServer = Bun.serve({
+      port: 0,
+      fetch: () =>
+        serverMode === '503'
+          ? new Response('temporary outage', { status: 503 })
+          : serverMode === '400'
+            ? new Response('bad audio request', { status: 400 })
+            : Response.json({ text: 'probe ok' }),
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-f2-'));
+    const audioPath = join(dir, 'voice.mp3');
+    await writeFile(audioPath, Buffer.from('mock-audio-bytes'));
+
+    let resolveCalls = 0;
+    let failOnRetry = true;
+    const service = createMediaProcessingService({
+      geminiApiKey: '',
+      defaultLanguage: 'en',
+      resolveAudioProvider: async () => 'openai-compatible',
+      resolveOpenAICompatible: async () => {
+        resolveCalls += 1;
+        if (failOnRetry && resolveCalls >= 2) {
+          throw new Error('Pairing token refresh failed with HTTP 503 (timed out)');
+        }
+        return { baseUrl: `${compatServer.url.origin}/v1`, apiKey: `bearer-${resolveCalls}`, sttModel: 'compat-stt-1' };
+      },
+    });
+
+    try {
+      // Closed breaker: 503 on attempt 0, pairing failure on retry -> stops retries, 0 breaker failures
+      const closedResult = await service.process(audioPath, 'audio/mpeg');
+      expect(closedResult.success).toBe(false);
+      expect(closedResult.errorMessage).toContain('Pairing token refresh failed with HTTP 503');
+      expect(resolveCalls).toBe(2);
+      expect(getCircuitBreaker('openai-compatible').getStats().failures).toBe(0);
+      expect(getCircuitBreaker('openai-compatible').getState()).toBe('closed');
+
+      // Genuine provider failure still counts
+      serverMode = '400';
+      failOnRetry = false;
+      resolveCalls = 0;
+      expect((await service.process(audioPath, 'audio/mpeg')).success).toBe(false);
+      expect(getCircuitBreaker('openai-compatible').getStats().failures).toBe(1);
+
+      // Half-open breaker: 503 on attempt 0, pairing failure on retry -> stays half-open, probe slot released
+      resetAllCircuitBreakers();
+      const halfOpenBreaker = getCircuitBreaker('openai-compatible', { failureThreshold: 1, resetTimeoutMs: 50 });
+      await halfOpenBreaker.execute(() => Promise.reject(new Error('503 Service Unavailable'))).catch(() => {});
+      await Bun.sleep(60);
+      expect(halfOpenBreaker.getState()).toBe('half-open');
+
+      serverMode = '503';
+      failOnRetry = true;
+      resolveCalls = 0;
+      const halfOpenResult = await service.process(audioPath, 'audio/mpeg');
+      expect(halfOpenResult.success).toBe(false);
+      expect(resolveCalls).toBe(2);
+      expect(halfOpenBreaker.getState()).toBe('half-open');
+      expect(halfOpenBreaker.getStats().failures).toBe(1);
+
+      serverMode = '200';
+      failOnRetry = false;
+      resolveCalls = 0;
+      expect((await service.process(audioPath, 'audio/mpeg')).success).toBe(true);
+      expect(halfOpenBreaker.getState()).toBe('closed');
+    } finally {
+      compatServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('F3: retries OpenAI-compatible image description on SDK APIConnectionError with a fresh credential', async () => {
+    const deadServer = Bun.serve({ port: 0, fetch: () => new Response('stopped') });
+    const deadOrigin = deadServer.url.origin;
+    deadServer.stop(true);
+
+    const liveHits: Array<{ authorization: string | null; model: string | null }> = [];
+    const liveServer = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { model?: string };
+        liveHits.push({ authorization: req.headers.get('authorization'), model: body.model ?? null });
+        return visionJson('described after connection error', body.model);
+      },
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-f3-'));
+    const imagePath = join(dir, 'photo.jpg');
+    await writeFile(imagePath, Buffer.from('mock-jpeg-bytes'));
+
+    let resolveCalls = 0;
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        openaiApiKey: '',
+        resolveOpenAICompatible: async () => {
+          resolveCalls += 1;
+          return resolveCalls === 1
+            ? { baseUrl: `${deadOrigin}/v1`, apiKey: 'bearer-img-conn-1', visionModel: 'compat-vision-1' }
+            : { baseUrl: `${liveServer.url.origin}/v1`, apiKey: 'bearer-img-conn-2', visionModel: 'compat-vision-2' };
+        },
+      });
+
+      const result = await service.process(imagePath, 'image/jpeg');
+      expect(result.success).toBe(true);
+      expect(result.model).toBe('compat-vision-2');
+      expect(result.content).toBe('described after connection error');
+      expect(resolveCalls).toBe(2);
+      expect(liveHits).toEqual([{ authorization: 'Bearer bearer-img-conn-2', model: 'compat-vision-2' }]);
+    } finally {
+      liveServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('M2: does not send an image description request after an attempt times out during credential resolution', async () => {
+    const receivedBearers: Array<string | null> = [];
+    const compatServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const auth = req.headers.get('authorization');
+        receivedBearers.push(auth);
+        return auth === 'Bearer attempt-0-bearer'
+          ? new Response('temporary outage', { status: 503 })
+          : visionJson('ok');
+      },
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-m2-'));
+    const imagePath = join(dir, 'photo.jpg');
+    await writeFile(imagePath, Buffer.from('mock-jpeg-bytes'));
+
+    const prevTimeout = process.env.MEDIA_IMAGE_TIMEOUT_MS;
+    process.env.MEDIA_IMAGE_TIMEOUT_MS = '60';
+    let releaseStalledAttempt!: () => void;
+    let attempt1Started!: () => void;
+    const attempt1StartedPromise = new Promise<void>((resolve) => {
+      attempt1Started = resolve;
+    });
+    let resolveCount = 0;
+
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        openaiApiKey: '',
+        resolveOpenAICompatible: async () => {
+          resolveCount += 1;
+          if (resolveCount === 1) {
+            return {
+              baseUrl: `${compatServer.url.origin}/v1`,
+              apiKey: 'attempt-0-bearer',
+              visionModel: 'compat-vision-1',
+            };
+          }
+          if (resolveCount === 2) {
+            attempt1Started();
+            await new Promise<void>((resolve) => {
+              releaseStalledAttempt = resolve;
+            });
+            return {
+              baseUrl: `${compatServer.url.origin}/v1`,
+              apiKey: 'late-abandoned-bearer',
+              visionModel: 'compat-vision-1',
+            };
+          }
+          return {
+            baseUrl: `${compatServer.url.origin}/v1`,
+            apiKey: 'attempt-2-bearer',
+            visionModel: 'compat-vision-1',
+          };
+        },
+      });
+
+      const procPromise = service.process(imagePath, 'image/jpeg');
+      await attempt1StartedPromise;
+      await Bun.sleep(100);
+      releaseStalledAttempt();
+
+      const result = await procPromise;
+      await Bun.sleep(50);
+
+      expect(receivedBearers).not.toContain('Bearer late-abandoned-bearer');
+      expect(result.success).toBe(true);
+    } finally {
+      if (prevTimeout === undefined) Reflect.deleteProperty(process.env, 'MEDIA_IMAGE_TIMEOUT_MS');
+      else process.env.MEDIA_IMAGE_TIMEOUT_MS = prevTimeout;
+      compatServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

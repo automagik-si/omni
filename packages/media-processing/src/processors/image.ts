@@ -50,6 +50,44 @@ class PairingVisionResolutionError extends Error {
   }
 }
 
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(toAbortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(toAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function withAttemptAbort<T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => controller.abort(new Error(`Operation timed out after ${timeoutMs}ms`)), timeoutMs)
+      : undefined;
+  try {
+    return await fn(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) throw toAbortError(controller.signal);
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Image processor using Gemini Vision with OpenAI fallback
  */
@@ -141,9 +179,25 @@ export class ImageProcessor extends BaseProcessor {
 
   private async resolveOpenAICompatibleSafely(): Promise<{ compat: OpenAICompatibleConfig; error?: string }> {
     try {
-      return { compat: await this.resolveOpenAICompatibleConfig() };
+      const compat = await withAttemptAbort(getMediaTimeouts().imageTimeoutMs, async (signal) => {
+        const resolved = await raceWithAbort(this.resolveOpenAICompatibleConfig(), signal);
+        if (signal.aborted) throw toAbortError(signal);
+        return resolved;
+      });
+      return { compat };
     } catch (error) {
       return { compat: {}, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private async resolveOpenAICompatibleForRetry(signal: AbortSignal): Promise<OpenAICompatibleConfig> {
+    try {
+      const compat = await raceWithAbort(this.resolveOpenAICompatibleConfig(), signal);
+      if (signal.aborted) throw toAbortError(signal);
+      return compat;
+    } catch (error) {
+      if (signal.aborted) throw toAbortError(signal);
+      throw new PairingVisionResolutionError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -322,59 +376,52 @@ export class ImageProcessor extends BaseProcessor {
     try {
       const { text, inputTokens, outputTokens, model } = await this.executeWithResilience(
         'openai-compatible',
-        async () => {
-          const currentAttempt = attemptIndex++;
-          let compat: OpenAICompatibleConfig;
-          if (currentAttempt === 0) {
-            compat = initialCompat;
-          } else {
-            try {
-              compat = await this.resolveOpenAICompatibleConfig();
-            } catch (error) {
-              throw new PairingVisionResolutionError(error instanceof Error ? error.message : String(error));
+        () =>
+          withAttemptAbort(timeouts.imageTimeoutMs, async (signal) => {
+            const currentAttempt = attemptIndex++;
+            const compat = currentAttempt === 0 ? initialCompat : await this.resolveOpenAICompatibleForRetry(signal);
+            if (signal.aborted) throw toAbortError(signal);
+
+            const resolvedModel = compat.visionModel?.trim();
+            if (resolvedModel) lastResolvedModel = resolvedModel;
+            const client = this.createOpenAICompatibleClient(compat);
+            if (!client || !resolvedModel) {
+              throw new OpenAICompatibleVisionConfigError(
+                'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',
+                resolvedModel || 'unknown',
+              );
             }
-          }
 
-          const resolvedModel = compat.visionModel?.trim();
-          if (resolvedModel) {
-            lastResolvedModel = resolvedModel;
-          }
-          const client = this.createOpenAICompatibleClient(compat);
-          if (!client || !resolvedModel) {
-            throw new OpenAICompatibleVisionConfigError(
-              'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',
-              resolvedModel || 'unknown',
-            );
-          }
-
-          const response = await client.chat.completions.create({
-            model: resolvedModel,
-            messages: [
+            if (signal.aborted) throw toAbortError(signal);
+            const response = await client.chat.completions.create(
               {
-                role: 'user',
-                content: [
-                  { type: 'text', text: prompt },
+                model: resolvedModel,
+                messages: [
                   {
-                    type: 'image_url',
-                    image_url: {
-                      url: dataUrl,
-                      detail: 'high',
-                    },
+                    role: 'user',
+                    content: [
+                      { type: 'text', text: prompt },
+                      { type: 'image_url', image_url: { url: dataUrl, detail: 'high' } },
+                    ],
                   },
                 ],
+                max_completion_tokens: 1024,
               },
-            ],
-            max_completion_tokens: 1024,
-          });
+              { signal },
+            );
 
-          return {
-            text: response.choices[0]?.message?.content ?? '',
-            inputTokens: response.usage?.prompt_tokens ?? 0,
-            outputTokens: response.usage?.completion_tokens ?? 0,
-            model: resolvedModel,
-          };
+            return {
+              text: response.choices[0]?.message?.content ?? '',
+              inputTokens: response.usage?.prompt_tokens ?? 0,
+              outputTokens: response.usage?.completion_tokens ?? 0,
+              model: resolvedModel,
+            };
+          }),
+        {
+          timeoutMs: 0,
+          shouldCountFailure: (error) =>
+            !(error instanceof PairingVisionResolutionError || error instanceof OpenAICompatibleVisionConfigError),
         },
-        { timeoutMs: timeouts.imageTimeoutMs },
       );
 
       return {
