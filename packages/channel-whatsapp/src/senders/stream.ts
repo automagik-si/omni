@@ -216,7 +216,7 @@ export class WhatsAppStreamSender implements StreamSender {
     }
 
     // The placeholder now holds its final text: record it once (#1891)
-    await this.notifyDelivered(this.messageId, firstChunk, this.replyToMessageId);
+    this.notifyDelivered(this.messageId, firstChunk, this.replyToMessageId);
     await this.sendChunksFrom(chunks, 1);
   }
 
@@ -261,7 +261,7 @@ export class WhatsAppStreamSender implements StreamSender {
       const result = await this.getSock().sendMessage(this.jid, { text }, quoted);
       if (result?.key?.id) this.onSent?.(result.key.id);
       this.firstMessageSent = true;
-      if (result?.key?.id) await this.notifyDelivered(result.key.id, text, quoteId);
+      if (result?.key?.id) this.notifyDelivered(result.key.id, text, quoteId);
     } catch (err) {
       log.error('Failed to send message during stream', {
         jid: this.jid,
@@ -270,12 +270,17 @@ export class WhatsAppStreamSender implements StreamSender {
     }
   }
 
-  /** Report a delivered bubble; a failed report never fails the stream. */
-  private async notifyDelivered(messageId: string, text: string, replyToId?: string): Promise<void> {
-    try {
-      await this.onDelivered?.(messageId, text, replyToId);
-    } catch (err) {
+  /**
+   * Report a delivered bubble without blocking the send queue: a slow or failed
+   * report never delays the next bubble or the end of the stream.
+   */
+  private notifyDelivered(messageId: string, text: string, replyToId?: string): void {
+    const warn = (err: unknown) =>
       log.warn('Failed to report delivered stream message', { jid: this.jid, messageId, error: String(err) });
+    try {
+      this.onDelivered?.(messageId, text, replyToId)?.catch(warn);
+    } catch (err) {
+      warn(err);
     }
   }
 

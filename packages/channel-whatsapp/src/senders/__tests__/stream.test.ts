@@ -463,4 +463,19 @@ describe('WhatsAppStreamSender onDelivered (#1891 message.sent)', () => {
     await sender.onFinal({ phase: 'final', content: 'One.\n\nTwo.' });
     expect(mockSocket.sent).toHaveLength(2);
   });
+
+  test('a report that never settles does not hold back later bubbles or the end of the stream', async () => {
+    const mockSocket = createMockSocket();
+    const reported: string[] = [];
+    const sender = new WhatsAppStreamSender(() => mockSocket.sock, JID, undefined, 'dm', {
+      onDelivered: (id) => {
+        reported.push(id);
+        return new Promise<void>(() => {});
+      },
+    });
+    await sender.onContentDelta({ phase: 'content', content: 'One.' });
+    await sender.onFinal({ phase: 'final', content: 'One.\n\nTwo.' });
+    expect(mockSocket.sent).toHaveLength(2);
+    expect(reported).toEqual(['msg-100', 'msg-101']);
+  });
 });
