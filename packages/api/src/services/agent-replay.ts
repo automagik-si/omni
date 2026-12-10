@@ -354,7 +354,11 @@ export class AgentReplayService {
     await runTenantWorkDb(this.pool, trustedTenantId, () =>
       this.db
         .update(instances)
-        .set({ lastSeenAt: timestamp ?? new Date() })
+        // Never backward: a disconnect during the reconnect settle wait may already
+        // have stored a later time than the replay's connect time. GREATEST skips NULL.
+        .set({
+          lastSeenAt: sql`GREATEST(${instances.lastSeenAt}, ${(timestamp ?? new Date()).toISOString()}::timestamptz)`,
+        })
         .where(eq(instances.id, instanceId)),
     );
   }
