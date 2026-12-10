@@ -1037,6 +1037,10 @@ export async function setupMediaProcessor(eventBus: EventBus, db: Database, serv
     documentPrompt,
     geminiVisionModel,
     openaiVisionModel,
+    openaiCompatibleBaseUrl,
+    openaiCompatibleApiKey,
+    openaiCompatibleSttModel,
+    openaiCompatibleVisionModel,
   ] = await Promise.all([
     services.settings.getSecret('groq.api_key', 'GROQ_API_KEY'),
     services.settings.getSecret('openai.api_key', 'OPENAI_API_KEY'),
@@ -1051,6 +1055,10 @@ export async function setupMediaProcessor(eventBus: EventBus, db: Database, serv
     services.settings.getString('prompt.document_ocr'),
     services.settings.getString('media.gemini.model', 'GEMINI_MEDIA_MODEL', GEMINI_MODEL),
     services.settings.getString('media.openai.vision_model', 'OPENAI_VISION_MODEL', OPENAI_VISION_MODEL),
+    services.settings.getString('openai_compatible.base_url', 'OPENAI_COMPATIBLE_BASE_URL'),
+    services.settings.getSecret('openai_compatible.api_key', 'OPENAI_COMPATIBLE_API_KEY'),
+    services.settings.getString('stt.openai_compatible.model', 'OPENAI_COMPATIBLE_STT_MODEL'),
+    services.settings.getString('media.openai_compatible.vision_model', 'OPENAI_COMPATIBLE_VISION_MODEL'),
   ]);
 
   const mediaService = createMediaProcessingService({
@@ -1063,6 +1071,10 @@ export async function setupMediaProcessor(eventBus: EventBus, db: Database, serv
     geminiAudioModel: geminiAudioModel ?? GEMINI_AUDIO_MODEL,
     geminiVisionModel: geminiVisionModel ?? GEMINI_MODEL,
     openaiVisionModel: openaiVisionModel ?? OPENAI_VISION_MODEL,
+    openaiCompatibleBaseUrl: openaiCompatibleBaseUrl ?? undefined,
+    openaiCompatibleApiKey: openaiCompatibleApiKey ?? undefined,
+    openaiCompatibleSttModel: openaiCompatibleSttModel ?? undefined,
+    openaiCompatibleVisionModel: openaiCompatibleVisionModel ?? undefined,
     audioPrompt: audioPrompt ?? undefined,
   });
   const mediaStorage = new MediaStorageService(db);

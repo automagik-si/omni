@@ -232,6 +232,10 @@ export class BatchJobService {
         audioModel,
         geminiAudioModel,
         audioPrompt,
+        openaiCompatibleBaseUrl,
+        openaiCompatibleApiKey,
+        openaiCompatibleSttModel,
+        openaiCompatibleVisionModel,
       ] = await Promise.all([
         this.settings.getSecret('groq.api_key', 'GROQ_API_KEY'),
         this.settings.getSecret('openai.api_key', 'OPENAI_API_KEY'),
@@ -241,6 +245,10 @@ export class BatchJobService {
         this.settings.getString('stt.openai.model', 'OPENAI_STT_MODEL', 'gpt-4o-transcribe'),
         this.settings.getString('stt.gemini.model', 'GEMINI_STT_MODEL', GEMINI_AUDIO_MODEL),
         this.settings.getString('prompt.audio_transcription'),
+        this.settings.getString('openai_compatible.base_url', 'OPENAI_COMPATIBLE_BASE_URL'),
+        this.settings.getSecret('openai_compatible.api_key', 'OPENAI_COMPATIBLE_API_KEY'),
+        this.settings.getString('stt.openai_compatible.model', 'OPENAI_COMPATIBLE_STT_MODEL'),
+        this.settings.getString('media.openai_compatible.vision_model', 'OPENAI_COMPATIBLE_VISION_MODEL'),
       ]);
       config = {
         groqApiKey: groqApiKey ?? undefined,
@@ -251,6 +259,10 @@ export class BatchJobService {
         audioModel: audioModel ?? 'gpt-4o-transcribe',
         geminiAudioModel: geminiAudioModel ?? GEMINI_AUDIO_MODEL,
         audioPrompt: audioPrompt ?? undefined,
+        openaiCompatibleBaseUrl: openaiCompatibleBaseUrl ?? undefined,
+        openaiCompatibleApiKey: openaiCompatibleApiKey ?? undefined,
+        openaiCompatibleSttModel: openaiCompatibleSttModel ?? undefined,
+        openaiCompatibleVisionModel: openaiCompatibleVisionModel ?? undefined,
       };
     }
 
