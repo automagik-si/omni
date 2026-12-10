@@ -557,7 +557,7 @@ describe('AgentReplayService replay max age', () => {
 });
 
 describe('AgentReplayService reconnect settle', () => {
-  test('waits the settle time before it reads the instance', async () => {
+  test('reads the instance, then waits the settle time', async () => {
     const order: string[] = [];
     const db = createMockDb([createMockInstance({ lastSeenAt: new Date(Date.now() - 60_000) })], []);
     const select = db.select;
@@ -573,8 +573,26 @@ describe('AgentReplayService reconnect settle', () => {
     await service.onInstanceConnect('inst-1');
 
     expect(sleep).toHaveBeenCalledTimes(1);
-    expect(order[0]).toBe('sleep:180000');
-    expect(order[1]).toBe('select');
+    expect(order[0]).toBe('select');
+    expect(order[1]).toBe('sleep:180000');
+  });
+
+  test('keeps the replay lower bound when the instance disconnects during the wait', async () => {
+    const lastSeenAt = new Date(Date.now() - 60 * 60 * 1000);
+    const instance = createMockInstance({ lastSeenAt });
+    const db = createMockDb([instance], []);
+    // A disconnect during the wait moves lastSeenAt forward, as the disconnect handler does.
+    const sleep = async () => {
+      instance.lastSeenAt = new Date();
+    };
+    const service = new AgentReplayService(db, createMockEventBus(), 2 * 60 * 60 * 1000, 180_000, sleep);
+    const replay = mock(service.replayMissedMessages.bind(service));
+    service.replayMissedMessages = replay;
+
+    await service.onInstanceConnect('inst-1');
+
+    const [options] = replay.mock.calls[0] as unknown as [{ since?: Date }];
+    expect(options.since?.getTime()).toBe(lastSeenAt.getTime());
   });
 
   test('replays only messages that arrived before the connect, not those that arrived during the wait', async () => {

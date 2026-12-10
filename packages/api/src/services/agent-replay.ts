@@ -148,9 +148,8 @@ export class AgentReplayService {
    */
   async onInstanceConnect(instanceId: string, trustedTenantId?: string | null): Promise<void> {
     // Only messages that arrived before this connect are candidates; later ones
-    // reach the dispatcher live. Wait first so turns in flight can finish.
+    // reach the dispatcher live.
     const connectedAt = new Date();
-    if (this.reconnectSettleMs > 0) await this.sleep(this.reconnectSettleMs);
 
     // Discrete DB block: the instance read. Its own short worker scope, closed
     // before anything else happens.
@@ -192,6 +191,10 @@ export class AgentReplayService {
       await this.updateLastSeenAt(instanceId, undefined, trustedTenantId);
       return;
     }
+
+    // Wait so turns in flight can finish. `since` is read before the wait: a
+    // disconnect during it moves lastSeenAt forward and would skip the window.
+    if (this.reconnectSettleMs > 0) await this.sleep(this.reconnectSettleMs);
 
     log.info('Starting replay on reconnect', {
       instanceId,
