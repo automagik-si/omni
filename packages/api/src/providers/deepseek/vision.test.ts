@@ -17,7 +17,10 @@ function createSettings(values: Record<string, string | undefined> = {}) {
 }
 
 describe('DeepSeekVisionProvider', () => {
+  const originalFetch = globalThis.fetch;
+
   afterEach(() => {
+    globalThis.fetch = originalFetch;
     mock.restore();
   });
 
