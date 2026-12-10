@@ -14,6 +14,10 @@ export type Person = components['schemas']['Person'];
 export type Event = components['schemas']['Event'];
 export type AccessRule = components['schemas']['AccessRule'];
 export type Setting = components['schemas']['Setting'];
+export type PairingStartResponse = components['schemas']['PairingStartResponse'];
+export type PairingPollResponse = components['schemas']['PairingPollResponse'];
+export type PairingStatus = components['schemas']['PairingStatus'];
+export type PairingUnpairResponse = components['schemas']['PairingUnpairResponse'];
 export type ChatMessage = components['schemas']['ChatMessage'];
 export type ChatCoverage = components['schemas']['ChatCoverage'];
 export type Provider = components['schemas']['Provider'];
@@ -5056,6 +5060,47 @@ export function createOmniClient(config: OmniClientConfig) {
       async unsetChat(id: string): Promise<void> {
         const resp = await apiFetch(`${baseUrl}/api/v2/follow-up/chats/${id}`, { method: 'DELETE' });
         if (!resp.ok) throw OmniApiError.from(await resp.json().catch(() => ({})), resp.status);
+      },
+    },
+
+    // ========================================================================
+    // INSTALL PAIRING (RFC-0008, issue #1916)
+    // ========================================================================
+
+    /**
+     * Install-wide OAuth device-code pairing (unlocked global settings admin only)
+     */
+    pairing: {
+      /** Read current install pairing status */
+      async status(): Promise<PairingStatus> {
+        const { data, error, response } = await client.GET('/pairing');
+        throwIfError(response, error);
+        if (!data?.data) throw new OmniApiError('Empty pairing status response', 'INTERNAL_ERROR', undefined, 502);
+        return data.data;
+      },
+
+      /** Start an RFC 8628 device authorization flow */
+      async start(): Promise<PairingStartResponse> {
+        const { data, error, response } = await client.POST('/pairing/start', { body: {} });
+        throwIfError(response, error);
+        if (!data?.data) throw new OmniApiError('Empty pairing start response', 'INTERNAL_ERROR', undefined, 502);
+        return data.data;
+      },
+
+      /** Poll an in-progress install device authorization */
+      async poll(): Promise<PairingPollResponse> {
+        const { data, error, response } = await client.POST('/pairing/poll', { body: {} });
+        throwIfError(response, error);
+        if (!data?.data) throw new OmniApiError('Empty pairing poll response', 'INTERNAL_ERROR', undefined, 502);
+        return data.data;
+      },
+
+      /** Clear local pairing state and revoke best-effort at the authorization server */
+      async unpair(): Promise<PairingUnpairResponse> {
+        const { data, error, response } = await client.DELETE('/pairing');
+        throwIfError(response, error);
+        if (!data?.data) throw new OmniApiError('Empty pairing unpair response', 'INTERNAL_ERROR', undefined, 502);
+        return data.data;
       },
     },
 

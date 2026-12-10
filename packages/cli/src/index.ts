@@ -47,6 +47,7 @@ import { createMultitenancyCommand } from './commands/multitenancy.js';
 import { createMusicCommand } from './commands/music.js';
 import { createOpenCommand } from './commands/open.js';
 import { createApproveCommand, createClaimCommand } from './commands/owner.js';
+import { createPairCommand } from './commands/pair.js';
 import { createPayloadsCommand } from './commands/payloads.js';
 import { createPersonsCommand } from './commands/persons.js';
 import { createPromptsCommand } from './commands/prompts.js';
@@ -442,6 +443,12 @@ const COMMANDS: CommandDef[] = [
   },
   { create: createEventsCommand, category: 'standard', helpGroup: 'System', helpDescription: 'Query message history' },
   { create: createAuthCommand, category: 'core', helpGroup: 'System', helpDescription: 'Authentication management' },
+  {
+    create: createPairCommand,
+    category: 'standard',
+    helpGroup: 'System',
+    helpDescription: 'Pair this install for model access (status, unpair)',
+  },
   {
     create: createMultitenancyCommand,
     category: 'advanced',

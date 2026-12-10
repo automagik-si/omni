@@ -348,6 +348,14 @@ const CLI_COMMANDS: Record<string, string> = {
     'tenants keys issue-root <tenant-id> --principal --membership --role --name --scopes --expires --rate-limit --budget --reason',
 
   // ============================================================================
+  // INSTALL PAIRING (RFC-0008, issue #1916)
+  // ============================================================================
+  'pairing.status': 'pair status',
+  'pairing.start': 'pair',
+  'pairing.poll': 'pair',
+  'pairing.unpair': 'pair unpair',
+
+  // ============================================================================
   // SYSTEM
   // ============================================================================
   'system.health': 'status',

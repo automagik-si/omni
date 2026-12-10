@@ -1132,6 +1132,23 @@ const OWNER_JUSTIFICATION =
   'device keys can never carry; answers 409 when login is off (always with multitenancy on). It reads no tenant ' +
   'row. Deployment-wide by nature, so platform-admin.';
 
+/**
+ * Install-wide OAuth device-code pairing (RFC-0008, routes/v2/pairing.ts).
+ * Operates on the singleton `install_pairing` table, which serves the whole
+ * install and has no tenant column; tenant credentials and locked keys are refused.
+ */
+const PAIRING_ROUTES: readonly RouteKey[] = [
+  'DELETE /api/v2/pairing',
+  'GET /api/v2/pairing',
+  'POST /api/v2/pairing/poll',
+  'POST /api/v2/pairing/start',
+];
+
+const PAIRING_JUSTIFICATION =
+  'Install-wide OAuth device-code pairing (RFC-0008). Operates on the singleton install_pairing table, which ' +
+  'has no tenant_id column and serves the whole install. Requires settings:write and refuses tenant credentials ' +
+  'and every resource lock; no tenant-owned data is read, and no tokens or device codes are returned.';
+
 const OBSERVABILITY_JUSTIFICATION =
   'Process-level observability aggregated across every tenant the deployment serves: Prometheus counters and ' +
   'the in-process log ring buffer. There is no per-tenant row to scope, and the values themselves are ' +
@@ -1198,6 +1215,11 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnershipDeclaration[] = [
     route,
     class: 'platform-admin' as const,
     justification: OWNER_JUSTIFICATION,
+  })),
+  ...PAIRING_ROUTES.map((route) => ({
+    route,
+    class: 'platform-admin' as const,
+    justification: PAIRING_JUSTIFICATION,
   })),
   ...PUBLIC_PRIVACY_CONTRACTS,
 ];
