@@ -175,7 +175,10 @@ mediaRoutes.post('/tts', zValidator('json', ttsRequestSchema), async (c) => {
 const sttRequestSchema = z.object({
   audioBase64: z.string().min(1).describe('Base64-encoded audio data'),
   mimeType: z.string().min(1).describe('Audio MIME type (e.g. "audio/ogg", "audio/mpeg", "audio/wav")'),
-  provider: z.string().optional().describe('Provider name (openai, gemini, groq). Defaults to config default.'),
+  provider: z
+    .string()
+    .optional()
+    .describe('Provider name (openai, gemini, groq, openai-compatible). Defaults to config default.'),
   language: z.string().optional().describe('BCP-47 language hint (e.g. "en", "pt-BR")'),
   timestamps: z.boolean().optional().describe('Include word/segment timestamps in response'),
   model: z.string().optional().describe('Model override (provider-specific)'),
@@ -188,8 +191,9 @@ const sttRequestSchema = z.object({
  * POST /media/stt - Transcribe audio to text via the registered provider.
  *
  * Resolves the STT provider via the provider registry (explicit `provider`
- * param > `stt.provider` setting > first registered). Audio is supplied as
- * base64 in JSON to stay consistent with `/media/tts`.
+ * param > `stt.provider` setting > first registered). A named provider that is
+ * not registered answers 400 instead of falling back to another one. Audio is
+ * supplied as base64 in JSON to stay consistent with `/media/tts`.
  *
  * This endpoint powers the `omni listen` verb.
  */
