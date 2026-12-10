@@ -48,6 +48,13 @@ describe('retry', () => {
       expect(isTransientError(new RealOpenAI.APIConnectionError({}))).toBe(true);
     });
 
+    it('detects an SDK APIConnectionError whose class a bundler renamed with a numeric suffix (#1928)', () => {
+      // `bun build` renames colliding classes (several SDKs declare APIConnectionError) to
+      // APIConnectionError2, APIConnectionError3, ...; the SDK leaves `name` as 'Error'.
+      class APIConnectionError3 extends Error {}
+      expect(isTransientError(new APIConnectionError3('Connection error.'))).toBe(true);
+    });
+
     it('detects OpenAI SDK APIConnectionError by constructor name without retrying 409 Conflict', () => {
       class APIConnectionError extends Error {}
       expect(isTransientError(new APIConnectionError('upstream dropped'))).toBe(true);
