@@ -36,7 +36,7 @@ const SINGLETON_ID = 'default';
 const REVOKED_STATUS = 'revoked';
 
 /** Fixed reason media and STT fail with while the install's pairing stays revoked. */
-export const PAIRING_REVOKED_MESSAGE = 'Install pairing was revoked by the authorization server; pair again or unpair';
+const PAIRING_REVOKED_MESSAGE = 'Install pairing was revoked by the authorization server; pair again or unpair';
 const PAIRING_LOCK_KEY = 'omni:install-pairing';
 const DEFAULT_CLIENT_ID = 'omni-device';
 const PAIRING_SCOPE = 'openid profile offline_access';
