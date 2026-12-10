@@ -209,6 +209,8 @@ describe('audio: OpenAI-compatible lane in use', () => {
     expect(result.success).toBe(false);
     expect(result.provider).toBe('openai-compatible');
     expect(result.errorMessage).toContain('400');
+    // The server's error body never reaches the job's error message.
+    expect(result.errorMessage).not.toContain('compatible server rejected the request');
     expect(vendorHits.filter((hit) => !hit.startsWith('compat:'))).toEqual([]);
     expect(vendorHits.length).toBeGreaterThan(0);
   });

@@ -19,6 +19,7 @@ import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 import Groq from 'groq-sdk';
 import type { Uploadable } from 'openai/uploads';
+import { z } from 'zod';
 
 import { GEMINI_AUDIO_MODEL, GROQ_WHISPER_MODEL, OPENAI_AUDIO_CHAT_MODEL, OPENAI_TRANSCRIBE_MODEL } from '../models';
 import { calculateCost, resolvePricingModel } from '../pricing';
@@ -818,16 +819,35 @@ export interface OpenAICompatibleTranscriptionRequest {
   signal?: AbortSignal;
 }
 
+/** The server's answer, validated before anything reads it. Null fields count as absent. */
+const OpenAICompatibleTranscriptionResponseSchema = z.object({
+  text: z.string(),
+  language: z.string().nullish(),
+  segments: z
+    .array(
+      z.object({
+        text: z.string().nullish(),
+        start: z.number().nullish(),
+        end: z.number().nullish(),
+      }),
+    )
+    .nullish(),
+});
+
 export interface OpenAICompatibleTranscription {
   text: string;
   language?: string;
   segments?: Array<{ text?: string; start?: number; end?: number }>;
 }
 
+/** Fixed message for an answer that does not match the schema; the body never reaches it. */
+const UNEXPECTED_TRANSCRIPTION_RESPONSE = 'OpenAI-compatible transcription returned an unexpected response';
+
 /**
  * Send audio to an OpenAI-compatible transcription server. Shared by the media job and the
  * API's `openai-compatible` STT provider so both talk to the server the same way. Throws on a
- * non-2xx answer; never falls back to another server.
+ * non-2xx answer or an answer that fails the schema; never falls back to another server. Error
+ * messages carry the HTTP status only: the server's body may echo the credential.
  */
 export async function requestOpenAICompatibleTranscription(
   request: OpenAICompatibleTranscriptionRequest,
@@ -848,13 +868,26 @@ export async function requestOpenAICompatibleTranscription(
     signal: request.signal,
   });
   if (!response.ok) {
-    throw new Error(`OpenAI-compatible transcription error (${response.status}): ${await response.text()}`);
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`OpenAI-compatible transcription failed (HTTP ${response.status})`);
   }
-  const data = (await response.json()) as OpenAICompatibleTranscription;
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error(UNEXPECTED_TRANSCRIPTION_RESPONSE);
+  }
+  const parsed = OpenAICompatibleTranscriptionResponseSchema.safeParse(body);
+  if (!parsed.success) throw new Error(UNEXPECTED_TRANSCRIPTION_RESPONSE);
+  const data = parsed.data;
   return {
-    text: data.text ?? '',
-    language: data.language,
-    segments: Array.isArray(data.segments) ? data.segments : undefined,
+    text: data.text,
+    language: data.language ?? undefined,
+    segments: data.segments?.map((s) => ({
+      text: s.text ?? undefined,
+      start: s.start ?? undefined,
+      end: s.end ?? undefined,
+    })),
   };
 }
 

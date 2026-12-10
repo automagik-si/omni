@@ -11,6 +11,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock } from 'bun:test';
+import { type LogEntry, configureLogging, getLogBuffer, getLogConfig } from '@omni/core';
 import { Hono } from 'hono';
 import { OpenAICompatibleSttProvider } from '../../../providers/openai-compatible/stt';
 import { providerRegistry } from '../../../providers/registry';
@@ -36,6 +37,11 @@ function textField(form: { get(name: string): unknown }, name: string): string |
 let compatServer: ReturnType<typeof Bun.serve>;
 let captured: CapturedRequest[] = [];
 let compatStatus = 200;
+/** Body the mock answers with; `undefined` keeps the default per status. */
+let compatBody: unknown;
+
+/** A string that must never leave the upstream error body. */
+const UPSTREAM_MARKER = 'upstream-body-marker-7f3c';
 
 beforeAll(() => {
   compatServer = Bun.serve({
@@ -52,9 +58,10 @@ beforeAll(() => {
         fileSize: file instanceof Blob ? file.size : 0,
       });
       if (compatStatus !== 200) {
-        return Response.json({ error: { message: 'compatible server unavailable' } }, { status: compatStatus });
+        const body = compatBody ?? { error: { message: 'compatible server unavailable' } };
+        return Response.json(body, { status: compatStatus });
       }
-      return Response.json({ text: '  hello from the compatible server  ' });
+      return Response.json(compatBody ?? { text: '  hello from the compatible server  ' });
     },
   });
 });
@@ -62,6 +69,7 @@ beforeAll(() => {
 afterEach(() => {
   captured = [];
   compatStatus = 200;
+  compatBody = undefined;
 });
 
 afterAll(() => {
@@ -102,6 +110,26 @@ function wireRegistry(
     new OpenAICompatibleSttProvider(() => resolveOpenAICompatibleMediaConfig(settings, pairing, 'audio')),
   );
   return { first };
+}
+
+const COMPAT_SETTINGS = {
+  'stt.provider': 'openai-compatible',
+  'openai_compatible.api_key': 'static-compat-key',
+  'stt.openai_compatible.model': 'test-stt-model',
+};
+
+/** Run `fn` while collecting the media route's log entries at every level. */
+async function captureRouteLogs<T>(fn: () => Promise<T>): Promise<{ result: T; entries: LogEntry[] }> {
+  const prevLevel = getLogConfig().level;
+  const entries: LogEntry[] = [];
+  const unsubscribe = getLogBuffer().subscribe((entry) => entries.push(entry), { modules: ['routes:media'] });
+  configureLogging({ level: 'debug' });
+  try {
+    return { result: await fn(), entries };
+  } finally {
+    unsubscribe();
+    configureLogging({ level: prevLevel });
+  }
 }
 
 async function postStt(body: Record<string, unknown> = {}) {
@@ -189,6 +217,66 @@ describe('POST /media/stt — openai-compatible provider', () => {
     expect(json.error.provider).toBe('openai-compatible');
     expect(json.error.message).toContain('503');
     expect(captured).toHaveLength(1);
+    expect(first.transcribe).not.toHaveBeenCalled();
+  });
+
+  it('keeps the upstream error body out of the answer and the log', async () => {
+    compatStatus = 503;
+    compatBody = { error: { message: `bad credential ${UPSTREAM_MARKER}` } };
+    const { first } = wireRegistry({
+      ...COMPAT_SETTINGS,
+      'openai_compatible.base_url': `${compatServer.url.origin}/v1`,
+    });
+
+    const { result: res, entries } = await captureRouteLogs(() => postStt());
+
+    // The failure is logged with its status, without the body.
+    const logged = JSON.stringify(entries);
+    expect(logged).not.toContain(UPSTREAM_MARKER);
+    expect(logged).toContain('HTTP 503');
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(text).not.toContain(UPSTREAM_MARKER);
+    const json = JSON.parse(text) as { error: { code: string; message: string } };
+    expect(json.error.code).toBe('STT_TRANSCRIPTION_FAILED');
+    expect(json.error.message).toBe('OpenAI-compatible transcription failed (HTTP 503)');
+    expect(first.transcribe).not.toHaveBeenCalled();
+  });
+
+  it('fails the request when the compatible server answers text that is not a string', async () => {
+    compatBody = { text: 42, note: UPSTREAM_MARKER };
+    const { first } = wireRegistry({
+      ...COMPAT_SETTINGS,
+      'openai_compatible.base_url': `${compatServer.url.origin}/v1`,
+    });
+
+    const res = await postStt();
+
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(text).not.toContain(UPSTREAM_MARKER);
+    const json = JSON.parse(text) as { error: { code: string; message: string } };
+    expect(json.error.code).toBe('STT_TRANSCRIPTION_FAILED');
+    expect(json.error.message).toBe('OpenAI-compatible transcription returned an unexpected response');
+    expect(captured).toHaveLength(1);
+    expect(first.transcribe).not.toHaveBeenCalled();
+  });
+
+  it('fails the request when a returned segment has text that is not a string', async () => {
+    compatBody = { text: 'hello', language: 'en', segments: [{ text: 7, start: 0, end: 1 }] };
+    const { first } = wireRegistry({
+      ...COMPAT_SETTINGS,
+      'openai_compatible.base_url': `${compatServer.url.origin}/v1`,
+    });
+
+    const res = await postStt({ timestamps: true });
+
+    expect(res.status).toBe(500);
+    const json = (await res.json()) as { error: { code: string; message: string } };
+    expect(json.error.code).toBe('STT_TRANSCRIPTION_FAILED');
+    expect(json.error.message).toBe('OpenAI-compatible transcription returned an unexpected response');
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.responseFormat).toBe('verbose_json');
     expect(first.transcribe).not.toHaveBeenCalled();
   });
 
