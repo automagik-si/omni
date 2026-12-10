@@ -13,7 +13,7 @@ import OpenAI from 'openai';
 import { GEMINI_MODEL as DEFAULT_GEMINI_MEDIA, OPENAI_VISION_MODEL as DEFAULT_OPENAI_VISION } from '../models';
 import { calculateCost } from '../pricing';
 import { IMAGE_DESCRIPTION_PROMPT } from '../prompts';
-import type { ProcessOptions, ProcessingResult } from '../types';
+import type { OpenAICompatibleConfig, ProcessOptions, ProcessingResult } from '../types';
 import { getMediaTimeouts } from '../types';
 import { BaseProcessor } from './base';
 
@@ -52,7 +52,6 @@ export class ImageProcessor extends BaseProcessor {
   private geminiClient: GoogleGenerativeAI | null = null;
   private geminiModel: GenerativeModel | null = null;
   private openaiClient: OpenAI | null = null;
-  private openaiCompatibleClient: OpenAI | null = null;
 
   /** Gemini model for image description: config override -> centralized default */
   private get geminiModelId(): string {
@@ -64,13 +63,22 @@ export class ImageProcessor extends BaseProcessor {
     return this.config.openaiVisionModel ?? DEFAULT_OPENAI_VISION;
   }
 
+  /** Resolve OpenAI-compatible vision settings and bearer credential per message. */
+  private async resolveOpenAICompatibleConfig(): Promise<OpenAICompatibleConfig> {
+    if (this.config.resolveOpenAICompatible) {
+      return (await this.config.resolveOpenAICompatible('image')) ?? {};
+    }
+    return {
+      baseUrl: this.config.openaiCompatibleBaseUrl,
+      apiKey: this.config.openaiCompatibleApiKey,
+      sttModel: this.config.openaiCompatibleSttModel,
+      visionModel: this.config.openaiCompatibleVisionModel,
+    };
+  }
+
   /** Whether all three opt-in OpenAI-compatible vision settings are configured. */
-  private hasOpenAICompatibleVision(): boolean {
-    return Boolean(
-      this.config.openaiCompatibleBaseUrl?.trim() &&
-        this.config.openaiCompatibleApiKey?.trim() &&
-        this.config.openaiCompatibleVisionModel?.trim(),
-    );
+  private hasOpenAICompatibleVision(compat: OpenAICompatibleConfig): boolean {
+    return Boolean(compat.baseUrl?.trim() && compat.apiKey?.trim() && compat.visionModel?.trim());
   }
 
   /**
@@ -97,41 +105,57 @@ export class ImageProcessor extends BaseProcessor {
   }
 
   /**
-   * Get lazy-initialized OpenAI-compatible client (admin-configured baseURL)
+   * Build a per-request OpenAI-compatible client with the freshly resolved
+   * baseURL and bearer credential (never cached across requests so rotated
+   * pairing tokens and setting updates take effect immediately).
    */
-  private getOpenAICompatibleClient(): OpenAI | null {
-    if (!this.openaiCompatibleClient && this.hasOpenAICompatibleVision()) {
-      this.openaiCompatibleClient = new OpenAI({
-        apiKey: this.config.openaiCompatibleApiKey?.trim(),
-        baseURL: this.config.openaiCompatibleBaseUrl?.trim().replace(/\/+$/, ''),
-      });
-      this.log.info('OpenAI-compatible vision client initialized');
+  private createOpenAICompatibleClient(compat: OpenAICompatibleConfig): OpenAI | null {
+    if (!this.hasOpenAICompatibleVision(compat)) {
+      return null;
     }
-    return this.openaiCompatibleClient;
+    return new OpenAI({
+      apiKey: compat.apiKey?.trim(),
+      baseURL: compat.baseUrl?.trim().replace(/\/+$/, ''),
+    });
+  }
+
+  private async resolveOpenAICompatibleSafely(): Promise<{ compat: OpenAICompatibleConfig; error?: string }> {
+    try {
+      return { compat: await this.resolveOpenAICompatibleConfig() };
+    } catch (error) {
+      return { compat: {}, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   async process(filePath: string, mimeType: string, options?: ProcessOptions): Promise<ProcessingResult> {
     const startTime = performance.now();
 
-    const hasCompatVision = this.hasOpenAICompatibleVision();
-
-    // Check if any vision API is configured
-    if (!hasCompatVision && !this.config.geminiApiKey && !this.config.openaiApiKey) {
-      return this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
-    }
-
     const basePrompt = options?.prompt ?? IMAGE_DESCRIPTION_PROMPT;
     const prompt = options?.caption ? `${basePrompt}\n\nAdditional context (caption): ${options.caption}` : basePrompt;
+
+    // Read file once we know a vision provider may run (resolve dynamic compat first)
+    let result: ProcessingResult | undefined;
+    const compatResult = await this.resolveOpenAICompatibleSafely();
+    const hasCompat = Boolean(compatResult.error || this.hasOpenAICompatibleVision(compatResult.compat));
+
+    // Check if any vision API is configured
+    if (!hasCompat && !this.config.geminiApiKey && !this.config.openaiApiKey) {
+      return this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
+    }
 
     // Read file
     const imageData = readFileSync(filePath);
 
-    let result: ProcessingResult | undefined;
-
-    // When all three OpenAI-compatible vision settings are explicitly configured, use that server first.
-    // Installs that leave them unset keep today's Gemini -> OpenAI order unchanged.
-    if (hasCompatVision) {
-      result = await this.describeWithOpenAICompatible(imageData, mimeType, prompt);
+    if (compatResult.error) {
+      result = this.createFailedResult(
+        compatResult.error,
+        'openai-compatible',
+        this.config.openaiCompatibleVisionModel?.trim() || 'unknown',
+      );
+    } else if (hasCompat) {
+      // When all three OpenAI-compatible vision settings are configured, use that server first.
+      // Installs that leave them unset keep today's Gemini -> OpenAI order unchanged.
+      result = await this.describeWithOpenAICompatible(compatResult.compat, imageData, mimeType, prompt);
     }
 
     // Try Gemini (primary when OpenAI-compatible is unset; fallback otherwise)
@@ -262,12 +286,13 @@ export class ImageProcessor extends BaseProcessor {
    * Describe image using an admin-configured OpenAI-compatible server with retry + circuit breaker
    */
   private async describeWithOpenAICompatible(
+    compat: OpenAICompatibleConfig,
     imageData: Buffer,
     mimeType: string,
     prompt: string,
   ): Promise<ProcessingResult> {
-    const model = this.config.openaiCompatibleVisionModel?.trim() ?? 'unknown';
-    const client = this.getOpenAICompatibleClient();
+    const model = compat.visionModel?.trim() ?? 'unknown';
+    const client = this.createOpenAICompatibleClient(compat);
     if (!client) {
       return this.createFailedResult(
         'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',

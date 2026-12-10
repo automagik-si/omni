@@ -451,6 +451,16 @@ export const REGISTERED_EGRESS: readonly RegisteredEgress[] = [
       'behind the one-click install callback. Both URLs are module constants, the body is server-built from ' +
       'the verified state and the app credentials, and the tenant cannot influence the destination.',
   },
+  {
+    file: 'packages/api/src/services/pairing.ts',
+    class: 'platform-vendor',
+    sites: 1,
+    justification:
+      'Install pairing OAuth calls (OIDC discovery, RFC 8628 device authorization, token poll/refresh, and ' +
+      'revocation) through one shared transport to the platform-admin `pairing.issuer_url` setting/env and ' +
+      'origin-verified metadata endpoints. Admin-configured, not per-tenant input; a tenant cannot influence ' +
+      'the destination.',
+  },
 
   // --- infra: not egress ----------------------------------------------------
   {

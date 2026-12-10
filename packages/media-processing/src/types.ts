@@ -37,6 +37,25 @@ export interface ProcessingResult {
 }
 
 /**
+ * Media capability requesting OpenAI-compatible credentials.
+ */
+export type OpenAICompatibleMediaCapability = 'audio' | 'image';
+
+/**
+ * Dynamically resolved OpenAI-compatible media settings and credential.
+ */
+export interface OpenAICompatibleConfig {
+  /** Base URL of an OpenAI-compatible media server (admin-set) */
+  baseUrl?: string;
+  /** Bearer credential (static API key or short-lived pairing access token) */
+  apiKey?: string;
+  /** Audio transcription model name for the OpenAI-compatible STT provider */
+  sttModel?: string;
+  /** Vision model name for OpenAI-compatible image description */
+  visionModel?: string;
+}
+
+/**
  * Configuration for processors
  */
 export interface ProcessorConfig {
@@ -68,6 +87,19 @@ export interface ProcessorConfig {
   openaiCompatibleSttModel?: string;
   /** Vision model name for OpenAI-compatible image description */
   openaiCompatibleVisionModel?: string;
+  /**
+   * Optional per-message resolver for OpenAI-compatible settings (base URL,
+   * credential, models). When provided, invoked per media request so pairing,
+   * unpairing, and setting updates take effect with no restart.
+   */
+  resolveOpenAICompatible?: (
+    capability?: OpenAICompatibleMediaCapability,
+  ) => Promise<OpenAICompatibleConfig | undefined> | OpenAICompatibleConfig | undefined;
+  /**
+   * Optional per-message resolver for the preferred audio provider (e.g. when
+   * `stt.provider` changes on a running install without restart).
+   */
+  resolveAudioProvider?: () => Promise<string | undefined> | string | undefined;
   /** Default language for transcription (default: 'pt') */
   defaultLanguage?: string;
   /** Maximum file size in MB (default: 25) */

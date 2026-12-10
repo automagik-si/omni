@@ -36,6 +36,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Services } from '../services';
 import { MediaStorageService } from '../services/media-storage';
+import { resolveOpenAICompatibleMediaConfig } from '../services/pairing';
 import { currentTenantScope, scopedHandle } from '../tenancy/tenant-scope';
 import { runConsumerInTenantContext, runInWorkerTenantScope } from '../tenancy/worker-tenant-context';
 import { hostMatchesSuffix } from '../utils/safe-media-fetch';
@@ -1075,6 +1076,10 @@ export async function setupMediaProcessor(eventBus: EventBus, db: Database, serv
     openaiCompatibleApiKey: openaiCompatibleApiKey ?? undefined,
     openaiCompatibleSttModel: openaiCompatibleSttModel ?? undefined,
     openaiCompatibleVisionModel: openaiCompatibleVisionModel ?? undefined,
+    resolveOpenAICompatible: (capability) =>
+      resolveOpenAICompatibleMediaConfig(services.settings, services.pairing, capability),
+    resolveAudioProvider: async () =>
+      (await services.settings.getString('stt.provider', 'STT_PROVIDER', 'openai')) ?? 'openai',
     audioPrompt: audioPrompt ?? undefined,
   });
   const mediaStorage = new MediaStorageService(db);
