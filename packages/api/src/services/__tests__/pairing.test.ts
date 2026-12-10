@@ -21,11 +21,17 @@ const PAIRING_ENV_KEYS = [
 ] as const;
 
 let previousFetch: typeof globalThis.fetch | undefined;
+let savedPairingEnv: Partial<Record<(typeof PAIRING_ENV_KEYS)[number], string | undefined>> = {};
 
 beforeEach(() => {
   // Guard against sibling suites that overwrite globalThis.fetch without restoring it.
   previousFetch = globalThis.fetch;
   globalThis.fetch = Bun.fetch;
+  savedPairingEnv = {};
+  for (const key of PAIRING_ENV_KEYS) {
+    savedPairingEnv[key] = process.env[key];
+    delete process.env[key];
+  }
 });
 
 afterEach(() => {
@@ -34,8 +40,14 @@ afterEach(() => {
     previousFetch = undefined;
   }
   for (const key of PAIRING_ENV_KEYS) {
-    delete process.env[key];
+    const prev = savedPairingEnv[key];
+    if (prev === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = prev;
+    }
   }
+  savedPairingEnv = {};
 });
 
 function boundStrings(condition: unknown): string[] {
@@ -1213,6 +1225,11 @@ describe('PairingService', () => {
   });
 
   test('resolveOpenAICompatibleMediaConfig derives resource from the captured base URL and honors explicit pairing.resource', async () => {
+    const prevApiKey = process.env.OPENAI_COMPATIBLE_API_KEY;
+    const prevResource = process.env.OMNI_PAIRING_RESOURCE;
+    Reflect.deleteProperty(process.env, 'OPENAI_COMPATIBLE_API_KEY');
+    Reflect.deleteProperty(process.env, 'OMNI_PAIRING_RESOURCE');
+
     const auth = startMockAuthServer({
       initialPollQueue: ['approve'],
       tokenExpiresIn: 60,
@@ -1268,6 +1285,243 @@ describe('PairingService', () => {
       expect(explicitCfg.baseUrl).toBe('https://host-b.example.com/v1');
       expect(explicitCfg.apiKey).toBe('at-for:https://explicit-resource.example.com');
       expect(auth.state.requests.refresh[1]?.params.get('resource')).toBe('https://explicit-resource.example.com');
+    } finally {
+      if (prevApiKey === undefined) Reflect.deleteProperty(process.env, 'OPENAI_COMPATIBLE_API_KEY');
+      else process.env.OPENAI_COMPATIBLE_API_KEY = prevApiKey;
+      if (prevResource === undefined) Reflect.deleteProperty(process.env, 'OMNI_PAIRING_RESOURCE');
+      else process.env.OMNI_PAIRING_RESOURCE = prevResource;
+      auth.stop();
+    }
+  });
+
+  test('A3: allows standard OAuth error codes in PairingServiceError and replaces upstream free text with fixed messages', async () => {
+    let startErrorBody: Record<string, unknown> = {
+      error: 'upstream_secret_stack_trace_leak',
+      error_description: 'do not echo me',
+    };
+    let pollErrorBody: Record<string, unknown> = { error: 'custom_internal_error_text' };
+    let refreshErrorBody: Record<string, unknown> = { error: 'upstream_db_host_internal' };
+    let discoveryIssuer: string | undefined;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req): Promise<Response> {
+        const url = new URL(req.url);
+        const issuer = `${url.origin}/api/auth`;
+        if (url.pathname === '/api/auth/.well-known/openid-configuration') {
+          return Response.json({
+            issuer: discoveryIssuer ?? issuer,
+            device_authorization_endpoint: `${issuer}/oauth2/device/code`,
+            token_endpoint: `${issuer}/oauth2/token`,
+            revocation_endpoint: `${issuer}/oauth2/revoke`,
+          });
+        }
+        if (url.pathname === '/api/auth/oauth2/device/code') {
+          return Response.json(startErrorBody, { status: 400 });
+        }
+        if (url.pathname === '/api/auth/oauth2/token') {
+          const params = new URLSearchParams(await req.text());
+          if (params.get('grant_type') === 'refresh_token') {
+            return Response.json(refreshErrorBody, { status: 400 });
+          }
+          return Response.json(pollErrorBody, { status: 400 });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    const issuerUrl = `${server.url.origin}/api/auth`;
+    const { db, setPairingRow } = makePairingTestDb();
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', issuerUrl);
+    await settings.setValue('pairing.resource', 'https://gateway.example.com');
+    const service = new PairingService(db, settings);
+
+    try {
+      // Non-standard error on start must NOT appear in PairingServiceError message
+      await expect(service.start()).rejects.toThrow('Device authorization start failed with HTTP 400');
+      try {
+        await service.start();
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).not.toContain('upstream_secret_stack_trace_leak');
+        expect(msg).not.toContain('do not echo me');
+      }
+
+      // Standard RFC 6749 error code on start IS allowlisted
+      startErrorBody = { error: 'invalid_client' };
+      await expect(service.start()).rejects.toThrow('Device authorization start failed with HTTP 400 (invalid_client)');
+
+      // Non-standard discovery issuer must NOT echo upstream free text
+      discoveryIssuer = 'https://evil.example.invalid/UPSTREAM_FREE_TEXT';
+      try {
+        await service.discover();
+        throw new Error('expected discover to fail');
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).not.toContain('UPSTREAM_FREE_TEXT');
+      }
+      discoveryIssuer = undefined;
+
+      // Non-standard error on poll must NOT appear
+      setPairingRow({
+        id: 'default',
+        status: 'pending',
+        issuerUrl,
+        clientId: 'omni-device',
+        resource: 'https://gateway.example.com',
+        deviceAuthorizationEndpoint: `${issuerUrl}/oauth2/device/code`,
+        tokenEndpoint: `${issuerUrl}/oauth2/token`,
+        revocationEndpoint: `${issuerUrl}/oauth2/revoke`,
+        deviceCode: 'dev-code-1',
+        userCode: 'ABCD-1234',
+        verificationUri: `${issuerUrl}/device`,
+        verificationUriComplete: null,
+        deviceExpiresAt: new Date(Date.now() + 60_000),
+        pollIntervalSeconds: 5,
+        lastPollAt: null,
+      });
+      try {
+        await service.poll();
+        throw new Error('expected poll to fail');
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).toBe('Device authorization poll failed with HTTP 400');
+        expect(msg).not.toContain('custom_internal_error_text');
+      }
+
+      // Standard error code on poll IS allowlisted
+      pollErrorBody = { error: 'invalid_request' };
+      await expect(service.poll()).rejects.toThrow('Device authorization poll failed with HTTP 400 (invalid_request)');
+
+      // Non-standard error on refresh must NOT appear
+      setPairingRow({
+        id: 'default',
+        status: 'paired',
+        issuerUrl,
+        clientId: 'omni-device',
+        resource: 'https://gateway.example.com',
+        deviceAuthorizationEndpoint: `${issuerUrl}/oauth2/device/code`,
+        tokenEndpoint: `${issuerUrl}/oauth2/token`,
+        revocationEndpoint: `${issuerUrl}/oauth2/revoke`,
+        accessToken: 'at-old',
+        accessTokenExpiresAt: new Date(Date.now() - 60_000),
+        refreshToken: 'rt-1',
+        pairedAt: new Date(),
+        lastRefreshAt: new Date(Date.now() - 120_000),
+      });
+      try {
+        await service.getAccessToken();
+        throw new Error('expected refresh to fail');
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).toBe('Pairing token refresh failed with HTTP 400');
+        expect(msg).not.toContain('upstream_db_host_internal');
+      }
+
+      // Standard error code on refresh IS allowlisted
+      refreshErrorBody = { error: 'invalid_target' };
+      await expect(service.getAccessToken()).rejects.toThrow(
+        'Pairing token refresh failed with HTTP 400 (invalid_target)',
+      );
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('C1: bounds huge expires_in (e.g. 1e20) on refresh so accessTokenExpiresAt is a valid Date and rotated token persists', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshResponseOverride: ({ accessToken, refreshToken }) => ({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: 1e20,
+        grant_id: 'grant-001',
+      }),
+    });
+    const { db, getPairingRow } = makePairingTestDb({
+      onPairingWrite: (op, values) => {
+        if (op === 'update' && values.accessTokenExpiresAt instanceof Date) {
+          if (Number.isNaN(values.accessTokenExpiresAt.getTime())) {
+            throw new Error('invalid input syntax for type timestamp with time zone: "Invalid Date"');
+          }
+        }
+      },
+    });
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('pairing.resource', 'https://gateway.example.com');
+
+    let nowMs = 1_700_000_000_000;
+    const service = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await service.start();
+      await service.poll();
+
+      nowMs += 45_000;
+      const token = await service.getAccessToken();
+      expect(token).toBe('at-refreshed-2');
+
+      const row = getPairingRow();
+      expect(row?.refreshToken).toBe('rt-2');
+      const expiresAt = row?.accessTokenExpiresAt as Date;
+      expect(expiresAt).toBeInstanceOf(Date);
+      expect(Number.isFinite(expiresAt.getTime())).toBe(true);
+      expect(expiresAt.getTime()).toBeGreaterThan(nowMs);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('C2: rechecks access token expiry after slow save retries and throws a retryable error while keeping committed refresh token', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 60,
+    });
+    let nowMs = 1_700_000_000_000;
+    let failOnceAndAdvanceClock = false;
+    const { db, getPairingRow } = makePairingTestDb({
+      onPairingWrite: (op) => {
+        if (op === 'update' && failOnceAndAdvanceClock) {
+          failOnceAndAdvanceClock = false;
+          // Simulate slow retries taking longer than the 60s access token lifetime
+          nowMs += 65_000;
+          throw Object.assign(new Error('transient db write failure'), { code: '40001' });
+        }
+      },
+    });
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('pairing.resource', 'https://gateway.example.com');
+
+    const service = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await service.start();
+      await service.poll();
+
+      nowMs += 45_000;
+      failOnceAndAdvanceClock = true;
+
+      // Refresh saves rt-2 on retry, but by the time commit finishes at-refreshed-2 has expired.
+      await expect(service.getAccessToken()).rejects.toThrow(/expired/i);
+      // The rotated refresh token rt-2 MUST still be committed in DB (not rolled back!).
+      expect(getPairingRow()?.refreshToken).toBe('rt-2');
+      expect(auth.state.revokedGrant).toBe(false);
+
+      // Next call must use the committed rt-2 (never replay rt-1) and return a fresh token.
+      const freshToken = await service.getAccessToken();
+      expect(freshToken).toBe('at-refreshed-3');
+      expect(auth.state.requests.refresh).toHaveLength(2);
+      expect(auth.state.requests.refresh[1]?.params.get('refresh_token')).toBe('rt-2');
+      expect(getPairingRow()?.refreshToken).toBe('rt-3');
+      expect(auth.state.revokedGrant).toBe(false);
     } finally {
       auth.stop();
     }

@@ -133,7 +133,9 @@ export function registerPairingSchemas(registry: OpenAPIRegistry): void {
       'device codes. Requires settings:write and an unlocked, non-tenant credential. Cache-Control: no-store.',
     responses: {
       200: okResponse(PairingStatusSchema, 'Current install pairing status'),
+      400: errorResponse('Pairing configuration missing or invalid (PAIRING_ERROR)'),
       ...authErrors,
+      500: errorResponse('Unexpected install pairing failure (INTERNAL_ERROR)'),
       502: errorResponse('Install pairing service error'),
     },
   });
@@ -158,6 +160,7 @@ export function registerPairingSchemas(registry: OpenAPIRegistry): void {
       200: okResponse(PairingStartResponseSchema, 'Device authorization prompt details'),
       400: errorResponse('Malformed request body or pairing configuration missing/invalid'),
       ...authErrors,
+      500: errorResponse('Unexpected install pairing failure (INTERNAL_ERROR)'),
       502: errorResponse('Authorization server error'),
       504: errorResponse('Authorization server timed out'),
     },
@@ -183,6 +186,7 @@ export function registerPairingSchemas(registry: OpenAPIRegistry): void {
       200: okResponse(PairingPollResponseSchema, 'Current poll state'),
       400: errorResponse('Malformed request body'),
       ...authErrors,
+      500: errorResponse('Unexpected install pairing failure (INTERNAL_ERROR)'),
       502: errorResponse('Authorization server error'),
       504: errorResponse('Authorization server timed out'),
     },
@@ -199,7 +203,9 @@ export function registerPairingSchemas(registry: OpenAPIRegistry): void {
       'authorization server. Requires settings:write and an unlocked, non-tenant credential. Cache-Control: no-store.',
     responses: {
       200: okResponse(PairingUnpairResponseSchema, 'Unpair result'),
+      400: errorResponse('Pairing configuration missing or invalid (PAIRING_ERROR)'),
       ...authErrors,
+      500: errorResponse('Unexpected install pairing failure (INTERNAL_ERROR)'),
       502: errorResponse('Install pairing service error'),
     },
   });
