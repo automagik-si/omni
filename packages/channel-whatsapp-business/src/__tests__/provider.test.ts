@@ -13,6 +13,7 @@
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import type { Logger, PluginContext, PluginStorage } from '@omni/channel-sdk';
+import { ERROR_CODES, OmniError } from '@omni/core';
 import type { EventBus, PublishResult, Subscription } from '@omni/core/events';
 import { MetaWhatsAppClient } from '../client';
 import { handleMetaWebhook } from '../handlers/webhook';
@@ -114,6 +115,14 @@ function inboundBody(phoneNumberId: string, wamid: string, extraEntry?: Record<s
   });
 }
 
+/** One webhook entry carrying two inbound messages. */
+function twoMessageBody(phoneNumberId: string, firstId: string, secondId: string): string {
+  const payload = JSON.parse(inboundBody(phoneNumberId, firstId));
+  const messages = payload.entry[0].changes[0].value.messages;
+  messages.push({ ...messages[0], id: secondId });
+  return JSON.stringify(payload);
+}
+
 function post(body: string, headers: Record<string, string>): Request {
   return new Request('https://example.com/api/v2/channels/whatsapp-business/webhook', {
     method: 'POST',
@@ -185,6 +194,35 @@ describe('Meta-compatible provider (Kapso)', () => {
       expect(first.status).toBe(503);
       expect(second.status).toBe(200);
       expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.retry']);
+    });
+
+    test('a message the bus refuses for good does not block the others in the webhook', async () => {
+      const body = twoMessageBody(META_PHONE_ID, 'wamid.huge', 'wamid.next');
+      const signature = `sha256=${await hmacHex(body, APP_SECRET)}`;
+      spyOn(bus, 'publish').mockRejectedValueOnce(
+        new OmniError({ code: ERROR_CODES.PAYLOAD_TOO_LARGE, message: 'too large', recoverable: false }),
+      );
+      const response = await handleMetaWebhook(
+        post(body, { 'x-hub-signature-256': signature }),
+        plugin,
+        APP_SECRET,
+        '',
+      );
+      // Retrying cannot make the event smaller: acknowledge, so Meta does not redeliver it forever.
+      expect(response.status).toBe(200);
+      expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.next']);
+    });
+
+    test('a transient bus failure still publishes the other messages, then the redelivery publishes the failed one once', async () => {
+      const body = twoMessageBody(META_PHONE_ID, 'wamid.flaky', 'wamid.steady');
+      const signature = `sha256=${await hmacHex(body, APP_SECRET)}`;
+      spyOn(bus, 'publish').mockRejectedValueOnce(new Error('bus down'));
+      const first = await handleMetaWebhook(post(body, { 'x-hub-signature-256': signature }), plugin, APP_SECRET, '');
+      expect(first.status).toBe(503);
+      expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.steady']);
+      const second = await handleMetaWebhook(post(body, { 'x-hub-signature-256': signature }), plugin, APP_SECRET, '');
+      expect(second.status).toBe(200);
+      expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.steady', 'wamid.flaky']);
     });
 
     test('a Kapso-signed Meta-format webhook verifies and dispatches (no META_APP_SECRET needed)', async () => {

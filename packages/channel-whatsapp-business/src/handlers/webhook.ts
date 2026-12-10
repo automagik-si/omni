@@ -32,7 +32,7 @@
  * `meta_webhook_routes.py` (Python original).
  */
 
-import { timingSafeEqualStrings } from '@omni/core';
+import { ERROR_CODES, OmniError, timingSafeEqualStrings } from '@omni/core';
 import {
   MetaHistoryChunkSchema,
   MetaHistoryMessageSchema,
@@ -572,6 +572,11 @@ async function emitInboundMessages(
   dedupeCache: InboundDedupeCache,
   logger: WebhookLogger,
 ): Promise<void> {
+  // Every message gets its attempt. A retryable failure is rethrown after the loop so
+  // Meta redelivers the webhook; messages already published are deduped then. A
+  // permanent failure is only logged: a redelivery cannot succeed and would block
+  // the other messages of the webhook on every retry.
+  let retryable: unknown;
   for (const msg of messages) {
     try {
       // Already passed MetaWebhookPayloadSchema (which embeds the
@@ -581,13 +586,21 @@ async function emitInboundMessages(
       if (!m.id || !m.type) continue;
       await plugin.handleInboundMessage(instanceId, msg as MetaInboundMessage, contacts, dedupeCache);
     } catch (err) {
+      const permanent = isPermanentPublishFailure(err);
       logger.warn('[whatsapp-business] failed to emit inbound message', {
         instanceId,
+        permanent,
         err: String(err),
       });
-      throw err;
+      if (!permanent && retryable === undefined) retryable = err;
     }
   }
+  if (retryable !== undefined) throw retryable;
+}
+
+/** The bus refused the event for good (it exceeds the NATS max_payload). */
+function isPermanentPublishFailure(err: unknown): boolean {
+  return err instanceof OmniError && err.code === ERROR_CODES.PAYLOAD_TOO_LARGE;
 }
 
 // --- Status updates (sent/delivered/read/failed) ---
