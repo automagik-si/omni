@@ -101,6 +101,9 @@ function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
   });
 }
 
+/** The `stt.provider` names this processor serves; any other value fails the job. */
+const KNOWN_AUDIO_PROVIDERS = ['openai', 'gemini', 'groq', 'openai-compatible'] as const;
+
 /** Audio processor using quality-first STT with fallbacks. */
 export class AudioProcessor extends BaseProcessor {
   readonly name = 'audio';
@@ -148,7 +151,9 @@ export class AudioProcessor extends BaseProcessor {
         return result;
       }
     }
-    const provider = options?.provider ?? dynamicAudioProvider ?? this.config.audioProvider ?? 'openai';
+    // A blank value counts as nothing configured: the default order.
+    const provider =
+      options?.provider?.trim() || dynamicAudioProvider?.trim() || this.config.audioProvider?.trim() || 'openai';
     const preferredModel = options?.model ?? this.config.audioModel;
 
     let normalizedAudioPromise: Promise<NormalizedAudioFile> | undefined;
@@ -278,14 +283,27 @@ export class AudioProcessor extends BaseProcessor {
       ];
     }
 
+    if (provider === 'groq') {
+      return [
+        () => this.transcribeWithGroq(language, getNormalizedAudio),
+        () =>
+          this.transcribeWithOpenAiTranscriptions(
+            language,
+            options,
+            preferredModel ?? OPENAI_TRANSCRIBE_MODEL,
+            getNormalizedAudio,
+          ),
+      ];
+    }
+
+    // An unrecognised name (a typo, say) fails the job instead of sending the audio to a vendor
+    // nobody chose (#1935).
     return [
-      () => this.transcribeWithGroq(language, getNormalizedAudio),
-      () =>
-        this.transcribeWithOpenAiTranscriptions(
-          language,
-          options,
-          preferredModel ?? OPENAI_TRANSCRIBE_MODEL,
-          getNormalizedAudio,
+      async () =>
+        this.createFailedResult(
+          `Unknown STT provider "${provider}". Use one of: ${KNOWN_AUDIO_PROVIDERS.join(', ')}.`,
+          provider,
+          preferredModel ?? 'unknown',
         ),
     ];
   }
@@ -874,7 +892,11 @@ export async function requestOpenAICompatibleTranscription(
   let body: unknown;
   try {
     body = await response.json();
-  } catch {
+  } catch (error) {
+    // A timeout or abort while the body arrives keeps its own error so the retry still applies;
+    // only a body that is not JSON becomes the fixed message.
+    if (request.signal?.aborted) throw toAbortError(request.signal);
+    if (error instanceof Error && error.name === 'AbortError') throw error;
     throw new Error(UNEXPECTED_TRANSCRIPTION_RESPONSE);
   }
   const parsed = OpenAICompatibleTranscriptionResponseSchema.safeParse(body);
