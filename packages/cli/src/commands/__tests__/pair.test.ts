@@ -6,6 +6,7 @@
  */
 
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { createOmniClient } from '@omni/sdk';
 
 interface OutputCall {
   readonly fn: string;
@@ -278,6 +279,94 @@ describe('omni pair (start + poll flow)', () => {
 
     expect(code).toBe(130);
     expect(client.pairing.poll).not.toHaveBeenCalled();
+  });
+
+  test('A4: passes cancellation signal to start and exits 130 when Ctrl+C aborts during start', async () => {
+    const controller = new AbortController();
+    let capturedStartSignal: AbortSignal | undefined;
+    const client = makeClient({
+      start: mock(async (opts?: { signal?: AbortSignal }) => {
+        capturedStartSignal = opts?.signal;
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+            once: true,
+          });
+          controller.abort();
+        });
+      }),
+    });
+
+    const code = await exitCodeOf(() =>
+      handlePair(client as never, {
+        signal: controller.signal,
+      }),
+    );
+
+    expect(capturedStartSignal).toBeDefined();
+    expect(code).toBe(130);
+    expect(client.pairing.poll).not.toHaveBeenCalled();
+  });
+
+  test('A4: passes a deadline-bounded cancellation signal to poll so slow polls abort at expiry', async () => {
+    const controller = new AbortController();
+    let capturedPollSignal: AbortSignal | undefined;
+    const client = makeClient({
+      start: mock(async () => ({ ...DEFAULT_START, expires_in: 1, interval: 1 })),
+      poll: mock(async (opts?: { signal?: AbortSignal }) => {
+        capturedPollSignal = opts?.signal;
+        return new Promise((_resolve, reject) => {
+          if (!opts?.signal) {
+            reject(new Error('missing abort signal on poll'));
+            return;
+          }
+          opts.signal.addEventListener('abort', () => reject(new DOMException('Timed out', 'TimeoutError')), {
+            once: true,
+          });
+        });
+      }),
+    });
+
+    let clock = 1_000_000;
+    const code = await exitCodeOf(() =>
+      handlePair(client as never, {
+        signal: controller.signal,
+        now: () => clock,
+        sleep: async () => {
+          // Leave 50 ms of remaining deadline for the in-flight poll
+          clock += 950;
+        },
+      }),
+    );
+
+    expect(capturedPollSignal).toBeDefined();
+    expect(capturedPollSignal?.aborted).toBe(true);
+    expect(code).toBe(1);
+    expect(printed()).toContain('expired');
+  });
+
+  test('A4: SDK pairing.start and pairing.poll forward AbortSignal to cancel in-flight HTTP requests', async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        // Stall longer than the abort delay so the AbortSignal must cancel the request.
+        await Bun.sleep(5000);
+        return Response.json({ data: DEFAULT_START });
+      },
+    });
+
+    try {
+      const sdkClient = createOmniClient({ baseUrl: server.url.origin, apiKey: 'test-key' });
+
+      const startController = new AbortController();
+      setTimeout(() => startController.abort(), 25);
+      await expect(sdkClient.pairing.start({ signal: startController.signal })).rejects.toThrow();
+
+      const pollController = new AbortController();
+      setTimeout(() => pollController.abort(), 25);
+      await expect(sdkClient.pairing.poll({ signal: pollController.signal })).rejects.toThrow();
+    } finally {
+      server.stop(true);
+    }
   });
 });
 
