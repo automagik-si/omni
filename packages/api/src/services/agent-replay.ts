@@ -235,7 +235,8 @@ export class AgentReplayService {
     const { instanceId } = options;
     const now = options.until ?? new Date();
     const maxAgeMs = Math.min(options.maxAgeMs ?? MAX_REPLAY_WINDOW_MS, MAX_REPLAY_WINDOW_MS);
-    const cutoff = new Date(now.getTime() - maxAgeMs);
+    // The age cap counts from the current time; `until` only bounds the window's end.
+    const cutoff = new Date(Date.now() - maxAgeMs);
 
     // Clamp since to 24h window
     const since = options.since && options.since > cutoff ? options.since : cutoff;

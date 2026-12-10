@@ -629,6 +629,19 @@ describe('AgentReplayService reconnect settle', () => {
     expect(options.until).toBeUndefined();
   });
 
+  test('the age cap counts from now, not from the settle window end', async () => {
+    const service = new AgentReplayService(createMessagesOnlyDb([]), createMockEventBus(), 60_000, 0, async () => {});
+    const before = Date.now();
+    const result = await service.replayMissedMessages({
+      instanceId: 'inst-1',
+      since: new Date(0),
+      maxAgeMs: 60_000,
+      until: new Date(before - 180_000),
+    });
+    // A 60 s cap must not reach back 240 s because the window ended 180 s ago.
+    expect(result.since.getTime()).toBeGreaterThanOrEqual(before - 60_000);
+  });
+
   test('loadReplaySettleMs reads the env, allows 0 and ignores invalid values', () => {
     expect(loadReplaySettleMs({})).toBe(180_000);
     expect(loadReplaySettleMs({ [REPLAY_SETTLE_ENV]: '' })).toBe(180_000);
