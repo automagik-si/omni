@@ -9,12 +9,16 @@ const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const chatId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const messageId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 
-function mount(instanceId: string) {
+// The two ways a key is restricted to instances: the legacy list, and the instance lock.
+const legacyKey = { id: 'key', name: 'key', scopes: ['*'], instanceIds: [allowed], profile: null, expiresAt: null };
+const allowlistKey = { ...legacyKey, instanceIds: null, instanceAllowlist: [allowed] };
+
+function mount(instanceId: string, apiKey: Record<string, unknown> = legacyKey) {
   const effect = mock(async () => ({ id: messageId, chatId }));
   const app = new Hono<{ Variables: AppVariables }>();
   app.onError(errorHandler);
   app.use('*', async (c, next) => {
-    c.set('apiKey', { id: 'key', name: 'key', scopes: ['*'], instanceIds: [allowed], profile: null, expiresAt: null });
+    c.set('apiKey', apiKey as never);
     c.set('services', {
       chats: { getById: async () => ({ id: chatId, instanceId }) },
       messages: {
@@ -77,4 +81,24 @@ describe('message record instance access', () => {
       expect(effect).not.toHaveBeenCalled();
     });
   }
+});
+
+describe('message record instance access with an instance allowlist key', () => {
+  for (const [method, path, body] of cases) {
+    test(`${method} ${path} rejects another instance before changing it`, async () => {
+      const { app, effect } = mount(other, allowlistKey);
+      const response = await app.request(`/messages${path}`, {
+        method,
+        ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      });
+      expect(response.status).toBe(403);
+      expect(effect).not.toHaveBeenCalled();
+    });
+  }
+
+  test('GET a message of an allowed instance passes the check', async () => {
+    const { app } = mount(allowed, allowlistKey);
+    const response = await app.request(`/messages/${messageId}`);
+    expect(response.status).not.toBe(403);
+  });
 });

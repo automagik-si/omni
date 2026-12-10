@@ -60,6 +60,7 @@ import { and, eq, gte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { sentryEnabled } from '../../lib/sentry-scrub';
+import { enforceInstanceAllowlist, isLockActive } from '../../middleware/scope-enforcer';
 import { selectSlackDownloadToken } from '../../plugins/media-processor';
 import { optionalDateParam } from '../../schemas/date-query';
 import { SendSelfSchema } from '../../schemas/openapi/instances';
@@ -449,14 +450,24 @@ function checkInstanceAccess(apiKey: ApiKeyData | undefined, instanceId: string)
   }
 }
 
+/** Whether a key is restricted to some instances, through its legacy list or an active instance lock. */
+function isInstanceRestricted(apiKey: ApiKeyData | undefined): apiKey is ApiKeyData {
+  if (!apiKey) return false;
+  return (
+    apiKey.instanceIds != null ||
+    isLockActive(apiKey.profile ?? null, 'instanceAllowlist', apiKey.instanceAllowlist ?? [])
+  );
+}
+
 async function checkMessageChatAccess(
   services: Services,
   apiKey: ApiKeyData | undefined,
   chatId: string,
 ): Promise<void> {
-  if (!apiKey?.instanceIds) return;
+  if (!isInstanceRestricted(apiKey)) return;
   const chat = await services.chats.getById(chatId);
-  if (!chat.instanceId) {
+  // The chat's instance, not one the request names, decides access: both restrictions apply to it.
+  if (!chat.instanceId || !enforceInstanceAllowlist(apiKey, chat.instanceId).allowed) {
     throw new OmniError({
       code: ERROR_CODES.FORBIDDEN,
       message: 'API key does not have access to this instance',
@@ -468,7 +479,7 @@ async function checkMessageChatAccess(
 }
 
 async function checkMessageAccess(services: Services, apiKey: ApiKeyData | undefined, id: string): Promise<void> {
-  if (!apiKey?.instanceIds) return;
+  if (!isInstanceRestricted(apiKey)) return;
   const message = await services.messages.getById(id);
   await checkMessageChatAccess(services, apiKey, message.chatId);
 }
