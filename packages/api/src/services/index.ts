@@ -17,6 +17,7 @@ import { GeminiTtsProvider } from '../providers/gemini/tts';
 import { GeminiVideoGenProvider } from '../providers/gemini/videogen';
 import { GeminiVisionProvider } from '../providers/gemini/vision';
 import { GroqSttProvider } from '../providers/groq/stt';
+import { OpenAICompatibleSttProvider } from '../providers/openai-compatible/stt';
 import { OpenAiImageGenProvider } from '../providers/openai/imagegen';
 import { OpenAiSttProvider } from '../providers/openai/stt';
 import { OpenAiTtsProvider } from '../providers/openai/tts';
@@ -51,7 +52,7 @@ import { InstanceService } from './instances';
 import { ManifestCompilerService } from './manifest-compiler';
 import { MediaStorageService } from './media-storage';
 import { MessageService } from './messages';
-import { PairingService } from './pairing';
+import { PairingService, resolveOpenAICompatibleMediaConfig } from './pairing';
 import { PayloadStoreService } from './payload-store';
 import { PersonService } from './persons';
 import { ProviderService } from './providers';
@@ -191,6 +192,11 @@ export function createServices(db: Database, eventBus: (EventBus & ConnectorEven
   providerRegistry.register('stt', 'openai', new OpenAiSttProvider(settings));
   providerRegistry.register('stt', 'gemini', new GeminiSttProvider(settings));
   providerRegistry.register('stt', 'groq', new GroqSttProvider(settings));
+  providerRegistry.register(
+    'stt',
+    'openai-compatible',
+    new OpenAICompatibleSttProvider(() => resolveOpenAICompatibleMediaConfig(settings, pairing, 'audio')),
+  );
   providerRegistry.register('imagegen', 'gemini', new GeminiImageGenProvider(settings));
   providerRegistry.register('imagegen', 'openai', new OpenAiImageGenProvider(settings));
   providerRegistry.register('videogen', 'gemini', new GeminiVideoGenProvider(settings));

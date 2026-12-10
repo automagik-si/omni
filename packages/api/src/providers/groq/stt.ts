@@ -127,7 +127,7 @@ export class GroqSttProvider implements ISttProvider {
 }
 
 /** Derive a reasonable filename from the MIME type — Groq requires a filename on the part. */
-function guessFilename(mimeType: string): string {
+export function guessFilename(mimeType: string): string {
   const subtype = mimeType.toLowerCase().split('/')[1]?.split(';')[0]?.trim() ?? 'bin';
   const ext = subtype.replace('mpeg', 'mp3').replace('x-m4a', 'm4a').replace('mp4', 'm4a').replace('quicktime', 'mov');
   return `audio.${ext}`;

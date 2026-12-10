@@ -452,32 +452,22 @@ export class AudioProcessor extends BaseProcessor {
       const { baseUrl, apiKey, model: resolvedModel } = validated;
       onModelResolved(resolvedModel);
 
-      const endpoint = `${baseUrl.replace(/\/+$/, '')}/audio/transcriptions`;
-      const form = new FormData();
-      form.append(
-        'file',
-        new File([fileBuffer], `audio.${normalized.format}`, { type: normalized.mimeType }) as unknown as Blob,
-      );
-      form.append('model', resolvedModel);
-      form.append('response_format', 'json');
-      if (language) form.append('language', language.toLowerCase() === 'pt-br' ? 'pt' : language);
       const customPrompt = (options?.prompt ?? this.config.audioPrompt)?.trim();
-      if (customPrompt) form.append('prompt', customPrompt.slice(0, 4000));
 
       if (controller.signal.aborted) {
         throw toAbortError(controller.signal);
       }
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}` },
-        body: form,
+      const data = await requestOpenAICompatibleTranscription({
+        baseUrl,
+        apiKey,
+        model: resolvedModel,
+        file: new File([fileBuffer], `audio.${normalized.format}`, { type: normalized.mimeType }) as unknown as Blob,
+        fileName: `audio.${normalized.format}`,
+        language: language ? (language.toLowerCase() === 'pt-br' ? 'pt' : language) : undefined,
+        prompt: customPrompt || undefined,
         signal: controller.signal,
       });
-      if (!response.ok) {
-        throw new Error(`OpenAI-compatible transcription error (${response.status}): ${await response.text()}`);
-      }
-      const data = (await response.json()) as { text?: string };
-      return { text: data.text ?? '', model: resolvedModel };
+      return { text: data.text, model: resolvedModel };
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -809,6 +799,63 @@ export class AudioProcessor extends BaseProcessor {
       return undefined;
     }
   }
+}
+
+/** One request to an OpenAI-compatible `/audio/transcriptions` endpoint. */
+export interface OpenAICompatibleTranscriptionRequest {
+  /** Server base URL, e.g. `https://stt.example.com/v1` (trailing slashes ignored). */
+  baseUrl: string;
+  /** Bearer credential: static key or paired install token. */
+  apiKey: string;
+  model: string;
+  file: Blob;
+  fileName: string;
+  /** Language hint passed through as-is (callers map it to the server's code). */
+  language?: string;
+  prompt?: string;
+  /** `verbose_json` asks for segment timestamps; defaults to `json`. */
+  responseFormat?: 'json' | 'verbose_json';
+  signal?: AbortSignal;
+}
+
+export interface OpenAICompatibleTranscription {
+  text: string;
+  language?: string;
+  segments?: Array<{ text?: string; start?: number; end?: number }>;
+}
+
+/**
+ * Send audio to an OpenAI-compatible transcription server. Shared by the media job and the
+ * API's `openai-compatible` STT provider so both talk to the server the same way. Throws on a
+ * non-2xx answer; never falls back to another server.
+ */
+export async function requestOpenAICompatibleTranscription(
+  request: OpenAICompatibleTranscriptionRequest,
+): Promise<OpenAICompatibleTranscription> {
+  const endpoint = `${request.baseUrl.replace(/\/+$/, '')}/audio/transcriptions`;
+  const form = new FormData();
+  form.append('file', request.file, request.fileName);
+  form.append('model', request.model);
+  form.append('response_format', request.responseFormat ?? 'json');
+  if (request.responseFormat === 'verbose_json') form.append('timestamp_granularities[]', 'segment');
+  if (request.language) form.append('language', request.language);
+  if (request.prompt) form.append('prompt', request.prompt.slice(0, 4000));
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${request.apiKey}` },
+    body: form,
+    signal: request.signal,
+  });
+  if (!response.ok) {
+    throw new Error(`OpenAI-compatible transcription error (${response.status}): ${await response.text()}`);
+  }
+  const data = (await response.json()) as OpenAICompatibleTranscription;
+  return {
+    text: data.text ?? '',
+    language: data.language,
+    segments: Array.isArray(data.segments) ? data.segments : undefined,
+  };
 }
 
 function shouldStopAudioFallback(result: ProcessingResult): boolean {

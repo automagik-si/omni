@@ -10,6 +10,8 @@ export { MediaProcessingService, createMediaProcessingService } from './service'
 
 // Processors
 export { BaseProcessor, AudioProcessor, ImageProcessor, DocumentProcessor } from './processors';
+export { requestOpenAICompatibleTranscription } from './processors';
+export type { OpenAICompatibleTranscription, OpenAICompatibleTranscriptionRequest } from './processors';
 
 // Retry
 export { withRetry, isTransientError, calculateBackoffDelay, DEFAULT_RETRY_OPTIONS } from './retry';
