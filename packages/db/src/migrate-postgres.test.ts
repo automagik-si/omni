@@ -73,3 +73,48 @@ postgresTest(
   },
   20000,
 );
+
+postgresTest(
+  'a migration with its own BEGIN and COMMIT does not release the advisory lock',
+  async () => {
+    const name = `migration_test_${crypto.randomUUID().replaceAll('-', '')}`;
+    const admin = postgres(postgresUrl, { max: 1, onnotice: () => {} });
+    const folder = mkdtempSync(join(process.cwd(), 'migration-test-'));
+    let client: ReturnType<typeof postgres> | undefined;
+    try {
+      mkdirSync(join(folder, 'meta'));
+      writeFileSync(
+        join(folder, 'meta', '_journal.json'),
+        JSON.stringify({ entries: [{ idx: 0, version: '7', when: 1, tag: '0000_test', breakpoints: true }] }),
+      );
+      // Shaped like 0036: a legacy transaction wrapper, then a statement that must still run under the lock.
+      writeFileSync(
+        join(folder, '0000_test.sql'),
+        [
+          'BEGIN;',
+          'CREATE TABLE migration_test (id integer);',
+          'COMMIT;',
+          'DO $$ BEGIN',
+          "  IF NOT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = 772005770",
+          '                 AND granted AND pid = pg_backend_pid()) THEN',
+          "    RAISE EXCEPTION 'migration advisory lock released mid-run';",
+          '  END IF;',
+          'END $$;',
+        ].join('\n'),
+      );
+      await admin.unsafe(`CREATE DATABASE "${name}"`);
+      const url = new URL(postgresUrl);
+      url.pathname = `/${name}`;
+      client = postgres(url.toString(), { max: 2, onnotice: () => {} });
+      await applyMigrations(drizzle(client) as Database, folder, { onlineDdlPreflight: false });
+      const rows = await client<{ count: string }[]>`SELECT count(*) AS count FROM drizzle.__drizzle_migrations`;
+      expect(Number(rows[0]?.count)).toBe(1);
+    } finally {
+      if (client) await client.end({ timeout: 1 });
+      await admin.end({ timeout: 1 });
+      dropDatabaseOrThrow({ superUrl: postgresUrl, psqlBin }, name);
+      rmSync(folder, { recursive: true, force: true });
+    }
+  },
+  20000,
+);

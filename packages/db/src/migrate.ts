@@ -67,6 +67,17 @@ function countMigrationFiles(migrationsFolder: string): number {
 }
 
 /**
+ * Drop a migration's own top-level `BEGIN;` / `COMMIT;` lines (0036 has them).
+ * Migrations run on the connection that holds the advisory lock, inside the
+ * wrapper transaction, so an inner COMMIT would end that transaction and
+ * release the lock mid-run. The wrapper already makes the run atomic.
+ * PL/pgSQL `BEGIN` (no semicolon) is not matched.
+ */
+function withoutTransactionControl(statement: string): string {
+  return statement.replace(/^[ \t]*(BEGIN|COMMIT)[ \t]*;[ \t]*$/gim, '');
+}
+
+/**
  * Apply pending migrations and validate that all files are applied.
  *
  * The whole run is serialized under a Postgres advisory lock: the drizzle
@@ -110,7 +121,7 @@ export async function applyMigrations(
     const lastApplied = previous[0] ? Number(previous[0].created_at) : undefined;
     for (const migration of readMigrationFiles({ migrationsFolder })) {
       if (lastApplied !== undefined && lastApplied >= migration.folderMillis) continue;
-      for (const statement of migration.sql) await tx.execute(sql.raw(statement));
+      for (const statement of migration.sql) await tx.execute(sql.raw(withoutTransactionControl(statement)));
       await tx.execute(
         sql`INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES (${migration.hash}, ${migration.folderMillis})`,
       );
