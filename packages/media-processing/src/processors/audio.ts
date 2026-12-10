@@ -23,7 +23,7 @@ import type { Uploadable } from 'openai/uploads';
 import { GEMINI_AUDIO_MODEL, GROQ_WHISPER_MODEL, OPENAI_AUDIO_CHAT_MODEL, OPENAI_TRANSCRIBE_MODEL } from '../models';
 import { calculateCost, resolvePricingModel } from '../pricing';
 import { detectInvalidTranscription } from '../transcription-guard';
-import type { ProcessOptions, ProcessingResult } from '../types';
+import type { OpenAICompatibleConfig, ProcessOptions, ProcessingResult } from '../types';
 import { getMediaTimeouts } from '../types';
 import { BaseProcessor } from './base';
 
@@ -68,7 +68,8 @@ export class AudioProcessor extends BaseProcessor {
     const startTime = performance.now();
     const language = options?.language ?? this.config.defaultLanguage ?? 'pt';
     const durationSeconds = options?.durationSeconds ?? this.estimateDuration(filePath);
-    const provider = options?.provider ?? this.config.audioProvider ?? 'openai';
+    const dynamicAudioProvider = options?.provider ? undefined : await this.config.resolveAudioProvider?.();
+    const provider = options?.provider ?? dynamicAudioProvider ?? this.config.audioProvider ?? 'openai';
     const preferredModel = options?.model ?? this.config.audioModel;
 
     let normalizedAudioPromise: Promise<NormalizedAudioFile> | undefined;
@@ -165,14 +166,7 @@ export class AudioProcessor extends BaseProcessor {
   ): Array<() => Promise<ProcessingResult>> {
     if (provider === 'openai-compatible') {
       return [
-        () =>
-          this.transcribeWithOpenAiCompatible(
-            language,
-            options,
-            options?.model ?? this.config.openaiCompatibleSttModel,
-            getNormalizedAudio,
-            filePath,
-          ),
+        () => this.transcribeWithOpenAiCompatible(language, options, options?.model, getNormalizedAudio, filePath),
       ];
     }
 
@@ -292,16 +286,40 @@ export class AudioProcessor extends BaseProcessor {
     }
   }
 
+  private async resolveOpenAICompatibleConfig(): Promise<OpenAICompatibleConfig> {
+    if (this.config.resolveOpenAICompatible) {
+      return (await this.config.resolveOpenAICompatible('audio')) ?? {};
+    }
+    return {
+      baseUrl: this.config.openaiCompatibleBaseUrl,
+      apiKey: this.config.openaiCompatibleApiKey,
+      sttModel: this.config.openaiCompatibleSttModel,
+      visionModel: this.config.openaiCompatibleVisionModel,
+    };
+  }
+
   private async transcribeWithOpenAiCompatible(
     language: string,
     options: ProcessOptions | undefined,
-    model: string | undefined,
+    modelOverride: string | undefined,
     getNormalizedAudio: () => Promise<NormalizedAudioFile>,
     filePath: string,
   ): Promise<ProcessingResult> {
-    const baseUrl = this.config.openaiCompatibleBaseUrl?.trim();
-    const apiKey = this.config.openaiCompatibleApiKey?.trim();
-    const resolvedModel = model?.trim();
+    let compat: OpenAICompatibleConfig;
+    try {
+      compat = await this.resolveOpenAICompatibleConfig();
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      return this.createFailedResult(
+        errorMsg,
+        'openai-compatible',
+        modelOverride?.trim() || this.config.openaiCompatibleSttModel?.trim() || 'unknown',
+      );
+    }
+
+    const baseUrl = compat.baseUrl?.trim();
+    const apiKey = compat.apiKey?.trim();
+    const resolvedModel = (modelOverride ?? compat.sttModel)?.trim();
 
     if (!baseUrl || !apiKey) {
       return this.createFailedResult(

@@ -729,6 +729,13 @@
       "when": 1790100000000,
       "tag": "0103_zenvia_media_hosts",
       "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1790200000000,
+      "tag": "0104_install_pairing",
+      "breakpoints": true
     }
   ]
 }
