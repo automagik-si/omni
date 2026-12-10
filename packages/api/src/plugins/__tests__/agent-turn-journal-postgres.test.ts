@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import type { Database } from '@omni/db';
 import { agentTurnJournal, dispatcherLeases } from '@omni/db';
 import { eq } from 'drizzle-orm';
 import { createMigratedTestDatabase } from '../../__tests__/fixtures/pg-clone';
+import { OutboundDeliveryError, __test__ as dispatcher } from '../agent-dispatcher';
 import {
   DispatcherLeadership,
   admitToJournal,
@@ -16,6 +17,7 @@ import {
   sealJournal,
   tryAcquireLease,
 } from '../agent-turn-journal';
+import * as loader from '../loader';
 
 const superUrl = process.env.OMNI_G4_POSTGRES_URL ?? '';
 const postgresDescribe = superUrl ? describe : describe.skip;
@@ -94,6 +96,78 @@ postgresDescribe('agent turn journal (real PostgreSQL)', () => {
     const [row] = await db.select().from(agentTurnJournal).where(eq(agentTurnJournal.id, id));
     expect(row).toMatchObject({ state: 'done', outcome: 'sent', messages: [], delivery: null });
     expect((await listUnfinishedJournal(db)).some((r) => r.id === id)).toBe(false);
+  });
+
+  describe('a journaled reply through the dispatcher send path', () => {
+    const NO_DELAY = { mode: 'disabled', fixedMs: 0, minMs: 0, maxMs: 0 } as const;
+    // Four options: buttons plus a forced list, both on the reply's last chunk.
+    const parts = ['first part', 'second part\n\n[[options: Alpha | Beta | Gamma | Delta]]'];
+    const choices = {
+      buttons: [{ text: 'Alpha' }, { text: 'Beta' }, { text: 'Gamma' }, { text: 'Delta' }],
+      list: { forceList: true },
+    };
+    let pluginSpy: ReturnType<typeof spyOn> | undefined;
+    afterEach(() => pluginSpy?.mockRestore());
+
+    /** A channel that renders buttons; sends from the `refuseFrom`-th on (0-based) are refused. */
+    const stubChannel = (refuseFrom = Number.POSITIVE_INFINITY) => {
+      const sent: Array<Record<string, unknown>> = [];
+      let calls = 0;
+      pluginSpy?.mockRestore();
+      pluginSpy = spyOn(loader, 'getPlugin').mockResolvedValue({
+        capabilities: { canSendButtons: true, textSendRendersButtons: true },
+        sendMessage: async (_instanceId: string, message: { content: Record<string, unknown> }) => {
+          if (calls++ >= refuseFrom) return { success: false, error: 'refused', timestamp: 0 };
+          sent.push(message.content);
+          return { success: true, messageId: `m-${calls}`, timestamp: 0 };
+        },
+      } as never);
+      return sent;
+    };
+
+    const sealedRow = async (): Promise<string> => {
+      const admitted = await admit(`chat:${randomUUID()}`);
+      if (admitted === 'duplicate') throw new Error('unreachable');
+      await sealJournal(db, admitted.journalId);
+      return admitted.journalId;
+    };
+
+    test('a refused last chunk keeps its buttons in the row, and the resend delivers them intact', async () => {
+      const id = await sealedRow();
+      const firstAttempt = stubChannel(1);
+      const send = dispatcher.withJournalScope(db, id, () =>
+        dispatcher.sendResponseParts('whatsapp-business' as never, 'inst-1', 'chat-1', parts, NO_DELAY),
+      );
+      await expect(send).rejects.toMatchObject({ name: 'ChannelDeliveryError' });
+      expect(firstAttempt).toEqual([{ type: 'text', text: 'first part' }]);
+
+      const row = (await listUnfinishedJournal(db, ['replied'])).find((r) => r.id === id);
+      if (!row) throw new Error('the refused reply must stay replied');
+      expect(row.chunksSent).toBe(1);
+      expect(row.delivery).toMatchObject({ chunks: [{ text: 'first part' }, { text: 'second part', ...choices }] });
+
+      const resent = stubChannel();
+      expect(await dispatcher.resendJournalDelivery(db, row)).toBe(true);
+      // Only the undelivered chunk goes out again, with its choices exactly as stored.
+      expect(resent).toEqual([{ type: 'text', text: 'second part', ...choices }]);
+      const [done] = await db.select().from(agentTurnJournal).where(eq(agentTurnJournal.id, id));
+      expect(done).toMatchObject({ state: 'done', outcome: 'sent' });
+    });
+
+    test('a send outside the journal keeps the upstream OutboundDeliveryError', async () => {
+      stubChannel(0);
+      await expect(
+        dispatcher.sendResponseParts('whatsapp-business' as never, 'inst-1', 'chat-1', parts, NO_DELAY),
+      ).rejects.toBeInstanceOf(OutboundDeliveryError);
+      // A second reply of a turn whose row is no longer sealed is sent untracked.
+      const id = await sealedRow();
+      await saveJournalDelivery(db, id, delivery);
+      await expect(
+        dispatcher.withJournalScope(db, id, () =>
+          dispatcher.sendResponseParts('whatsapp-business' as never, 'inst-1', 'chat-1', parts, NO_DELAY),
+        ),
+      ).rejects.toBeInstanceOf(OutboundDeliveryError);
+    });
   });
 
   test('purge deletes only done rows past the retention', async () => {

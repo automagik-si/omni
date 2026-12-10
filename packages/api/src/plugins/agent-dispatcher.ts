@@ -7827,6 +7827,9 @@ export const __test__ = {
   /** The one funnel every agent reply leaves through — pins the part stamping. */
   sendResponseParts,
   sendTextMessage,
+  // Durable turns: run a send as a journaled batch, and resend a stored reply.
+  withJournalScope,
+  resendJournalDelivery,
   awaitMediaProcessing,
   selectProcessableMedia,
   collectProcessedMedia,
