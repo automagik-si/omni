@@ -94,7 +94,10 @@ function settingsReader(values: Record<string, string | undefined>): PairingSett
 /** Wire the singleton registry the way createServices does, with a first provider that must stay unused. */
 function wireRegistry(
   values: Record<string, string | undefined>,
-  pairing?: { getAccessToken: (options?: { resource?: string }) => Promise<string | null> },
+  pairing?: {
+    getAccessToken: (options?: { resource?: string }) => Promise<string | null>;
+    isRevoked?: () => Promise<boolean>;
+  },
 ) {
   const settings = settingsReader(values);
   const first: ISttProvider & { transcribe: ReturnType<typeof mock> } = {
@@ -295,6 +298,25 @@ describe('POST /media/stt — openai-compatible provider', () => {
     expect(res.status).toBe(500);
     const json = (await res.json()) as { error: { message: string } };
     expect(json.error.message).toContain('no credential');
+    expect(captured).toEqual([]);
+    expect(first.transcribe).not.toHaveBeenCalled();
+  });
+
+  it('fails with the fixed revoked reason when the pairing was revoked, without another provider', async () => {
+    const { first } = wireRegistry(
+      {
+        'stt.provider': 'openai-compatible',
+        'openai_compatible.base_url': `${compatServer.url.origin}/v1`,
+        'stt.openai_compatible.model': 'test-stt-model',
+      },
+      { getAccessToken: async () => null, isRevoked: async () => true },
+    );
+
+    const res = await postStt();
+
+    expect(res.status).toBe(500);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toContain('pairing was revoked by the authorization server; pair again or unpair');
     expect(captured).toEqual([]);
     expect(first.transcribe).not.toHaveBeenCalled();
   });

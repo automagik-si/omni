@@ -28,6 +28,15 @@ import { z } from 'zod';
 const log = createLogger('services:pairing');
 
 const SINGLETON_ID = 'default';
+/**
+ * Stored status of an install whose grant the authorization server refused (`invalid_grant`).
+ * Reported as unpaired; kept apart from an admin's unpair so media does not quietly move to
+ * other vendors (#1935). `start()` and `unpair()` replace it.
+ */
+const REVOKED_STATUS = 'revoked';
+
+/** Fixed reason media and STT fail with while the install's pairing stays revoked. */
+export const PAIRING_REVOKED_MESSAGE = 'Install pairing was revoked by the authorization server; pair again or unpair';
 const PAIRING_LOCK_KEY = 'omni:install-pairing';
 const DEFAULT_CLIENT_ID = 'omni-device';
 const PAIRING_SCOPE = 'openid profile offline_access';
@@ -561,7 +570,7 @@ export class PairingService {
     const generation = this.cacheGeneration;
     const outcome = await this.withPairingLock(async (tx): Promise<PollTxOutcome> => {
       const row = await this.readSingletonRow(tx);
-      if (!row || row.status === 'unpaired') {
+      if (!row || row.status === 'unpaired' || row.status === REVOKED_STATUS) {
         return { result: { status: 'unpaired' }, clearCache: true };
       }
       if (row.status === 'paired') {
@@ -946,8 +955,8 @@ export class PairingService {
     if (!response.ok) {
       const oauthError = await safeParseOAuthError(response);
       if (oauthError?.error === 'invalid_grant') {
-        await tx.delete(installPairing).where(eq(installPairing.id, SINGLETON_ID));
-        log.warn('Install pairing revoked by authorization server (invalid_grant); marked unpaired');
+        await this.markRevoked(tx);
+        log.warn('Install pairing revoked by authorization server (invalid_grant); marked revoked');
         return { kind: 'revoked', clearPendingRotation: true };
       }
       const suffix = formatOAuthErrorSuffix(oauthError?.error);
@@ -1001,13 +1010,44 @@ export class PairingService {
   }
 
   /**
+   * Keep the row as a revoked marker with every token and device code cleared, so readers can
+   * tell a grant the authorization server refused from an admin's unpair (which deletes it).
+   */
+  private async markRevoked(tx: Database): Promise<void> {
+    await tx
+      .update(installPairing)
+      .set({
+        status: REVOKED_STATUS,
+        accessToken: null,
+        accessTokenExpiresAt: null,
+        refreshToken: null,
+        deviceCode: null,
+        userCode: null,
+        verificationUri: null,
+        verificationUriComplete: null,
+        deviceExpiresAt: null,
+        updatedAt: new Date(this.now()),
+      })
+      .where(eq(installPairing.id, SINGLETON_ID));
+  }
+
+  /**
+   * True while the authorization server's revocation of this install's grant stands: not after
+   * an admin unpair, a new `start()`, or for an install that was never paired. Reads no token.
+   */
+  async isRevoked(): Promise<boolean> {
+    const row = await this.readSingletonRow(this.db);
+    return row?.status === REVOKED_STATUS;
+  }
+
+  /**
    * Read the current install pairing status without returning any tokens or
    * device codes.
    */
   async status(): Promise<PairingStatus> {
     return this.withPairingLock(async (tx) => {
       const row = await this.readSingletonRow(tx);
-      if (!row || row.status === 'unpaired') {
+      if (!row || row.status === 'unpaired' || row.status === REVOKED_STATUS) {
         return emptyPairingStatus();
       }
 
@@ -1139,10 +1179,14 @@ function emptyPairingStatus(): PairingStatus {
  * 2. When static key is unset and the install is paired, fetch a short-lived
  *    bearer from `PairingService`.
  * 3. Otherwise return `apiKey: undefined` so unpaired installs keep existing behavior.
+ *
+ * An install whose grant the authorization server revoked gets no bearer and throws
+ * `PAIRING_REVOKED_MESSAGE` instead, so media fails rather than going to other vendors (#1935).
+ * An admin unpair, or no pairing at all, keeps 3.
  */
 export async function resolveOpenAICompatibleMediaConfig(
   settings: PairingSettingsReader,
-  pairing: Pick<PairingService, 'getAccessToken'> | undefined,
+  pairing: (Pick<PairingService, 'getAccessToken'> & Partial<Pick<PairingService, 'isRevoked'>>) | undefined,
   capability?: OpenAICompatibleMediaCapability,
 ): Promise<OpenAICompatibleConfig> {
   const [baseUrl, staticApiKey, sttModel, visionModel, explicitPairingResource] = await Promise.all([
@@ -1174,6 +1218,9 @@ export async function resolveOpenAICompatibleMediaConfig(
   if (needsBearer && pairing && trimmedBaseUrl) {
     const resource = trimmedExplicitResource ?? parseHttpUrl(trimmedBaseUrl, 'openai_compatible.base_url').origin;
     bearerToken = (await pairing.getAccessToken({ resource })) ?? undefined;
+    if (!bearerToken && (await pairing.isRevoked?.())) {
+      throw new PairingServiceError(PAIRING_REVOKED_MESSAGE);
+    }
   }
 
   return {
