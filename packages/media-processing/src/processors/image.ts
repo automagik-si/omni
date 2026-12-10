@@ -50,6 +50,18 @@ class PairingVisionResolutionError extends Error {
   }
 }
 
+/**
+ * Attempt timeout that fired while the retry credential was still being resolved, before any
+ * provider request. Keeps the timeout message (so it stays transient) but is left out of the
+ * openai-compatible breaker and health accounting.
+ */
+class PairingVisionResolutionTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PairingVisionResolutionTimeoutError';
+  }
+}
+
 function toAbortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
 }
@@ -81,7 +93,9 @@ async function withAttemptAbort<T>(timeoutMs: number, fn: (signal: AbortSignal) 
   try {
     return await fn(controller.signal);
   } catch (error) {
-    if (controller.signal.aborted) throw toAbortError(controller.signal);
+    if (controller.signal.aborted && !(error instanceof PairingVisionResolutionTimeoutError)) {
+      throw toAbortError(controller.signal);
+    }
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
@@ -196,7 +210,7 @@ export class ImageProcessor extends BaseProcessor {
       if (signal.aborted) throw toAbortError(signal);
       return compat;
     } catch (error) {
-      if (signal.aborted) throw toAbortError(signal);
+      if (signal.aborted) throw new PairingVisionResolutionTimeoutError(toAbortError(signal).message);
       throw new PairingVisionResolutionError(error instanceof Error ? error.message : String(error));
     }
   }
@@ -420,7 +434,11 @@ export class ImageProcessor extends BaseProcessor {
         {
           timeoutMs: 0,
           shouldCountFailure: (error) =>
-            !(error instanceof PairingVisionResolutionError || error instanceof OpenAICompatibleVisionConfigError),
+            !(
+              error instanceof PairingVisionResolutionError ||
+              error instanceof PairingVisionResolutionTimeoutError ||
+              error instanceof OpenAICompatibleVisionConfigError
+            ),
         },
       );
 

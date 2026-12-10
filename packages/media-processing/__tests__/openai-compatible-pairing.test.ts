@@ -813,3 +813,162 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
     }
   });
 });
+
+/**
+ * Compresses retry backoff waits (1000..12500 ms in retry.ts) so a job that spends every
+ * retry still finishes fast. Attempt timeouts (60 ms) and the SDK's own request timer
+ * (600000 ms) fall outside that range and run unchanged.
+ */
+function compressRetryBackoff(): () => void {
+  const realSetTimeout = globalThis.setTimeout;
+  const shim = ((handler: TimerHandler, delay?: number, ...args: unknown[]) =>
+    realSetTimeout(
+      handler as (...a: unknown[]) => void,
+      typeof delay === 'number' && delay >= 1000 && delay <= 12500 ? 1 : delay,
+      ...args,
+    )) as typeof setTimeout;
+  globalThis.setTimeout = shim;
+  return () => {
+    globalThis.setTimeout = realSetTimeout;
+  };
+}
+
+function compatHealth(processor: 'audio' | 'image') {
+  return getMediaHealthTracker()
+    .getReport()
+    .processors.find((p) => p.processor === processor && p.provider === 'openai-compatible');
+}
+
+describe('OpenAI-compatible breaker accounting for attempt timeouts (#1928)', () => {
+  it('audio: a timeout during credential resolution is not counted; a timeout during the provider request is', async () => {
+    let serverMode: '503' | 'hang' = '503';
+    const compatServer = Bun.serve({
+      port: 0,
+      async fetch() {
+        if (serverMode === '503') return new Response('temporary outage', { status: 503 });
+        await Bun.sleep(300);
+        return Response.json({ text: 'too late' });
+      },
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-1928a-'));
+    const audioPath = join(dir, 'voice.mp3');
+    await writeFile(audioPath, Buffer.from('mock-audio-bytes'));
+
+    const prevTimeout = process.env.MEDIA_AUDIO_TIMEOUT_MS;
+    process.env.MEDIA_AUDIO_TIMEOUT_MS = '60';
+    const restoreTimers = compressRetryBackoff();
+    const stalled: Array<() => void> = [];
+    let stallOnRetry = true;
+    let resolveCalls = 0;
+    const config = () => ({ baseUrl: `${compatServer.url.origin}/v1`, apiKey: 'bearer-a', sttModel: 'compat-stt-1' });
+
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        defaultLanguage: 'en',
+        resolveAudioProvider: async () => 'openai-compatible',
+        resolveOpenAICompatible: async () => {
+          resolveCalls += 1;
+          if (stallOnRetry && resolveCalls >= 2) {
+            await new Promise<void>((resolve) => stalled.push(resolve));
+          }
+          return config();
+        },
+      });
+
+      // Resolution phase: 503 on attempt 0, then every retry times out while resolving the credential.
+      const resolutionResult = await service.process(audioPath, 'audio/mpeg');
+      expect(resolutionResult.success).toBe(false);
+      expect(resolutionResult.errorMessage).toContain('timed out');
+      expect(resolveCalls).toBe(4);
+      expect(getCircuitBreaker('openai-compatible').getStats().failures).toBe(0);
+      expect(compatHealth('audio')?.failureCount ?? 0).toBe(0);
+
+      // Request phase: credential resolves at once, every provider request outlasts the attempt timeout.
+      resetAllCircuitBreakers();
+      resetMediaHealthTracker();
+      serverMode = 'hang';
+      stallOnRetry = false;
+      const requestResult = await service.process(audioPath, 'audio/mpeg');
+      expect(requestResult.success).toBe(false);
+      expect(requestResult.errorMessage).toContain('timed out');
+      expect(getCircuitBreaker('openai-compatible').getStats().failures).toBe(1);
+      expect(compatHealth('audio')?.failureCount).toBe(1);
+    } finally {
+      restoreTimers();
+      for (const release of stalled) release();
+      if (prevTimeout === undefined) Reflect.deleteProperty(process.env, 'MEDIA_AUDIO_TIMEOUT_MS');
+      else process.env.MEDIA_AUDIO_TIMEOUT_MS = prevTimeout;
+      compatServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('image: a timeout during credential resolution is not counted; a timeout during the provider request is', async () => {
+    let serverMode: '503' | 'hang' = '503';
+    const compatServer = Bun.serve({
+      port: 0,
+      async fetch() {
+        if (serverMode === '503') return new Response('temporary outage', { status: 503 });
+        await Bun.sleep(300);
+        return new Response('too late', { status: 500 });
+      },
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-1928b-'));
+    const imagePath = join(dir, 'photo.jpg');
+    await writeFile(imagePath, Buffer.from('mock-jpeg-bytes'));
+
+    const prevTimeout = process.env.MEDIA_IMAGE_TIMEOUT_MS;
+    process.env.MEDIA_IMAGE_TIMEOUT_MS = '60';
+    const restoreTimers = compressRetryBackoff();
+    const stalled: Array<() => void> = [];
+    let stallOnRetry = true;
+    let resolveCalls = 0;
+    const config = () => ({
+      baseUrl: `${compatServer.url.origin}/v1`,
+      apiKey: 'bearer-b',
+      visionModel: 'compat-vision-1',
+    });
+
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        openaiApiKey: '',
+        resolveOpenAICompatible: async () => {
+          resolveCalls += 1;
+          // Call 1 feeds attempt 0; every retry re-resolves from call 2 on.
+          if (stallOnRetry && resolveCalls >= 2) {
+            await new Promise<void>((resolve) => stalled.push(resolve));
+          }
+          return config();
+        },
+      });
+
+      // Resolution phase: 503 on attempt 0, then every retry times out while resolving the credential.
+      const resolutionResult = await service.process(imagePath, 'image/jpeg');
+      expect(resolutionResult.success).toBe(false);
+      expect(resolutionResult.errorMessage).toContain('timed out');
+      expect(resolveCalls).toBe(4);
+      expect(getCircuitBreaker('openai-compatible').getStats().failures).toBe(0);
+      expect(compatHealth('image')?.failureCount ?? 0).toBe(0);
+
+      // Request phase: credential resolves at once, every provider request outlasts the attempt timeout.
+      resetAllCircuitBreakers();
+      resetMediaHealthTracker();
+      serverMode = 'hang';
+      stallOnRetry = false;
+      const requestResult = await service.process(imagePath, 'image/jpeg');
+      expect(requestResult.success).toBe(false);
+      expect(requestResult.errorMessage).toContain('timed out');
+      expect(getCircuitBreaker('openai-compatible').getStats().failures).toBe(1);
+      expect(compatHealth('image')?.failureCount).toBe(1);
+    } finally {
+      restoreTimers();
+      for (const release of stalled) release();
+      if (prevTimeout === undefined) Reflect.deleteProperty(process.env, 'MEDIA_IMAGE_TIMEOUT_MS');
+      else process.env.MEDIA_IMAGE_TIMEOUT_MS = prevTimeout;
+      compatServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
