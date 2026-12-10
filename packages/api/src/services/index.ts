@@ -51,6 +51,7 @@ import { InstanceService } from './instances';
 import { ManifestCompilerService } from './manifest-compiler';
 import { MediaStorageService } from './media-storage';
 import { MessageService } from './messages';
+import { PairingService } from './pairing';
 import { PayloadStoreService } from './payload-store';
 import { PersonService } from './persons';
 import { ProviderService } from './providers';
@@ -78,6 +79,7 @@ export interface Services {
   persons: PersonService;
   events: EventService;
   settings: SettingsService;
+  pairing: PairingService;
   access: AccessService;
   providers: ProviderService;
   routes: RouteService;
@@ -173,6 +175,7 @@ export function createServices(db: Database, eventBus: (EventBus & ConnectorEven
   const eventSchemas = new EventSchemaService(db);
 
   const settings = new SettingsService(db);
+  const pairing = new PairingService(db, settings);
   const routeResolver = new RouteResolver(db);
 
   // Wire provider registry to settings for config-based default resolution
@@ -223,7 +226,7 @@ export function createServices(db: Database, eventBus: (EventBus & ConnectorEven
   // enforcement (periodic-tenant-work.ts `isTenantWorkAdmissible`).
   const eventOps = new EventOpsService(db, eventBus, deadLetters, payloadStore);
   eventOps.setAuthPlane(authPlane.db);
-  const batchJobs = new BatchJobService(db, eventBus, settings);
+  const batchJobs = new BatchJobService(db, eventBus, settings, pairing);
   batchJobs.setAuthPlane(authPlane.db);
 
   // G5 deliverable (c): a tenant-context presign is REFUSED once the tenant is
@@ -259,6 +262,7 @@ export function createServices(db: Database, eventBus: (EventBus & ConnectorEven
     persons: new PersonService(db, eventBus),
     events: new EventService(db),
     settings,
+    pairing,
     access: new AccessService(db, eventBus, accessCache),
     providers,
     routes: new RouteService(db, routeResolver, eventBus),

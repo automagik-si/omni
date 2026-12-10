@@ -90,6 +90,7 @@ export class WebhookAgentProvider implements IAgentProvider {
       content: {
         text: context.content.text,
         emoji: context.content.emoji,
+        ...(context.content.media?.length ? { media: context.content.media } : {}),
       },
       traceId: context.traceId,
       headers: context.headers,

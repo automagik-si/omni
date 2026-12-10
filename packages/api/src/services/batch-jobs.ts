@@ -41,6 +41,7 @@ import { currentTenantScope, runDetachedFromTenantScope, scopedHandle } from '..
 import { runTenantWorkDb } from '../tenancy/worker-tenant-context';
 import { BATCH_PRICING_VERSION, computeEstimatedCostCents } from './batch-pricing';
 import { MediaStorageService } from './media-storage';
+import { type PairingService, resolveOpenAICompatibleMediaConfig } from './pairing';
 
 const log = createLogger('services:batch-jobs');
 
@@ -172,6 +173,7 @@ export class BatchJobService {
     private readonly pool: Database,
     private eventBus: EventBus | null,
     private settings?: MediaSettingsReader,
+    private pairing?: Pick<PairingService, 'getAccessToken'>,
   ) {
     this.mediaStorage = new MediaStorageService(this.pool);
   }
@@ -223,6 +225,7 @@ export class BatchJobService {
   private async createMediaService(): Promise<MediaProcessingService> {
     let config: Partial<ProcessorConfig> | undefined;
     if (this.settings) {
+      const settings = this.settings;
       const [
         groqApiKey,
         openaiApiKey,
@@ -232,15 +235,23 @@ export class BatchJobService {
         audioModel,
         geminiAudioModel,
         audioPrompt,
+        openaiCompatibleBaseUrl,
+        openaiCompatibleApiKey,
+        openaiCompatibleSttModel,
+        openaiCompatibleVisionModel,
       ] = await Promise.all([
-        this.settings.getSecret('groq.api_key', 'GROQ_API_KEY'),
-        this.settings.getSecret('openai.api_key', 'OPENAI_API_KEY'),
-        this.settings.getSecret('gemini.api_key', 'GEMINI_API_KEY'),
-        this.settings.getString('media.default_language', 'DEFAULT_LANGUAGE', 'pt'),
-        this.settings.getString('stt.provider', 'STT_PROVIDER', 'openai'),
-        this.settings.getString('stt.openai.model', 'OPENAI_STT_MODEL', 'gpt-4o-transcribe'),
-        this.settings.getString('stt.gemini.model', 'GEMINI_STT_MODEL', GEMINI_AUDIO_MODEL),
-        this.settings.getString('prompt.audio_transcription'),
+        settings.getSecret('groq.api_key', 'GROQ_API_KEY'),
+        settings.getSecret('openai.api_key', 'OPENAI_API_KEY'),
+        settings.getSecret('gemini.api_key', 'GEMINI_API_KEY'),
+        settings.getString('media.default_language', 'DEFAULT_LANGUAGE', 'pt'),
+        settings.getString('stt.provider', 'STT_PROVIDER', 'openai'),
+        settings.getString('stt.openai.model', 'OPENAI_STT_MODEL', 'gpt-4o-transcribe'),
+        settings.getString('stt.gemini.model', 'GEMINI_STT_MODEL', GEMINI_AUDIO_MODEL),
+        settings.getString('prompt.audio_transcription'),
+        settings.getString('openai_compatible.base_url', 'OPENAI_COMPATIBLE_BASE_URL'),
+        settings.getSecret('openai_compatible.api_key', 'OPENAI_COMPATIBLE_API_KEY'),
+        settings.getString('stt.openai_compatible.model', 'OPENAI_COMPATIBLE_STT_MODEL'),
+        settings.getString('media.openai_compatible.vision_model', 'OPENAI_COMPATIBLE_VISION_MODEL'),
       ]);
       config = {
         groqApiKey: groqApiKey ?? undefined,
@@ -251,6 +262,13 @@ export class BatchJobService {
         audioModel: audioModel ?? 'gpt-4o-transcribe',
         geminiAudioModel: geminiAudioModel ?? GEMINI_AUDIO_MODEL,
         audioPrompt: audioPrompt ?? undefined,
+        openaiCompatibleBaseUrl: openaiCompatibleBaseUrl ?? undefined,
+        openaiCompatibleApiKey: openaiCompatibleApiKey ?? undefined,
+        openaiCompatibleSttModel: openaiCompatibleSttModel ?? undefined,
+        openaiCompatibleVisionModel: openaiCompatibleVisionModel ?? undefined,
+        resolveOpenAICompatible: (capability) => resolveOpenAICompatibleMediaConfig(settings, this.pairing, capability),
+        resolveAudioProvider: async () =>
+          (await settings.getString('stt.provider', 'STT_PROVIDER', 'openai')) ?? 'openai',
       };
     }
 

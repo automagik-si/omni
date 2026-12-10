@@ -37,6 +37,7 @@ export const ASC_FLOW_CAPABILITIES: ChannelCapabilities = {
   canSendSticker: false,
   /** Native list/buttons on `POST /sendMsgInterativaAvancado`. */
   canSendButtons: true,
+  textSendRendersButtons: true,
   canHandleGroups: false,
   canHandleBroadcast: false,
   canHandleDMs: true,

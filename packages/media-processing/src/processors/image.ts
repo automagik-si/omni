@@ -13,7 +13,7 @@ import OpenAI from 'openai';
 import { GEMINI_MODEL as DEFAULT_GEMINI_MEDIA, OPENAI_VISION_MODEL as DEFAULT_OPENAI_VISION } from '../models';
 import { calculateCost } from '../pricing';
 import { IMAGE_DESCRIPTION_PROMPT } from '../prompts';
-import type { ProcessOptions, ProcessingResult } from '../types';
+import type { OpenAICompatibleConfig, ProcessOptions, ProcessingResult } from '../types';
 import { getMediaTimeouts } from '../types';
 import { BaseProcessor } from './base';
 
@@ -31,6 +31,75 @@ function isTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const msg = error.message.toLowerCase();
   return msg.includes('timed out') || msg.includes('timeout');
+}
+
+class OpenAICompatibleVisionConfigError extends Error {
+  constructor(
+    message: string,
+    readonly model: string,
+  ) {
+    super(message);
+    this.name = 'OpenAICompatibleVisionConfigError';
+  }
+}
+
+class PairingVisionResolutionError extends Error {
+  constructor(readonly originalMessage: string) {
+    super('Pairing credential resolution failed');
+    this.name = 'PairingVisionResolutionError';
+  }
+}
+
+/**
+ * Attempt timeout that fired while the retry credential was still being resolved, before any
+ * provider request. Keeps the timeout message (so it stays transient) but is left out of the
+ * openai-compatible breaker and health accounting.
+ */
+class PairingVisionResolutionTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PairingVisionResolutionTimeoutError';
+  }
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(toAbortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(toAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function withAttemptAbort<T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => controller.abort(new Error(`Operation timed out after ${timeoutMs}ms`)), timeoutMs)
+      : undefined;
+  try {
+    return await fn(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted && !(error instanceof PairingVisionResolutionTimeoutError)) {
+      throw toAbortError(controller.signal);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -63,6 +132,24 @@ export class ImageProcessor extends BaseProcessor {
     return this.config.openaiVisionModel ?? DEFAULT_OPENAI_VISION;
   }
 
+  /** Resolve OpenAI-compatible vision settings and bearer credential per message. */
+  private async resolveOpenAICompatibleConfig(): Promise<OpenAICompatibleConfig> {
+    if (this.config.resolveOpenAICompatible) {
+      return (await this.config.resolveOpenAICompatible('image')) ?? {};
+    }
+    return {
+      baseUrl: this.config.openaiCompatibleBaseUrl,
+      apiKey: this.config.openaiCompatibleApiKey,
+      sttModel: this.config.openaiCompatibleSttModel,
+      visionModel: this.config.openaiCompatibleVisionModel,
+    };
+  }
+
+  /** Whether all three opt-in OpenAI-compatible vision settings are configured. */
+  private hasOpenAICompatibleVision(compat: OpenAICompatibleConfig): boolean {
+    return Boolean(compat.baseUrl?.trim() && compat.apiKey?.trim() && compat.visionModel?.trim());
+  }
+
   /**
    * Get lazy-initialized Gemini model
    */
@@ -86,44 +173,113 @@ export class ImageProcessor extends BaseProcessor {
     return this.openaiClient;
   }
 
+  /**
+   * Build a per-request OpenAI-compatible client with the freshly resolved
+   * baseURL and bearer credential (never cached across requests so rotated
+   * pairing tokens and setting updates take effect immediately).
+   */
+  private createOpenAICompatibleClient(compat: OpenAICompatibleConfig): OpenAI | null {
+    if (!this.hasOpenAICompatibleVision(compat)) {
+      return null;
+    }
+    return new OpenAI({
+      apiKey: compat.apiKey?.trim(),
+      baseURL: compat.baseUrl?.trim().replace(/\/+$/, ''),
+      // Disable SDK-internal retries so executeWithResilience owns every retry
+      // and re-resolves credentials, endpoint, and model before each attempt.
+      maxRetries: 0,
+    });
+  }
+
+  private async resolveOpenAICompatibleSafely(): Promise<{ compat: OpenAICompatibleConfig; error?: string }> {
+    try {
+      const compat = await withAttemptAbort(getMediaTimeouts().imageTimeoutMs, async (signal) => {
+        const resolved = await raceWithAbort(this.resolveOpenAICompatibleConfig(), signal);
+        if (signal.aborted) throw toAbortError(signal);
+        return resolved;
+      });
+      return { compat };
+    } catch (error) {
+      return { compat: {}, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private async resolveOpenAICompatibleForRetry(signal: AbortSignal): Promise<OpenAICompatibleConfig> {
+    try {
+      const compat = await raceWithAbort(this.resolveOpenAICompatibleConfig(), signal);
+      if (signal.aborted) throw toAbortError(signal);
+      return compat;
+    } catch (error) {
+      if (signal.aborted) throw new PairingVisionResolutionTimeoutError(toAbortError(signal).message);
+      throw new PairingVisionResolutionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   async process(filePath: string, mimeType: string, options?: ProcessOptions): Promise<ProcessingResult> {
     const startTime = performance.now();
-
-    // Check if any API keys are configured
-    if (!this.config.geminiApiKey && !this.config.openaiApiKey) {
-      return this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
-    }
 
     const basePrompt = options?.prompt ?? IMAGE_DESCRIPTION_PROMPT;
     const prompt = options?.caption ? `${basePrompt}\n\nAdditional context (caption): ${options.caption}` : basePrompt;
 
+    // Read file once we know a vision provider may run (resolve dynamic compat first)
+    let result: ProcessingResult | undefined;
+    const compatResult = await this.resolveOpenAICompatibleSafely();
+    const hasCompat = Boolean(compatResult.error || this.hasOpenAICompatibleVision(compatResult.compat));
+
+    // Check if any vision API is configured
+    if (!hasCompat && !this.config.geminiApiKey && !this.config.openaiApiKey) {
+      return this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
+    }
+
     // Read file
     const imageData = readFileSync(filePath);
 
-    // Try Gemini first (cheaper and often faster)
-    let result = await this.describeWithGemini(imageData, mimeType, prompt);
+    if (compatResult.error) {
+      result = this.createFailedResult(
+        compatResult.error,
+        'openai-compatible',
+        this.config.openaiCompatibleVisionModel?.trim() || 'unknown',
+      );
+    } else if (hasCompat) {
+      // When all three OpenAI-compatible vision settings are configured, use that server first.
+      // Installs that leave them unset keep today's Gemini -> OpenAI order unchanged.
+      result = await this.describeWithOpenAICompatible(compatResult.compat, imageData, mimeType, prompt);
+    }
 
-    // If Gemini fails and we have OpenAI configured, try fallback
-    if (!result.success && this.config.openaiApiKey) {
-      this.log.info('Gemini description failed, trying OpenAI fallback...');
+    // Try Gemini (primary when OpenAI-compatible is unset; fallback otherwise)
+    if (!result?.success && this.config.geminiApiKey) {
+      if (result) {
+        this.log.info('OpenAI-compatible description failed, trying Gemini fallback...');
+      }
+      result = await this.describeWithGemini(imageData, mimeType, prompt);
+    }
+
+    // If still unsuccessful and we have OpenAI configured, try fallback
+    if (!result?.success && this.config.openaiApiKey) {
+      if (result) {
+        this.log.info('Previous vision provider failed, trying OpenAI fallback...');
+      }
       result = await this.describeWithOpenAI(imageData, mimeType, prompt);
     }
 
-    // Update processing time
-    result.processingTimeMs = Math.round(performance.now() - startTime);
+    const finalResult =
+      result ?? this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
 
-    if (result.success) {
+    // Update processing time
+    finalResult.processingTimeMs = Math.round(performance.now() - startTime);
+
+    if (finalResult.success) {
       this.log.info('Image description successful', {
-        provider: result.provider,
-        model: result.model,
-        processingTimeMs: result.processingTimeMs,
-        costCents: result.costCents,
+        provider: finalResult.provider,
+        model: finalResult.model,
+        processingTimeMs: finalResult.processingTimeMs,
+        costCents: finalResult.costCents,
       });
     } else {
-      this.log.error('Image description failed', { error: result.errorMessage });
+      this.log.error('Image description failed', { error: finalResult.errorMessage });
     }
 
-    return result;
+    return finalResult;
   }
 
   /**
@@ -215,6 +371,105 @@ export class ImageProcessor extends BaseProcessor {
   }
 
   /**
+   * Describe image using an admin-configured OpenAI-compatible server with retry + circuit breaker.
+   * Re-resolves the credential, endpoint, and vision model before each retry attempt so rotated
+   * pairing tokens and setting changes take effect between attempts (static-key precedence kept).
+   */
+  private async describeWithOpenAICompatible(
+    initialCompat: OpenAICompatibleConfig,
+    imageData: Buffer,
+    mimeType: string,
+    prompt: string,
+  ): Promise<ProcessingResult> {
+    const timeouts = getMediaTimeouts();
+    const base64Data = imageData.toString('base64');
+    const dataUrl = `data:${mimeType};base64,${base64Data}`;
+    let lastResolvedModel = initialCompat.visionModel?.trim() || 'unknown';
+    let attemptIndex = 0;
+
+    try {
+      const { text, inputTokens, outputTokens, model } = await this.executeWithResilience(
+        'openai-compatible',
+        () =>
+          withAttemptAbort(timeouts.imageTimeoutMs, async (signal) => {
+            const currentAttempt = attemptIndex++;
+            const compat = currentAttempt === 0 ? initialCompat : await this.resolveOpenAICompatibleForRetry(signal);
+            if (signal.aborted) throw toAbortError(signal);
+
+            const resolvedModel = compat.visionModel?.trim();
+            if (resolvedModel) lastResolvedModel = resolvedModel;
+            const client = this.createOpenAICompatibleClient(compat);
+            if (!client || !resolvedModel) {
+              throw new OpenAICompatibleVisionConfigError(
+                'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',
+                resolvedModel || 'unknown',
+              );
+            }
+
+            if (signal.aborted) throw toAbortError(signal);
+            const response = await client.chat.completions.create(
+              {
+                model: resolvedModel,
+                messages: [
+                  {
+                    role: 'user',
+                    content: [
+                      { type: 'text', text: prompt },
+                      { type: 'image_url', image_url: { url: dataUrl, detail: 'high' } },
+                    ],
+                  },
+                ],
+                max_completion_tokens: 1024,
+              },
+              { signal },
+            );
+
+            return {
+              text: response.choices[0]?.message?.content ?? '',
+              inputTokens: response.usage?.prompt_tokens ?? 0,
+              outputTokens: response.usage?.completion_tokens ?? 0,
+              model: resolvedModel,
+            };
+          }),
+        {
+          timeoutMs: 0,
+          shouldCountFailure: (error) =>
+            !(
+              error instanceof PairingVisionResolutionError ||
+              error instanceof PairingVisionResolutionTimeoutError ||
+              error instanceof OpenAICompatibleVisionConfigError
+            ),
+        },
+      );
+
+      return {
+        success: true,
+        content: text.trim(),
+        contentFormat: 'text',
+        processingType: 'description',
+        provider: 'openai-compatible',
+        model,
+        processingTimeMs: 0,
+        inputTokens,
+        outputTokens,
+        costCents: 0,
+      };
+    } catch (error) {
+      if (error instanceof OpenAICompatibleVisionConfigError) {
+        return this.createFailedResult(error.message, 'openai-compatible', error.model);
+      }
+      if (error instanceof PairingVisionResolutionError) {
+        return this.createFailedResult(error.originalMessage, 'openai-compatible', lastResolvedModel);
+      }
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      this.log.error('OpenAI-compatible description error', {
+        error: errorMsg,
+      });
+      return this.createFailedResult(errorMsg, 'openai-compatible', lastResolvedModel);
+    }
+  }
+
+  /**
    * Describe image using OpenAI Vision API (fallback) with retry + circuit breaker
    */
   private async describeWithOpenAI(imageData: Buffer, mimeType: string, prompt: string): Promise<ProcessingResult> {
@@ -226,18 +481,28 @@ export class ImageProcessor extends BaseProcessor {
         this.openaiVisionModelId,
       );
     }
+    return this.describeWithOpenAIClient(client, 'openai', this.openaiVisionModelId, imageData, mimeType, prompt);
+  }
 
+  private async describeWithOpenAIClient(
+    client: OpenAI,
+    provider: 'openai' | 'openai-compatible',
+    model: string,
+    imageData: Buffer,
+    mimeType: string,
+    prompt: string,
+  ): Promise<ProcessingResult> {
     const timeouts = getMediaTimeouts();
 
     try {
       const { text, inputTokens, outputTokens } = await this.executeWithResilience(
-        'openai',
+        provider,
         async () => {
           const base64Data = imageData.toString('base64');
           const dataUrl = `data:${mimeType};base64,${base64Data}`;
 
           const response = await client.chat.completions.create({
-            model: this.openaiVisionModelId,
+            model,
             messages: [
               {
                 role: 'user',
@@ -265,18 +530,21 @@ export class ImageProcessor extends BaseProcessor {
         { timeoutMs: timeouts.imageTimeoutMs },
       );
 
-      const costCents = calculateCost('openai_vision', this.openaiVisionModelId, {
-        inputTokens,
-        outputTokens,
-      });
+      const costCents =
+        provider === 'openai'
+          ? calculateCost('openai_vision', model, {
+              inputTokens,
+              outputTokens,
+            })
+          : 0;
 
       return {
         success: true,
         content: text.trim(),
         contentFormat: 'text',
         processingType: 'description',
-        provider: 'openai',
-        model: this.openaiVisionModelId,
+        provider,
+        model,
         processingTimeMs: 0,
         inputTokens,
         outputTokens,
@@ -284,8 +552,10 @@ export class ImageProcessor extends BaseProcessor {
       };
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error);
-      this.log.error('OpenAI description error', { error: errorMsg });
-      return this.createFailedResult(errorMsg, 'openai', this.openaiVisionModelId);
+      this.log.error(`${provider === 'openai' ? 'OpenAI' : 'OpenAI-compatible'} description error`, {
+        error: errorMsg,
+      });
+      return this.createFailedResult(errorMsg, provider, model);
     }
   }
 

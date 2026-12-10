@@ -32,15 +32,23 @@ export class MediaProcessingService {
       new DocumentProcessor(config),
     ];
 
+    const hasDynamicOpenAICompatible = typeof config.resolveOpenAICompatible === 'function';
+    const hasOpenAICompatibleVision = Boolean(
+      hasDynamicOpenAICompatible ||
+        (config.openaiCompatibleBaseUrl && config.openaiCompatibleApiKey && config.openaiCompatibleVisionModel),
+    );
+
     log.info('MediaProcessingService initialized', {
       processorCount: this.processors.length,
       hasGroq: !!config.groqApiKey,
       hasOpenAI: !!config.openaiApiKey,
       hasGemini: !!config.geminiApiKey,
+      hasOpenAICompatible:
+        hasDynamicOpenAICompatible || !!(config.openaiCompatibleBaseUrl && config.openaiCompatibleApiKey),
     });
 
     // Warn if no vision API keys are configured
-    if (!config.geminiApiKey && !config.openaiApiKey) {
+    if (!config.geminiApiKey && !config.openaiApiKey && !hasOpenAICompatibleVision) {
       log.warn(
         'No vision API configured — set GEMINI_API_KEY or OPENAI_API_KEY in .env for image/video/document processing',
       );
@@ -169,6 +177,12 @@ export function createMediaProcessingService(config?: Partial<ProcessorConfig>):
     geminiAudioModel: config?.geminiAudioModel ?? process.env.GEMINI_STT_MODEL,
     geminiVisionModel: config?.geminiVisionModel ?? process.env.GEMINI_MEDIA_MODEL,
     openaiVisionModel: config?.openaiVisionModel ?? process.env.OPENAI_VISION_MODEL,
+    openaiCompatibleBaseUrl: config?.openaiCompatibleBaseUrl ?? process.env.OPENAI_COMPATIBLE_BASE_URL,
+    openaiCompatibleApiKey: config?.openaiCompatibleApiKey ?? process.env.OPENAI_COMPATIBLE_API_KEY,
+    openaiCompatibleSttModel: config?.openaiCompatibleSttModel ?? process.env.OPENAI_COMPATIBLE_STT_MODEL,
+    openaiCompatibleVisionModel: config?.openaiCompatibleVisionModel ?? process.env.OPENAI_COMPATIBLE_VISION_MODEL,
+    resolveOpenAICompatible: config?.resolveOpenAICompatible,
+    resolveAudioProvider: config?.resolveAudioProvider,
     audioPrompt: config?.audioPrompt,
     audioGlossary: config?.audioGlossary,
     defaultLanguage: config?.defaultLanguage ?? process.env.DEFAULT_LANGUAGE ?? 'pt',

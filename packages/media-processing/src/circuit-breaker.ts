@@ -117,7 +117,7 @@ export class CircuitBreaker {
    * - OPEN: Reject immediately with CircuitOpenError.
    * - HALF-OPEN: Allow one probe request; success closes, failure re-opens.
    */
-  async execute<T>(fn: () => Promise<T>): Promise<T> {
+  async execute<T>(fn: () => Promise<T>, options?: { shouldCountFailure?: (error: unknown) => boolean }): Promise<T> {
     const currentState = this.evaluateState();
 
     if (currentState === 'open') {
@@ -137,6 +137,12 @@ export class CircuitBreaker {
       this.onSuccess(currentState);
       return result;
     } catch (error) {
+      if (options?.shouldCountFailure && !options.shouldCountFailure(error)) {
+        if (currentState === 'half-open') {
+          this.halfOpenInFlight = false;
+        }
+        throw error;
+      }
       this.onFailure(currentState);
       throw error;
     }

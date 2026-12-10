@@ -93,7 +93,13 @@ import {
   splitBubbles,
   textFallbackOf,
 } from './utils/interactive';
-import { isAscMediaFilename, mediaFallbackText, resolveAscInboundMedia } from './utils/media';
+import {
+  type ResolvedAscMedia,
+  isAscMediaFilename,
+  mediaFallbackText,
+  mediaTypeFromFilename,
+  resolveAscInboundMedia,
+} from './utils/media';
 import { OUTBOUND_MEDIA_FALLBACK_TEXT, buildReplyField, buildRichFields, isRichContent } from './utils/outbound';
 import { isStaleFlowReplay } from './utils/turn-freshness';
 
@@ -101,6 +107,19 @@ import { isStaleFlowReplay } from './utils/turn-freshness';
 export const DEFAULT_ASC_FLOW_BASE_URL = 'https://sac-notredame.ascbrazil.com.br';
 /** The REST prefix every endpoint sits under. */
 const REST_PREFIX = '/rest/v2';
+
+function ascFlowMediaMetadata(
+  isMediaName: boolean,
+  filename: string,
+  media: ResolvedAscMedia | null,
+): Record<string, unknown> {
+  if (!isMediaName) return {};
+  return {
+    mediaFilename: filename,
+    mediaType: media?.type ?? mediaTypeFromFilename(filename),
+    mediaResolved: Boolean(media),
+  };
+}
 
 /**
  * The body the `api_rest` node reads once the agent has answered. Field names
@@ -1530,7 +1549,7 @@ export class AscFlowPlugin extends BaseChannelPlugin {
         ascFlow: {
           codAtendimento: turn.codAtendimento,
           hasPhone: Boolean(turn.phone),
-          ...(isMediaName ? { mediaFilename: turn.text, mediaResolved: Boolean(media) } : {}),
+          ...ascFlowMediaMetadata(isMediaName, turn.text, media),
           quotedReply,
         },
         ...(media ? { mediaLocalPath: media.localPath } : {}),

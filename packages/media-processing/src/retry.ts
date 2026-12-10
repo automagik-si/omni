@@ -58,6 +58,7 @@ const TRANSIENT_MESSAGE_PATTERNS = [
   'network',
   'fetch failed',
   'socket hang up',
+  // No 'connection error' text match: SDK APIConnectionError is caught by constructor name (#1928).
   // Server errors (5xx)
   '500',
   '502',
@@ -71,7 +72,16 @@ const TRANSIENT_MESSAGE_PATTERNS = [
 /**
  * Error names that indicate a transient error.
  */
-const TRANSIENT_ERROR_NAMES = ['aborterror', 'timeouterror'];
+const TRANSIENT_ERROR_NAMES = ['aborterror', 'timeouterror', 'apiconnectionerror', 'apiconnectiontimeouterror'];
+
+/**
+ * Lowercased constructor name without a trailing numeric suffix. `bun build` renames colliding
+ * classes (several bundled SDKs declare APIConnectionError) to APIConnectionError2, ...3, and
+ * those SDKs leave `error.name` as 'Error', so the suffix must not defeat the name check.
+ */
+function normalizedConstructorName(error: Error): string | undefined {
+  return error.constructor?.name?.toLowerCase().replace(/\d+$/, '');
+}
 
 /**
  * Check if an error message matches any transient pattern.
@@ -92,8 +102,9 @@ export function isTransientError(error: unknown): boolean {
 
   const msg = error.message.toLowerCase();
   const name = error.name.toLowerCase();
+  const ctorName = normalizedConstructorName(error);
 
-  if (TRANSIENT_ERROR_NAMES.includes(name)) {
+  if (TRANSIENT_ERROR_NAMES.includes(name) || (ctorName && TRANSIENT_ERROR_NAMES.includes(ctorName))) {
     return true;
   }
 

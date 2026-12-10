@@ -76,6 +76,7 @@ const SKIP_FILES = new Set(['packages/core/src/egress/broker.ts', 'packages/core
 const EGRESS_SCAN_ROOTS = [
   'packages/core/src',
   'packages/api/src',
+  'packages/media-processing/src',
   'packages/channel-discord/src',
   'packages/channel-slack/src',
   'packages/channel-telegram/src',
@@ -377,6 +378,15 @@ export const REGISTERED_EGRESS: readonly RegisteredEgress[] = [
       'tenant cannot influence the destination.',
   },
   {
+    file: 'packages/media-processing/src/processors/audio.ts',
+    class: 'platform-vendor',
+    sites: 4,
+    justification:
+      'Audio transcription endpoints: fixed OpenAI and Gemini vendor constants plus the platform-admin ' +
+      '`openai_compatible.base_url` setting/env for OpenAI-compatible STT. Admin-configured, not per-tenant ' +
+      'input; a tenant cannot influence the destination.',
+  },
+  {
     file: 'packages/api/src/providers/gemini/videogen.ts',
     class: 'platform-vendor',
     sites: 1,
@@ -440,6 +450,16 @@ export const REGISTERED_EGRESS: readonly RegisteredEgress[] = [
       'Compile-time slack.com host: the OAuth v2 code exchange (oauth.v2.access) and the users.info lookup ' +
       'behind the one-click install callback. Both URLs are module constants, the body is server-built from ' +
       'the verified state and the app credentials, and the tenant cannot influence the destination.',
+  },
+  {
+    file: 'packages/api/src/services/pairing.ts',
+    class: 'platform-vendor',
+    sites: 1,
+    justification:
+      'Install pairing OAuth calls (OIDC discovery, RFC 8628 device authorization, token poll/refresh, and ' +
+      'revocation) through one shared transport to the platform-admin `pairing.issuer_url` setting/env and ' +
+      'origin-verified metadata endpoints. Admin-configured, not per-tenant input; a tenant cannot influence ' +
+      'the destination.',
   },
 
   // --- infra: not egress ----------------------------------------------------

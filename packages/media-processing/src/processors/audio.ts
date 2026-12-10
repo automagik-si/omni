@@ -23,7 +23,7 @@ import type { Uploadable } from 'openai/uploads';
 import { GEMINI_AUDIO_MODEL, GROQ_WHISPER_MODEL, OPENAI_AUDIO_CHAT_MODEL, OPENAI_TRANSCRIBE_MODEL } from '../models';
 import { calculateCost, resolvePricingModel } from '../pricing';
 import { detectInvalidTranscription } from '../transcription-guard';
-import type { ProcessOptions, ProcessingResult } from '../types';
+import type { OpenAICompatibleConfig, ProcessOptions, ProcessingResult } from '../types';
 import { getMediaTimeouts } from '../types';
 import { BaseProcessor } from './base';
 
@@ -31,10 +31,74 @@ const OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions'
 const OPENAI_TRANSCRIPTIONS_URL = 'https://api.openai.com/v1/audio/transcriptions';
 const GEMINI_GENERATE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PROVIDER_AUDIO_TARGET_BYTES = 24 * 1024 * 1024;
+const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
 const execFileAsync = promisify(execFile);
 
 /** Pricing keys already warned about, so an unpriced model logs once per process, not per message. */
 const warnedPricingKeys = new Set<string>();
+
+/**
+ * Non-transient configuration error thrown through the resilience wrapper when
+ * OpenAI-compatible settings are incomplete (missing base URL, key, or model),
+ * so the failure is never recorded as a provider success or retried.
+ */
+class OpenAICompatibleConfigError extends Error {
+  constructor(
+    message: string,
+    readonly model: string,
+  ) {
+    super(message);
+    this.name = 'OpenAICompatibleConfigError';
+  }
+}
+
+/**
+ * Non-transient wrapper for pairing/credential resolution errors on retry attempts,
+ * preventing `withRetry` from retrying pairing errors whose original message matches
+ * transient patterns (e.g. "timed out", "network", "503").
+ */
+class PairingResolutionError extends Error {
+  constructor(readonly originalMessage: string) {
+    super('Pairing credential resolution failed');
+    this.name = 'PairingResolutionError';
+  }
+}
+
+/**
+ * Attempt timeout that fired while the retry credential was still being resolved, before any
+ * provider request. Keeps the timeout message (so it stays transient) but is left out of the
+ * openai-compatible breaker and health accounting.
+ */
+class PairingResolutionTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PairingResolutionTimeoutError';
+  }
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(toAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(toAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 /** Audio processor using quality-first STT with fallbacks. */
 export class AudioProcessor extends BaseProcessor {
@@ -67,7 +131,23 @@ export class AudioProcessor extends BaseProcessor {
     const startTime = performance.now();
     const language = options?.language ?? this.config.defaultLanguage ?? 'pt';
     const durationSeconds = options?.durationSeconds ?? this.estimateDuration(filePath);
-    const provider = options?.provider ?? this.config.audioProvider ?? 'openai';
+    let dynamicAudioProvider: string | undefined;
+    if (!options?.provider && this.config.resolveAudioProvider) {
+      try {
+        dynamicAudioProvider = await this.config.resolveAudioProvider();
+      } catch (error) {
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        const result = this.createFailedResult(
+          errorMsg,
+          this.config.audioProvider ?? 'audio',
+          options?.model ?? this.config.audioModel ?? 'unknown',
+        );
+        result.processingTimeMs = Math.round(performance.now() - startTime);
+        this.logProcessingResult(result);
+        return result;
+      }
+    }
+    const provider = options?.provider ?? dynamicAudioProvider ?? this.config.audioProvider ?? 'openai';
     const preferredModel = options?.model ?? this.config.audioModel;
 
     let normalizedAudioPromise: Promise<NormalizedAudioFile> | undefined;
@@ -76,7 +156,14 @@ export class AudioProcessor extends BaseProcessor {
       return normalizedAudioPromise;
     };
 
-    const attempts = this.buildTranscriptionAttempts(provider, language, options, preferredModel, getNormalizedAudio);
+    const attempts = this.buildTranscriptionAttempts(
+      provider,
+      language,
+      options,
+      preferredModel,
+      getNormalizedAudio,
+      filePath,
+    );
 
     let result: ProcessingResult = this.createFailedResult(
       'No transcription attempts configured',
@@ -107,6 +194,10 @@ export class AudioProcessor extends BaseProcessor {
   private applyDurationAndCost(result: ProcessingResult, durationSeconds: number | undefined): void {
     if (!result.success || !durationSeconds) return;
     result.duration = durationSeconds;
+    if (result.provider === 'openai-compatible') {
+      result.costCents = 0;
+      return;
+    }
     const pricingKey =
       result.provider === 'groq' ? 'groq_whisper' : result.provider === 'gemini' ? 'gemini_audio' : 'openai_whisper';
     const priced = resolvePricingModel(pricingKey, result.model);
@@ -149,7 +240,14 @@ export class AudioProcessor extends BaseProcessor {
     options: ProcessOptions | undefined,
     preferredModel: string | undefined,
     getNormalizedAudio: () => Promise<NormalizedAudioFile>,
+    filePath: string,
   ): Array<() => Promise<ProcessingResult>> {
+    if (provider === 'openai-compatible') {
+      return [
+        () => this.transcribeWithOpenAiCompatible(language, options, options?.model, getNormalizedAudio, filePath),
+      ];
+    }
+
     if (provider === 'openai') {
       // Bind the preferred model to the lane that can actually serve it:
       // gpt-audio-* is a chat model and 400s on /audio/transcriptions, while
@@ -263,6 +361,292 @@ export class AudioProcessor extends BaseProcessor {
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error);
       return this.createFailedResult(errorMsg, 'openai', model);
+    }
+  }
+
+  private async resolveOpenAICompatibleConfig(): Promise<OpenAICompatibleConfig> {
+    if (this.config.resolveOpenAICompatible) {
+      return (await this.config.resolveOpenAICompatible('audio')) ?? {};
+    }
+    return {
+      baseUrl: this.config.openaiCompatibleBaseUrl,
+      apiKey: this.config.openaiCompatibleApiKey,
+      sttModel: this.config.openaiCompatibleSttModel,
+      visionModel: this.config.openaiCompatibleVisionModel,
+    };
+  }
+
+  private async resolveOpenAICompatibleForRetry(signal: AbortSignal): Promise<OpenAICompatibleConfig> {
+    try {
+      const compat = await raceWithAbort(this.resolveOpenAICompatibleConfig(), signal);
+      if (signal.aborted) {
+        throw toAbortError(signal);
+      }
+      return compat;
+    } catch (error) {
+      if (signal.aborted) {
+        throw new PairingResolutionTimeoutError(toAbortError(signal).message);
+      }
+      throw new PairingResolutionError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private validateOpenAICompatibleConfig(
+    compat: OpenAICompatibleConfig,
+    modelOverride: string | undefined,
+  ): { ok: true; baseUrl: string; apiKey: string; model: string } | { ok: false; message: string; model: string } {
+    const baseUrl = compat.baseUrl?.trim();
+    const apiKey = compat.apiKey?.trim();
+    const resolvedModel = (modelOverride ?? compat.sttModel)?.trim();
+
+    if (!baseUrl || !apiKey) {
+      return {
+        ok: false,
+        message: 'OpenAI-compatible client not configured (missing base URL or API key)',
+        model: resolvedModel || 'unknown',
+      };
+    }
+    if (!resolvedModel) {
+      return {
+        ok: false,
+        message: 'OpenAI-compatible STT not configured (missing model)',
+        model: 'unknown',
+      };
+    }
+    return { ok: true, baseUrl, apiKey, model: resolvedModel };
+  }
+
+  private async runOpenAICompatibleTranscriptionAttempt(
+    language: string,
+    options: ProcessOptions | undefined,
+    modelOverride: string | undefined,
+    normalized: NormalizedAudioFile,
+    fileBuffer: ArrayBuffer,
+    attemptTimeoutMs: number,
+    initialCompat: OpenAICompatibleConfig | undefined,
+    onModelResolved: (model: string) => void,
+  ): Promise<{ text: string; model: string }> {
+    const controller = new AbortController();
+    const timer =
+      attemptTimeoutMs > 0
+        ? setTimeout(() => {
+            controller.abort(new Error(`Operation timed out after ${attemptTimeoutMs}ms`));
+          }, attemptTimeoutMs)
+        : undefined;
+
+    try {
+      const compat = initialCompat ?? (await this.resolveOpenAICompatibleForRetry(controller.signal));
+      // Check cancellation immediately after credential resolution so an abandoned
+      // attempt never sends a request to the provider.
+      if (controller.signal.aborted) {
+        throw toAbortError(controller.signal);
+      }
+
+      const validated = this.validateOpenAICompatibleConfig(compat, modelOverride);
+      if (!validated.ok) {
+        if (validated.model !== 'unknown') {
+          onModelResolved(validated.model);
+        }
+        throw new OpenAICompatibleConfigError(validated.message, validated.model);
+      }
+      const { baseUrl, apiKey, model: resolvedModel } = validated;
+      onModelResolved(resolvedModel);
+
+      const endpoint = `${baseUrl.replace(/\/+$/, '')}/audio/transcriptions`;
+      const form = new FormData();
+      form.append(
+        'file',
+        new File([fileBuffer], `audio.${normalized.format}`, { type: normalized.mimeType }) as unknown as Blob,
+      );
+      form.append('model', resolvedModel);
+      form.append('response_format', 'json');
+      if (language) form.append('language', language.toLowerCase() === 'pt-br' ? 'pt' : language);
+      const customPrompt = (options?.prompt ?? this.config.audioPrompt)?.trim();
+      if (customPrompt) form.append('prompt', customPrompt.slice(0, 4000));
+
+      if (controller.signal.aborted) {
+        throw toAbortError(controller.signal);
+      }
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: form,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`OpenAI-compatible transcription error (${response.status}): ${await response.text()}`);
+      }
+      const data = (await response.json()) as { text?: string };
+      return { text: data.text ?? '', model: resolvedModel };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async prepareOpenAICompatibleAudio(
+    filePath: string,
+    getNormalizedAudio: () => Promise<NormalizedAudioFile>,
+    uploadCapBytes: number,
+    fallbackModel: string,
+  ): Promise<
+    { ok: true; normalized: NormalizedAudioFile; fileBuffer: ArrayBuffer } | { ok: false; result: ProcessingResult }
+  > {
+    try {
+      const stats = await fs.stat(filePath);
+      if (stats.size > uploadCapBytes) {
+        return {
+          ok: false,
+          result: this.createFailedResult(
+            `Audio file exceeds provider upload limit: ${stats.size} bytes > ${uploadCapBytes} bytes`,
+            'openai-compatible',
+            fallbackModel,
+          ),
+        };
+      }
+      const normalized = await getNormalizedAudio();
+      const fileBuffer = await Bun.file(normalized.filePath).arrayBuffer();
+      if (fileBuffer.byteLength > uploadCapBytes) {
+        return {
+          ok: false,
+          result: this.createFailedResult(
+            `Normalized audio still exceeds provider upload limit: ${fileBuffer.byteLength} bytes > ${uploadCapBytes} bytes`,
+            'openai-compatible',
+            fallbackModel,
+          ),
+        };
+      }
+      return { ok: true, normalized, fileBuffer };
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      return { ok: false, result: this.createFailedResult(errorMsg, 'openai-compatible', fallbackModel) };
+    }
+  }
+
+  private async resolveInitialOpenAICompatibleConfig(
+    timeoutMs: number,
+    fallbackModel: string,
+  ): Promise<
+    { ok: true; compat: OpenAICompatibleConfig; startedAt: number } | { ok: false; result: ProcessingResult }
+  > {
+    // Resolve the initial credential outside the openai-compatible circuit breaker and
+    // retry wrapper so a pairing refresh failure is neither retried as transient in the
+    // same job nor counted against the media provider's circuit breaker.
+    const startedAt = performance.now();
+    const controller = new AbortController();
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            controller.abort(new Error(`Operation timed out after ${timeoutMs}ms`));
+          }, timeoutMs)
+        : undefined;
+    try {
+      const compat = await raceWithAbort(this.resolveOpenAICompatibleConfig(), controller.signal);
+      if (controller.signal.aborted) {
+        throw toAbortError(controller.signal);
+      }
+      return { ok: true, compat, startedAt };
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      return { ok: false, result: this.createFailedResult(errorMsg, 'openai-compatible', fallbackModel) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private mapOpenAICompatibleError(error: unknown, lastResolvedModel: string): ProcessingResult {
+    if (error instanceof OpenAICompatibleConfigError) {
+      return this.createFailedResult(error.message, 'openai-compatible', error.model);
+    }
+    if (error instanceof PairingResolutionError) {
+      return this.createFailedResult(error.originalMessage, 'openai-compatible', lastResolvedModel);
+    }
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return this.createFailedResult(errorMsg, 'openai-compatible', lastResolvedModel);
+  }
+
+  private async transcribeWithOpenAiCompatible(
+    language: string,
+    options: ProcessOptions | undefined,
+    modelOverride: string | undefined,
+    getNormalizedAudio: () => Promise<NormalizedAudioFile>,
+    filePath: string,
+  ): Promise<ProcessingResult> {
+    let lastResolvedModel = modelOverride?.trim() || this.config.openaiCompatibleSttModel?.trim() || 'unknown';
+    const maxBytes = (this.config.maxFileSizeMb ?? 25) * 1024 * 1024;
+    const uploadCapBytes = Math.min(maxBytes, MAX_AUDIO_UPLOAD_BYTES);
+
+    // If the circuit is already open, short-circuit via the resilience wrapper without
+    // normalizing audio or triggering a pairing refresh.
+    if (this.getCircuitBreaker('openai-compatible').getState() === 'open') {
+      try {
+        await this.executeWithResilience(
+          'openai-compatible',
+          async () => {
+            throw new Error('Circuit breaker expected to short-circuit');
+          },
+          { timeoutMs: 0 },
+        );
+      } catch (error) {
+        return this.mapOpenAICompatibleError(error, lastResolvedModel);
+      }
+    }
+
+    const prepared = await this.prepareOpenAICompatibleAudio(
+      filePath,
+      getNormalizedAudio,
+      uploadCapBytes,
+      lastResolvedModel,
+    );
+    if (!prepared.ok) return prepared.result;
+
+    const timeouts = getMediaTimeouts();
+    const initial = await this.resolveInitialOpenAICompatibleConfig(timeouts.audioTimeoutMs, lastResolvedModel);
+    if (!initial.ok) return initial.result;
+
+    // Validate configuration before entering resilience so missing key/URL/model
+    // records neither a provider success nor a provider failure on the shared breaker.
+    const initialValidation = this.validateOpenAICompatibleConfig(initial.compat, modelOverride);
+    if (!initialValidation.ok) {
+      return this.createFailedResult(initialValidation.message, 'openai-compatible', initialValidation.model);
+    }
+    lastResolvedModel = initialValidation.model;
+
+    let attemptIndex = 0;
+    try {
+      const outcome = await this.executeWithResilience(
+        'openai-compatible',
+        () => {
+          const currentAttempt = attemptIndex++;
+          const attemptTimeoutMs =
+            currentAttempt === 0 && timeouts.audioTimeoutMs > 0
+              ? Math.max(1, timeouts.audioTimeoutMs - (performance.now() - initial.startedAt))
+              : timeouts.audioTimeoutMs;
+          return this.runOpenAICompatibleTranscriptionAttempt(
+            language,
+            options,
+            modelOverride,
+            prepared.normalized,
+            prepared.fileBuffer,
+            attemptTimeoutMs,
+            currentAttempt === 0 ? initial.compat : undefined,
+            (model) => {
+              lastResolvedModel = model;
+            },
+          );
+        },
+        {
+          timeoutMs: 0,
+          shouldCountFailure: (error) =>
+            !(
+              error instanceof PairingResolutionError ||
+              error instanceof PairingResolutionTimeoutError ||
+              error instanceof OpenAICompatibleConfigError
+            ),
+        },
+      );
+      return this.createSuccessResult(outcome.text, 'openai-compatible', outcome.model, language);
+    } catch (error) {
+      return this.mapOpenAICompatibleError(error, lastResolvedModel);
     }
   }
 
@@ -428,9 +812,7 @@ export class AudioProcessor extends BaseProcessor {
 }
 
 function shouldStopAudioFallback(result: ProcessingResult): boolean {
-  return (
-    result.success || Boolean(result.errorMessage?.includes('Normalized audio still exceeds provider upload limit'))
-  );
+  return result.success || Boolean(result.errorMessage?.includes('exceeds provider upload limit'));
 }
 
 async function cleanupNormalizedAudio(normalizedAudioPromise: Promise<NormalizedAudioFile> | undefined): Promise<void> {

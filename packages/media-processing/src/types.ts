@@ -37,6 +37,25 @@ export interface ProcessingResult {
 }
 
 /**
+ * Media capability requesting OpenAI-compatible credentials.
+ */
+export type OpenAICompatibleMediaCapability = 'audio' | 'image';
+
+/**
+ * Dynamically resolved OpenAI-compatible media settings and credential.
+ */
+export interface OpenAICompatibleConfig {
+  /** Base URL of an OpenAI-compatible media server (admin-set) */
+  baseUrl?: string;
+  /** Bearer credential (static API key or short-lived pairing access token) */
+  apiKey?: string;
+  /** Audio transcription model name for the OpenAI-compatible STT provider */
+  sttModel?: string;
+  /** Vision model name for OpenAI-compatible image description */
+  visionModel?: string;
+}
+
+/**
  * Configuration for processors
  */
 export interface ProcessorConfig {
@@ -44,7 +63,7 @@ export interface ProcessorConfig {
   groqApiKey?: string;
   /** OpenAI API key (fallback for audio, vision) */
   openaiApiKey?: string;
-  /** Preferred audio provider (openai, gemini, groq) */
+  /** Preferred audio provider (openai, gemini, groq, openai-compatible) */
   audioProvider?: string;
   /** Preferred OpenAI-chat audio model (used by the 'openai' provider; never sent to Gemini) */
   audioModel?: string;
@@ -60,6 +79,27 @@ export interface ProcessorConfig {
   geminiVisionModel?: string;
   /** Preferred OpenAI vision model for the image-description fallback (falls back to OPENAI_VISION_MODEL) */
   openaiVisionModel?: string;
+  /** Base URL of an OpenAI-compatible media server (admin-set) */
+  openaiCompatibleBaseUrl?: string;
+  /** API key for the OpenAI-compatible media server */
+  openaiCompatibleApiKey?: string;
+  /** Audio transcription model name for the OpenAI-compatible STT provider */
+  openaiCompatibleSttModel?: string;
+  /** Vision model name for OpenAI-compatible image description */
+  openaiCompatibleVisionModel?: string;
+  /**
+   * Optional per-message resolver for OpenAI-compatible settings (base URL,
+   * credential, models). When provided, invoked per media request so pairing,
+   * unpairing, and setting updates take effect with no restart.
+   */
+  resolveOpenAICompatible?: (
+    capability?: OpenAICompatibleMediaCapability,
+  ) => Promise<OpenAICompatibleConfig | undefined> | OpenAICompatibleConfig | undefined;
+  /**
+   * Optional per-message resolver for the preferred audio provider (e.g. when
+   * `stt.provider` changes on a running install without restart).
+   */
+  resolveAudioProvider?: () => Promise<string | undefined> | string | undefined;
   /** Default language for transcription (default: 'pt') */
   defaultLanguage?: string;
   /** Maximum file size in MB (default: 25) */

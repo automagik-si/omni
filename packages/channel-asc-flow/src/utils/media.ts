@@ -92,20 +92,28 @@ function extensionOf(filename: string): string {
   return match ? `.${match[1]?.toLowerCase()}` : '.bin';
 }
 
+/** Infer Omni media content type from the platform file name extension. */
+export function mediaTypeFromFilename(filename: string): ContentType {
+  const ext = extensionOf(filename.trim()).slice(1);
+  if (['ogg', 'opus', 'mp3', 'm4a', 'wav', 'amr'].includes(ext)) return 'audio';
+  if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) return 'image';
+  if (['mp4', '3gp', 'mov'].includes(ext)) return 'video';
+  return 'document';
+}
+
+const FALLBACK_KIND_LABELS: Record<string, string> = {
+  audio: 'um áudio',
+  image: 'uma imagem',
+  video: 'um vídeo',
+};
+
 /**
  * What the agent reads when the bytes could not be resolved. Better than the
  * raw file name (which the agent answers as if it were a sentence) and better
  * than dropping the turn (which would leave the flow polling forever).
  */
 export function mediaFallbackText(filename: string): string {
-  const ext = extensionOf(filename).slice(1);
-  const kind = ['ogg', 'opus', 'mp3', 'm4a', 'wav', 'amr'].includes(ext)
-    ? 'um áudio'
-    : ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)
-      ? 'uma imagem'
-      : ['mp4', '3gp', 'mov'].includes(ext)
-        ? 'um vídeo'
-        : 'um arquivo';
+  const kind = FALLBACK_KIND_LABELS[mediaTypeFromFilename(filename)] ?? 'um arquivo';
   return `[o beneficiário enviou ${kind}, mas não foi possível ler o conteúdo]`;
 }
 

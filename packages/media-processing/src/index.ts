@@ -37,6 +37,8 @@ export type { ProviderMetrics, MediaHealthReport } from './health';
 
 // Types
 export type {
+  OpenAICompatibleConfig,
+  OpenAICompatibleMediaCapability,
   ProcessingResult,
   ProcessorConfig,
   Processor,

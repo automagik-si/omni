@@ -3640,6 +3640,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/pairing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read install pairing status
+         * @description Returns the install-wide OAuth pairing state (unpaired, pending, or paired) without exposing any tokens or device codes. Requires settings:write and an unlocked, non-tenant credential. Cache-Control: no-store.
+         */
+        get: operations["getInstallPairingStatus"];
+        put?: never;
+        post?: never;
+        /**
+         * Unpair this install
+         * @description Clears the local install pairing state and sends a best-effort RFC 7009 token revocation request to the authorization server. Requires settings:write and an unlocked, non-tenant credential. Cache-Control: no-store.
+         */
+        delete: operations["unpairInstall"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/pairing/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start install device-code pairing
+         * @description Starts an RFC 8628 device authorization flow against the configured OAuth issuer and returns the user code and verification links (never the device code). Requires settings:write and an unlocked, non-tenant credential. Cache-Control: no-store.
+         */
+        post: operations["startInstallPairing"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/pairing/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Poll an in-progress install pairing
+         * @description Polls the authorization server once for the active pending device authorization, serialized under the install pairing lock. Never returns tokens or device codes. Requires settings:write and an unlocked, non-tenant credential. Cache-Control: no-store.
+         */
+        post: operations["pollInstallPairing"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/owner/claim": {
         parameters: {
             query?: never;
@@ -8874,6 +8938,104 @@ export interface components {
             /** @description Reason for change */
             changeReason: string | null;
         };
+        PairingStartResponse: {
+            /** @description Short user code to approve in the authorization server UI */
+            user_code: string;
+            /**
+             * Format: uri
+             * @description Base verification URL where the user code is entered
+             */
+            verification_uri: string;
+            /**
+             * Format: uri
+             * @description Verification URL with user_code pre-filled, when supplied by the server
+             */
+            verification_uri_complete: string | null;
+            /** @description Device code lifetime in seconds */
+            expires_in: number;
+            /** @description Minimum poll interval in seconds */
+            interval: number;
+        };
+        PairingPollResponse: {
+            /**
+             * @description Current device authorization poll state
+             * @enum {string}
+             */
+            status: "unpaired" | "pending" | "slow_down" | "paired" | "denied" | "expired";
+            /** @description Current or updated poll interval in seconds */
+            interval?: number;
+            /** @description Milliseconds remaining before the next upstream poll is allowed */
+            retryAfterMs?: number;
+            /** @description Display name extracted from the ID token when paired */
+            accountName?: string | null;
+            /** @description Authorization server grant identifier when supplied */
+            grantId?: string | null;
+            /**
+             * Format: date-time
+             * @description ISO-8601 timestamp when paired
+             */
+            pairedAt?: string | null;
+        };
+        PairingPending: {
+            /** @description Active user code awaiting approval */
+            userCode: string;
+            /**
+             * Format: uri
+             * @description Base verification URL
+             */
+            verificationUri: string;
+            /**
+             * Format: uri
+             * @description Verification URL with user_code pre-filled, when supplied
+             */
+            verificationUriComplete: string | null;
+            /**
+             * Format: date-time
+             * @description ISO-8601 timestamp when the pending code expires
+             */
+            expiresAt: string;
+            /** @description Current poll interval in seconds */
+            interval: number;
+        };
+        PairingStatus: {
+            /**
+             * @description Install pairing state
+             * @enum {string}
+             */
+            status: "unpaired" | "pending" | "paired";
+            /** @description Configured OAuth issuer URL for the pairing */
+            issuerUrl: string | null;
+            /** @description OAuth public client ID used for the pairing */
+            clientId: string | null;
+            /** @description RFC 8707 resource identifier bound to the pairing */
+            resource: string | null;
+            /** @description Display name of the paired account, if known */
+            accountName: string | null;
+            /** @description Authorization server grant ID, if known */
+            grantId: string | null;
+            /**
+             * Format: date-time
+             * @description ISO-8601 timestamp when pairing completed
+             */
+            pairedAt: string | null;
+            /**
+             * Format: date-time
+             * @description ISO-8601 timestamp of last refresh
+             */
+            lastRefreshAt: string | null;
+            /**
+             * Format: date-time
+             * @description ISO-8601 timestamp when the current short-lived access token expires
+             */
+            accessTokenExpiresAt: string | null;
+            pending: components["schemas"]["PairingPending"] & unknown;
+        };
+        PairingUnpairResponse: {
+            /** @description True once local pairing state has been cleared */
+            unpaired: boolean;
+            /** @description True when the authorization server accepted the best-effort revocation request */
+            revoked: boolean;
+        };
         UpdateStatus: {
             /** @description The version this Omni runs */
             current: string;
@@ -11258,6 +11420,7 @@ export interface components {
             /** @description Enabled automations triggered by this type */
             automations: string[];
         };
+        EmptyPairingBody: Record<string, never>;
         CreateConnectorBody: {
             /** @description Provider manifest id */
             provider: string;
@@ -20795,6 +20958,564 @@ export interface operations {
                             /** @description Reason for change */
                             changeReason: string | null;
                         }[];
+                    };
+                };
+            };
+        };
+    };
+    getInstallPairingStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current install pairing status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["PairingStatus"];
+                    };
+                };
+            };
+            /** @description Pairing configuration missing or invalid (PAIRING_ERROR) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unlocked global settings administrator required; tenant and locked credentials are refused */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unexpected install pairing failure (INTERNAL_ERROR) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Install pairing service error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    unpairInstall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unpair result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["PairingUnpairResponse"];
+                    };
+                };
+            };
+            /** @description Pairing configuration missing or invalid (PAIRING_ERROR) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unlocked global settings administrator required; tenant and locked credentials are refused */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unexpected install pairing failure (INTERNAL_ERROR) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Install pairing service error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    startInstallPairing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EmptyPairingBody"];
+            };
+        };
+        responses: {
+            /** @description Device authorization prompt details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["PairingStartResponse"];
+                    };
+                };
+            };
+            /** @description Malformed request body or pairing configuration missing/invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unlocked global settings administrator required; tenant and locked credentials are refused */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unexpected install pairing failure (INTERNAL_ERROR) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authorization server error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authorization server timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    pollInstallPairing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EmptyPairingBody"];
+            };
+        };
+        responses: {
+            /** @description Current poll state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["PairingPollResponse"];
+                    };
+                };
+            };
+            /** @description Malformed request body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unlocked global settings administrator required; tenant and locked credentials are refused */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unexpected install pairing failure (INTERNAL_ERROR) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authorization server error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Authorization server timed out */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /**
+                             * @description Error code
+                             * @example NOT_FOUND
+                             */
+                            code: string;
+                            /** @description Human-readable error message */
+                            message: string;
+                            /** @description Additional error details */
+                            details?: unknown;
+                        };
                     };
                 };
             };

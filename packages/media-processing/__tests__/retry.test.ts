@@ -3,7 +3,11 @@
  */
 
 import { describe, expect, it } from 'bun:test';
+import { createRequire } from 'node:module';
 import { calculateBackoffDelay, isTransientError, withRetry } from '../src/retry';
+
+const require = createRequire(import.meta.url);
+const RealOpenAI = require('openai/index.js') as typeof import('openai').default;
 
 describe('retry', () => {
   describe('isTransientError', () => {
@@ -35,6 +39,26 @@ describe('retry', () => {
       expect(isTransientError(new Error('ETIMEDOUT'))).toBe(true);
       expect(isTransientError(new Error('fetch failed'))).toBe(true);
       expect(isTransientError(new Error('socket hang up'))).toBe(true);
+    });
+
+    it('does not treat a plain error mentioning a connection error as transient (#1928)', () => {
+      expect(isTransientError(new Error('Connection error.'))).toBe(false);
+      expect(isTransientError(new Error('upstream reported a connection error: invalid tenant'))).toBe(false);
+      // The SDK's own APIConnectionError ("Connection error.") stays transient by constructor name.
+      expect(isTransientError(new RealOpenAI.APIConnectionError({}))).toBe(true);
+    });
+
+    it('detects an SDK APIConnectionError whose class a bundler renamed with a numeric suffix (#1928)', () => {
+      // `bun build` renames colliding classes (several SDKs declare APIConnectionError) to
+      // APIConnectionError2, APIConnectionError3, ...; the SDK leaves `name` as 'Error'.
+      class APIConnectionError3 extends Error {}
+      expect(isTransientError(new APIConnectionError3('Connection error.'))).toBe(true);
+    });
+
+    it('detects OpenAI SDK APIConnectionError by constructor name without retrying 409 Conflict', () => {
+      class APIConnectionError extends Error {}
+      expect(isTransientError(new APIConnectionError('upstream dropped'))).toBe(true);
+      expect(isTransientError(new Error('409 Conflict'))).toBe(false);
     });
 
     it('detects server errors (5xx)', () => {

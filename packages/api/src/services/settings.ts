@@ -283,7 +283,7 @@ const DEFAULT_SETTINGS: Array<{
     category: 'providers',
     valueType: 'string',
     isSecret: false,
-    description: 'Default STT provider (e.g. "openai", "groq", "gemini")',
+    description: 'Default STT provider (e.g. "openai", "groq", "gemini", "openai-compatible")',
     defaultValue: 'openai',
   },
 
@@ -303,6 +303,60 @@ const DEFAULT_SETTINGS: Array<{
     isSecret: false,
     description: 'Default Gemini direct-audio STT model.',
     defaultValue: 'gemini-3.5-flash-lite',
+  },
+  // OpenAI-compatible media server (install-wide, admin-set; no defaults so env fallbacks stay reachable)
+  {
+    key: 'openai_compatible.base_url',
+    category: 'providers',
+    valueType: 'string',
+    isSecret: false,
+    description:
+      'Base URL of an OpenAI-compatible server for inbound audio transcription and image description (env: OPENAI_COMPATIBLE_BASE_URL).',
+  },
+  {
+    key: 'openai_compatible.api_key',
+    category: 'providers',
+    valueType: 'secret',
+    isSecret: true,
+    description: 'API key for the OpenAI-compatible media server (env: OPENAI_COMPATIBLE_API_KEY).',
+  },
+  {
+    key: 'stt.openai_compatible.model',
+    category: 'providers',
+    valueType: 'string',
+    isSecret: false,
+    description:
+      'Audio transcription model name for the OpenAI-compatible STT provider (env: OPENAI_COMPATIBLE_STT_MODEL).',
+  },
+  {
+    key: 'media.openai_compatible.vision_model',
+    category: 'providers',
+    valueType: 'string',
+    isSecret: false,
+    description: 'Vision model name for OpenAI-compatible image description (env: OPENAI_COMPATIBLE_VISION_MODEL).',
+  },
+  // Install pairing (RFC-0008, install-wide, admin-set; no defaults so env fallbacks stay reachable)
+  {
+    key: 'pairing.issuer_url',
+    category: 'pairing',
+    valueType: 'string',
+    isSecret: false,
+    description: 'OAuth issuer URL for install pairing, e.g. https://id.example.com (env: OMNI_PAIRING_ISSUER_URL).',
+  },
+  {
+    key: 'pairing.client_id',
+    category: 'pairing',
+    valueType: 'string',
+    isSecret: false,
+    description: 'OAuth public client ID for install pairing; empty means omni-device (env: OMNI_PAIRING_CLIENT_ID).',
+  },
+  {
+    key: 'pairing.resource',
+    category: 'pairing',
+    valueType: 'string',
+    isSecret: false,
+    description:
+      'OAuth resource identifier (RFC 8707) for install pairing; empty uses the origin of openai_compatible.base_url (env: OMNI_PAIRING_RESOURCE).',
   },
   {
     key: 'videogen.gemini.model',
