@@ -1,6 +1,6 @@
 {
   "name": "@omni/voice-client",
-  "version": "2.261209.20",
+  "version": "2.261210.1",
   "type": "module",
   "exports": {
     ".": {
