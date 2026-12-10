@@ -38,6 +38,35 @@ const DEFAULT_POLL_INTERVAL_SECONDS = 5;
 const SLOW_DOWN_INCREMENT_SECONDS = 5;
 const REFRESH_SAVE_MAX_RETRIES = 3;
 const REFRESH_SAVE_BASE_DELAY_MS = 25;
+/** Upper bound for server-supplied `expires_in` values (30 days) so `Date` never overflows. */
+const MAX_EXPIRES_IN_SECONDS = 30 * 24 * 60 * 60;
+
+/**
+ * Standard OAuth 2.0 / Device Flow error codes (RFC 6749, RFC 8628, RFC 8707)
+ * permitted in PairingServiceError messages. Any other upstream `error` string
+ * is omitted so authorization-server free text never enters error responses.
+ */
+const ALLOWED_OAUTH_ERROR_CODES = new Set([
+  'invalid_request',
+  'invalid_client',
+  'invalid_grant',
+  'unauthorized_client',
+  'unsupported_grant_type',
+  'invalid_scope',
+  'invalid_target',
+  'authorization_pending',
+  'slow_down',
+  'access_denied',
+  'expired_token',
+]);
+
+function formatOAuthErrorSuffix(code: string | undefined): string {
+  return code && ALLOWED_OAUTH_ERROR_CODES.has(code) ? ` (${code})` : '';
+}
+
+function clampExpiresInSeconds(rawSeconds: number): number {
+  return Math.min(rawSeconds, MAX_EXPIRES_IN_SECONDS);
+}
 
 const DiscoveryMetadataSchema = z.object({
   issuer: z.string().min(1),
@@ -73,7 +102,7 @@ const TokenResponseSchema = z.object({
   grant_id: z.string().trim().min(1).max(255).optional().catch(undefined),
 });
 
-class PairingServiceError extends Error {
+export class PairingServiceError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'PairingServiceError';
@@ -405,9 +434,7 @@ export class PairingService {
     }
 
     if (parsed.data.issuer !== issuerUrl) {
-      throw new PairingServiceError(
-        `OIDC discovery issuer mismatch: expected "${issuerUrl}", got "${parsed.data.issuer}"`,
-      );
+      throw new PairingServiceError('OIDC discovery issuer does not match configured issuer URL');
     }
 
     assertSameOrigin(parsed.data.device_authorization_endpoint, 'device_authorization_endpoint', parsedIssuer.origin);
@@ -453,7 +480,7 @@ export class PairingService {
 
       if (!response.ok) {
         const oauthError = await safeParseOAuthError(response);
-        const suffix = oauthError?.error ? ` (${oauthError.error})` : '';
+        const suffix = formatOAuthErrorSuffix(oauthError?.error);
         throw new PairingServiceError(`Device authorization start failed with HTTP ${response.status}${suffix}`);
       }
 
@@ -471,7 +498,7 @@ export class PairingService {
 
       const nowMs = this.now();
       const nowDate = new Date(nowMs);
-      const expiresIn = Math.floor(parsed.data.expires_in);
+      const expiresIn = Math.max(1, Math.floor(clampExpiresInSeconds(parsed.data.expires_in)));
       const deviceExpiresAt = new Date(nowMs + expiresIn * 1000);
       const interval = Math.max(1, Math.ceil(parsed.data.interval ?? DEFAULT_POLL_INTERVAL_SECONDS));
 
@@ -648,7 +675,7 @@ export class PairingService {
       return { result: { status: 'expired' }, clearCache: true };
     }
 
-    const suffix = code ? ` (${code})` : '';
+    const suffix = formatOAuthErrorSuffix(code);
     throw new PairingServiceError(`Device authorization poll failed with HTTP ${response.status}${suffix}`);
   }
 
@@ -673,7 +700,8 @@ export class PairingService {
     const accountName = safeExtractAccountName(tokenData.id_token);
     const approvedMs = this.now();
     const approvedAt = new Date(approvedMs);
-    const accessTokenExpiresAt = new Date(approvedMs + tokenData.expires_in * 1000);
+    const expiresInSeconds = clampExpiresInSeconds(tokenData.expires_in);
+    const accessTokenExpiresAt = new Date(approvedMs + expiresInSeconds * 1000);
 
     await tx
       .update(installPairing)
@@ -875,6 +903,11 @@ export class PairingService {
         return null;
       }
 
+      if (outcome.expiresAtMs <= this.now()) {
+        this.cachedToken = null;
+        throw new PairingServiceError('Pairing access token expired before commit completed; retry token refresh');
+      }
+
       if (this.cacheGeneration === generation) {
         this.cachedToken = {
           accessToken: outcome.accessToken,
@@ -917,7 +950,7 @@ export class PairingService {
         log.warn('Install pairing revoked by authorization server (invalid_grant); marked unpaired');
         return { kind: 'revoked', clearPendingRotation: true };
       }
-      const suffix = oauthError?.error ? ` (${oauthError.error})` : '';
+      const suffix = formatOAuthErrorSuffix(oauthError?.error);
       throw new PairingServiceError(`Pairing token refresh failed with HTTP ${response.status}${suffix}`);
     }
 
@@ -938,7 +971,8 @@ export class PairingService {
     const tokenData = parsed.data;
     const refreshMs = this.now();
     const refreshedAt = new Date(refreshMs);
-    const expiresAt = new Date(refreshMs + tokenData.expires_in * 1000);
+    const expiresInSeconds = clampExpiresInSeconds(tokenData.expires_in);
+    const expiresAt = new Date(refreshMs + expiresInSeconds * 1000);
     const nextAccountName = tokenData.id_token ? safeExtractAccountName(tokenData.id_token) : row.accountName;
 
     const rotated: PendingRotatedCredentials = {

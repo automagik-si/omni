@@ -15,13 +15,16 @@
  */
 
 import { describe, expect, mock, test } from 'bun:test';
+import { OpenAPIRegistry, OpenApiGeneratorV3 } from '@asteasolutions/zod-to-openapi';
 import { Hono } from 'hono';
 import { scopeEnforcerMiddleware } from '../../../middleware/scope-enforcer';
-import type {
-  PairingPollResult,
-  PairingStartResult,
-  PairingStatus,
-  PairingUnpairResult,
+import { registerPairingSchemas } from '../../../schemas/openapi/pairing';
+import {
+  type PairingPollResult,
+  PairingServiceError,
+  type PairingStartResult,
+  type PairingStatus,
+  type PairingUnpairResult,
 } from '../../../services/pairing';
 import { isTenantAddressableRoute, resolveRouteOwnership } from '../../../tenancy/route-ownership';
 import type { ApiKeyData, AppVariables } from '../../../types';
@@ -106,9 +109,7 @@ function makeApp(
 }
 
 function makePairingServiceError(message: string): Error {
-  const err = new Error(message);
-  err.name = 'PairingServiceError';
-  return err;
+  return new PairingServiceError(message);
 }
 
 const ALL_ENDPOINTS = [
@@ -426,5 +427,67 @@ describe('install pairing error handling', () => {
         },
       });
     }
+  });
+
+  test('A1: exports PairingServiceError and uses instanceof rather than error.name matching', async () => {
+    expect(PairingServiceError).toBeDefined();
+
+    // A spoofed plain Error whose name is set to PairingServiceError must NOT be trusted.
+    const spoofed = new Error(SECRET_RAW_ERR);
+    spoofed.name = 'PairingServiceError';
+    const stub = makeStub({
+      status: mock(async () => {
+        throw spoofed;
+      }),
+      start: mock(async () => {
+        throw new PairingServiceError(
+          'Pairing issuer URL is not configured (set pairing.issuer_url or OMNI_PAIRING_ISSUER_URL)',
+        );
+      }),
+    });
+    const { app } = makeApp({ pairing: stub });
+
+    const spoofRes = await app.request('/api/v2/pairing', { method: 'GET' });
+    expect(spoofRes.status).toBe(500);
+    const spoofText = await spoofRes.text();
+    expect(spoofText).not.toContain(SECRET_RAW_ERR);
+    expect(JSON.parse(spoofText)).toEqual({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'Install pairing operation failed',
+      },
+    });
+
+    const realRes = await app.request('/api/v2/pairing/start', { method: 'POST' });
+    expect(realRes.status).toBe(400);
+    expect(await realRes.json()).toEqual({
+      error: {
+        code: 'PAIRING_ERROR',
+        message: 'Pairing issuer URL is not configured (set pairing.issuer_url or OMNI_PAIRING_ISSUER_URL)',
+      },
+    });
+  });
+
+  test('A2: OpenAPI pairing schema lists 500 INTERNAL_ERROR on all four routes and 400 PAIRING_ERROR on GET and DELETE /pairing', () => {
+    const registry = new OpenAPIRegistry();
+    registerPairingSchemas(registry);
+    const generator = new OpenApiGeneratorV3(registry.definitions);
+    const doc = generator.generateDocument({
+      openapi: '3.0.0',
+      info: { title: 'Test', version: '1.0.0' },
+    });
+
+    const getPairing = doc.paths['/pairing']?.get?.responses;
+    const deletePairing = doc.paths['/pairing']?.delete?.responses;
+    const postStart = doc.paths['/pairing/start']?.post?.responses;
+    const postPoll = doc.paths['/pairing/poll']?.post?.responses;
+
+    expect(getPairing?.['500']).toBeDefined();
+    expect(deletePairing?.['500']).toBeDefined();
+    expect(postStart?.['500']).toBeDefined();
+    expect(postPoll?.['500']).toBeDefined();
+
+    expect(getPairing?.['400']).toBeDefined();
+    expect(deletePairing?.['400']).toBeDefined();
   });
 });

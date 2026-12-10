@@ -35,6 +35,13 @@ describe('retry', () => {
       expect(isTransientError(new Error('ETIMEDOUT'))).toBe(true);
       expect(isTransientError(new Error('fetch failed'))).toBe(true);
       expect(isTransientError(new Error('socket hang up'))).toBe(true);
+      expect(isTransientError(new Error('Connection error.'))).toBe(true);
+    });
+
+    it('detects OpenAI SDK APIConnectionError by constructor name without retrying 409 Conflict', () => {
+      class APIConnectionError extends Error {}
+      expect(isTransientError(new APIConnectionError('upstream dropped'))).toBe(true);
+      expect(isTransientError(new Error('409 Conflict'))).toBe(false);
     });
 
     it('detects server errors (5xx)', () => {

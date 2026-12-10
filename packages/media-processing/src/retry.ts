@@ -58,6 +58,7 @@ const TRANSIENT_MESSAGE_PATTERNS = [
   'network',
   'fetch failed',
   'socket hang up',
+  'connection error',
   // Server errors (5xx)
   '500',
   '502',
@@ -71,7 +72,7 @@ const TRANSIENT_MESSAGE_PATTERNS = [
 /**
  * Error names that indicate a transient error.
  */
-const TRANSIENT_ERROR_NAMES = ['aborterror', 'timeouterror'];
+const TRANSIENT_ERROR_NAMES = ['aborterror', 'timeouterror', 'apiconnectionerror', 'apiconnectiontimeouterror'];
 
 /**
  * Check if an error message matches any transient pattern.
@@ -92,8 +93,9 @@ export function isTransientError(error: unknown): boolean {
 
   const msg = error.message.toLowerCase();
   const name = error.name.toLowerCase();
+  const ctorName = error.constructor?.name?.toLowerCase();
 
-  if (TRANSIENT_ERROR_NAMES.includes(name)) {
+  if (TRANSIENT_ERROR_NAMES.includes(name) || (ctorName && TRANSIENT_ERROR_NAMES.includes(ctorName))) {
     return true;
   }
 

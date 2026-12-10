@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { type Database, createDbHandle, installPairing } from '@omni/db';
 import { pgRoleUrl, provisionMigratedDatabase } from '@omni/db/pg-migrated-template';
 import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { PairingService } from '../pairing';
 import { SettingsService } from '../settings';
 
@@ -196,6 +196,160 @@ postgresDescribe('PairingService advisory lock concurrency (real PostgreSQL)', (
       expect(row?.refreshToken).toBe('rt-pg-2');
       expect(row?.accessToken).toBe('at-pg-fresh-1');
     } finally {
+      server.stop(true);
+    }
+  });
+
+  test('C3: recovers from a failed refresh-token UPDATE via savepoint inside the locked transaction and sends the rotated token on the next refresh', async () => {
+    let activeRefreshToken = 'rt-sp-1';
+    const usedRefreshTokens = new Set<string>();
+    const receivedRefreshTokens: string[] = [];
+    let refreshCalls = 0;
+    let revoked = false;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req): Promise<Response> {
+        const url = new URL(req.url);
+        const issuer = `${url.origin}/api/auth`;
+
+        if (req.method === 'POST' && url.pathname === '/api/auth/oauth2/token') {
+          const params = new URLSearchParams(await req.text());
+          const incoming = params.get('refresh_token') ?? '';
+          receivedRefreshTokens.push(incoming);
+          refreshCalls += 1;
+          if (usedRefreshTokens.has(incoming) || revoked || incoming !== activeRefreshToken) {
+            revoked = true;
+            return Response.json({ error: 'invalid_grant' }, { status: 400 });
+          }
+          usedRefreshTokens.add(incoming);
+          activeRefreshToken = `rt-sp-${refreshCalls + 1}`;
+          return Response.json({
+            access_token: `at-sp-fresh-${refreshCalls}`,
+            refresh_token: activeRefreshToken,
+            expires_in: 60,
+            grant_id: 'grant-sp-1',
+          });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/auth/.well-known/openid-configuration') {
+          return Response.json({
+            issuer,
+            device_authorization_endpoint: `${issuer}/oauth2/device/code`,
+            token_endpoint: `${issuer}/oauth2/token`,
+            revocation_endpoint: `${issuer}/oauth2/revoke`,
+          });
+        }
+
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    try {
+      const issuerUrl = `${server.url.origin}/api/auth`;
+      const settings = new SettingsService(dbA);
+      await settings.seedDefaults();
+      await settings.setValue('pairing.issuer_url', issuerUrl);
+      await settings.setValue('pairing.resource', 'https://gateway.example.com');
+
+      let nowMs = Date.now();
+      await dbA
+        .insert(installPairing)
+        .values({
+          id: 'default',
+          status: 'paired',
+          issuerUrl,
+          clientId: 'omni-device',
+          resource: 'https://gateway.example.com',
+          deviceAuthorizationEndpoint: `${issuerUrl}/oauth2/device/code`,
+          tokenEndpoint: `${issuerUrl}/oauth2/token`,
+          revocationEndpoint: `${issuerUrl}/oauth2/revoke`,
+          grantId: 'grant-sp-1',
+          accountName: 'Savepoint Test',
+          accessToken: 'at-sp-expired',
+          accessTokenExpiresAt: new Date(nowMs - 60_000),
+          refreshToken: activeRefreshToken,
+          pairedAt: new Date(nowMs - 300_000),
+          lastRefreshAt: new Date(nowMs - 300_000),
+        })
+        .onConflictDoUpdate({
+          target: installPairing.id,
+          set: {
+            status: 'paired',
+            issuerUrl,
+            clientId: 'omni-device',
+            resource: 'https://gateway.example.com',
+            deviceAuthorizationEndpoint: `${issuerUrl}/oauth2/device/code`,
+            tokenEndpoint: `${issuerUrl}/oauth2/token`,
+            revocationEndpoint: `${issuerUrl}/oauth2/revoke`,
+            deviceCode: null,
+            userCode: null,
+            verificationUri: null,
+            verificationUriComplete: null,
+            deviceExpiresAt: null,
+            pollIntervalSeconds: null,
+            lastPollAt: null,
+            grantId: 'grant-sp-1',
+            accountName: 'Savepoint Test',
+            accessToken: 'at-sp-expired',
+            accessTokenExpiresAt: new Date(nowMs - 60_000),
+            refreshToken: activeRefreshToken,
+            pairedAt: new Date(nowMs - 300_000),
+            lastRefreshAt: new Date(nowMs - 300_000),
+            updatedAt: new Date(nowMs),
+          },
+        });
+
+      // Install a BEFORE UPDATE trigger backed by a non-transactional sequence so the
+      // first UPDATE fails inside PostgreSQL (aborting the subtransaction; without a
+      // savepoint, PostgreSQL aborts the outer transaction with 25P02 and the retry fails).
+      await dbA.execute(sql`DROP TRIGGER IF EXISTS _test_fail_first_pairing_update_trg ON install_pairing`);
+      await dbA.execute(sql`DROP FUNCTION IF EXISTS _test_fail_first_pairing_update()`);
+      await dbA.execute(sql`DROP SEQUENCE IF EXISTS _test_pairing_update_attempts`);
+      await dbA.execute(sql`CREATE SEQUENCE _test_pairing_update_attempts`);
+      await dbA.execute(sql`
+        CREATE FUNCTION _test_fail_first_pairing_update() RETURNS trigger AS $$
+        BEGIN
+          IF nextval('_test_pairing_update_attempts') = 1 THEN
+            RAISE EXCEPTION 'simulated transient update failure' USING ERRCODE = '40001';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+      `);
+      await dbA.execute(sql`
+        CREATE TRIGGER _test_fail_first_pairing_update_trg
+        BEFORE UPDATE ON install_pairing
+        FOR EACH ROW
+        EXECUTE FUNCTION _test_fail_first_pairing_update()
+      `);
+
+      const service = new PairingService(dbA, settings, { now: () => nowMs });
+
+      // First refresh: first UPDATE fails in PostgreSQL, savepoint rolls back and retry commits.
+      const token1 = await service.getAccessToken();
+      expect(token1).toBe('at-sp-fresh-1');
+      expect(refreshCalls).toBe(1);
+      expect(revoked).toBe(false);
+
+      const [rowAfterFirst] = await dbA.select().from(installPairing).where(eq(installPairing.id, 'default')).limit(1);
+      expect(rowAfterFirst?.refreshToken).toBe('rt-sp-2');
+      expect(rowAfterFirst?.accessToken).toBe('at-sp-fresh-1');
+
+      // Second refresh: must send the committed rotated token rt-sp-2, never replaying rt-sp-1.
+      nowMs += 45_000;
+      const token2 = await service.getAccessToken();
+      expect(token2).toBe('at-sp-fresh-2');
+      expect(refreshCalls).toBe(2);
+      expect(receivedRefreshTokens).toEqual(['rt-sp-1', 'rt-sp-2']);
+      expect(revoked).toBe(false);
+
+      const [rowAfterSecond] = await dbA.select().from(installPairing).where(eq(installPairing.id, 'default')).limit(1);
+      expect(rowAfterSecond?.refreshToken).toBe('rt-sp-3');
+    } finally {
+      await dbA.execute(sql`DROP TRIGGER IF EXISTS _test_fail_first_pairing_update_trg ON install_pairing`);
+      await dbA.execute(sql`DROP FUNCTION IF EXISTS _test_fail_first_pairing_update()`);
+      await dbA.execute(sql`DROP SEQUENCE IF EXISTS _test_pairing_update_attempts`);
       server.stop(true);
     }
   });

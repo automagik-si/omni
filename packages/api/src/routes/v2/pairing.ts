@@ -19,7 +19,13 @@ import {
   PairingStatusSchema,
   PairingUnpairResponseSchema,
 } from '../../schemas/openapi/pairing';
-import type { PairingPollResult, PairingStartResult, PairingStatus, PairingUnpairResult } from '../../services/pairing';
+import {
+  type PairingPollResult,
+  PairingServiceError,
+  type PairingStartResult,
+  type PairingStatus,
+  type PairingUnpairResult,
+} from '../../services/pairing';
 import type { AppVariables } from '../../types';
 import { parseJsonObjectBody } from '../../utils/json-body';
 
@@ -31,12 +37,8 @@ const EmptyBodySchema = z.object({}).strict();
 
 const FIXED_INTERNAL_ERROR_MESSAGE = 'Install pairing operation failed';
 
-function isPairingServiceError(error: unknown): error is Error {
-  return error instanceof Error && error.name === 'PairingServiceError';
-}
-
 function mapPairingError(c: Context<Env>, error: unknown): Response {
-  if (isPairingServiceError(error)) {
+  if (error instanceof PairingServiceError) {
     const message = error.message;
     const status: 400 | 502 | 504 =
       message.includes('is not configured') || message.startsWith('Invalid ')

@@ -117,34 +117,39 @@ export abstract class BaseProcessor implements Processor {
   protected async executeWithResilience<T>(
     providerName: string,
     fn: () => Promise<T>,
-    retryOptions?: Partial<RetryOptions>,
+    retryOptions?: Partial<RetryOptions> & { shouldCountFailure?: (error: unknown) => boolean },
   ): Promise<T> {
     const breaker = this.getCircuitBreaker(providerName);
     const tracker = getMediaHealthTracker();
     const startTime = performance.now();
+    const { shouldCountFailure, ...retryOpts } = retryOptions ?? {};
 
     try {
-      const result = await breaker.execute(() =>
-        withRetry(fn, {
-          maxRetries: 3,
-          baseDelayMs: 1000,
-          maxDelayMs: 10000,
-          timeoutMs: 0,
-          onRetry: (attempt, error) => {
-            this.log.warn(`Retry attempt ${attempt} for ${providerName}`, {
-              error: error.message,
-            });
-          },
-          ...retryOptions,
-        }),
+      const result = await breaker.execute(
+        () =>
+          withRetry(fn, {
+            maxRetries: 3,
+            baseDelayMs: 1000,
+            maxDelayMs: 10000,
+            timeoutMs: 0,
+            onRetry: (attempt, error) => {
+              this.log.warn(`Retry attempt ${attempt} for ${providerName}`, {
+                error: error.message,
+              });
+            },
+            ...retryOpts,
+          }),
+        shouldCountFailure ? { shouldCountFailure } : undefined,
       );
 
       const latencyMs = Math.round(performance.now() - startTime);
       tracker.recordSuccess(this.name, providerName, latencyMs);
       return result;
     } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      tracker.recordFailure(this.name, providerName, errorMsg);
+      if (!shouldCountFailure || shouldCountFailure(error)) {
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        tracker.recordFailure(this.name, providerName, errorMsg);
+      }
       throw error;
     }
   }

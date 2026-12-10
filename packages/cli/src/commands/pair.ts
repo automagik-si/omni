@@ -27,6 +27,37 @@ import { stripTerminalControls } from '../utils/terminal.js';
 const SLOW_DOWN_STEP_S = 5;
 /** Never wait longer than fifteen minutes for a server-supplied device code expiry. */
 const MAX_PAIRING_TTL_S = 15 * 60;
+/** Upper bound for the initial POST /pairing/start request (covers discovery + start). */
+const START_REQUEST_TIMEOUT_MS = 30_000;
+
+function createDeadlineSignal(
+  remainingMs: number,
+  parentSignal?: AbortSignal,
+): { signal: AbortSignal; timedOut: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let didTimeout = false;
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal?.aborted) {
+    controller.abort(parentSignal.reason);
+  } else if (parentSignal) {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(
+    () => {
+      didTimeout = true;
+      controller.abort(new DOMException('Pairing deadline exceeded', 'TimeoutError'));
+    },
+    Math.max(1, Math.ceil(remainingMs)),
+  );
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
 
 export type PairingClient = Pick<OmniClient, 'pairing'>;
 
@@ -111,6 +142,25 @@ function classifyPollReply(poll: PairingPollResponse, intervalS: number): PollSt
   }
 }
 
+async function pollOnceBeforeDeadline(
+  client: PairingClient,
+  remainingMs: number,
+  parentSignal?: AbortSignal,
+): Promise<{ ok: true; reply: PairingPollResponse; timedOut: boolean } | { ok: false; outcome: PairFlowOutcome }> {
+  const pollDeadline = createDeadlineSignal(remainingMs, parentSignal);
+  try {
+    const reply = await client.pairing.poll({ signal: pollDeadline.signal });
+    if (parentSignal?.aborted) return { ok: false, outcome: { status: 'cancelled' } };
+    return { ok: true, reply, timedOut: pollDeadline.timedOut() };
+  } catch (err) {
+    if (parentSignal?.aborted) return { ok: false, outcome: { status: 'cancelled' } };
+    if (pollDeadline.timedOut()) return { ok: false, outcome: { status: 'expired' } };
+    throw err;
+  } finally {
+    pollDeadline.cleanup();
+  }
+}
+
 async function pollUntilTerminal(
   client: PairingClient,
   started: PairingStartResponse,
@@ -130,13 +180,15 @@ async function pollUntilTerminal(
 
     await sleep(Math.min(nextSleepMs, remainingMs), options.signal);
     if (options.signal?.aborted) return { status: 'cancelled' };
-    if (now() >= deadline) return { status: 'expired' };
+    const pollRemainingMs = deadline - now();
+    if (pollRemainingMs <= 0) return { status: 'expired' };
 
-    const poll = await client.pairing.poll();
-    if (options.signal?.aborted) return { status: 'cancelled' };
+    const pollAttempt = await pollOnceBeforeDeadline(client, pollRemainingMs, options.signal);
+    if (!pollAttempt.ok) return pollAttempt.outcome;
 
-    const step = classifyPollReply(poll, intervalS);
+    const step = classifyPollReply(pollAttempt.reply, intervalS);
     if (step.done) return step.outcome;
+    if (pollAttempt.timedOut || now() >= deadline) return { status: 'expired' };
     intervalS = step.intervalS;
     nextSleepMs = step.nextSleepMs;
   }
@@ -146,11 +198,24 @@ async function handlePair(
   client: PairingClient,
   options: PairRunOptions = {},
 ): Promise<Extract<PairFlowOutcome, { status: 'paired' }>> {
+  if (options.signal?.aborted) {
+    return output.error('Install pairing cancelled.', undefined, 130);
+  }
+
   let started: PairingStartResponse;
+  const startDeadline = createDeadlineSignal(START_REQUEST_TIMEOUT_MS, options.signal);
   try {
-    started = await client.pairing.start();
+    started = await client.pairing.start({ signal: startDeadline.signal });
   } catch (err) {
+    if (options.signal?.aborted) {
+      return output.error('Install pairing cancelled.', undefined, 130);
+    }
     return output.error(`Failed to start install pairing: ${errorMessage(err)}`, undefined, 1);
+  } finally {
+    startDeadline.cleanup();
+  }
+  if (options.signal?.aborted) {
+    return output.error('Install pairing cancelled.', undefined, 130);
   }
 
   for (const line of promptLines(started)) {
