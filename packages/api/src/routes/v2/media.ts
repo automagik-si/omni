@@ -175,10 +175,7 @@ mediaRoutes.post('/tts', zValidator('json', ttsRequestSchema), async (c) => {
 const sttRequestSchema = z.object({
   audioBase64: z.string().min(1).describe('Base64-encoded audio data'),
   mimeType: z.string().min(1).describe('Audio MIME type (e.g. "audio/ogg", "audio/mpeg", "audio/wav")'),
-  provider: z
-    .string()
-    .optional()
-    .describe('Provider name (openai, gemini, groq, openai-compatible). Defaults to config default.'),
+  provider: z.string().optional().describe('Provider name (openai, gemini, groq). Defaults to config default.'),
   language: z.string().optional().describe('BCP-47 language hint (e.g. "en", "pt-BR")'),
   timestamps: z.boolean().optional().describe('Include word/segment timestamps in response'),
   model: z.string().optional().describe('Model override (provider-specific)'),
