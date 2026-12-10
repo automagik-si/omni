@@ -3,7 +3,11 @@
  */
 
 import { describe, expect, it } from 'bun:test';
+import { createRequire } from 'node:module';
 import { calculateBackoffDelay, isTransientError, withRetry } from '../src/retry';
+
+const require = createRequire(import.meta.url);
+const RealOpenAI = require('openai/index.js') as typeof import('openai').default;
 
 describe('retry', () => {
   describe('isTransientError', () => {
@@ -35,7 +39,13 @@ describe('retry', () => {
       expect(isTransientError(new Error('ETIMEDOUT'))).toBe(true);
       expect(isTransientError(new Error('fetch failed'))).toBe(true);
       expect(isTransientError(new Error('socket hang up'))).toBe(true);
-      expect(isTransientError(new Error('Connection error.'))).toBe(true);
+    });
+
+    it('does not treat a plain error mentioning a connection error as transient (#1928)', () => {
+      expect(isTransientError(new Error('Connection error.'))).toBe(false);
+      expect(isTransientError(new Error('upstream reported a connection error: invalid tenant'))).toBe(false);
+      // The SDK's own APIConnectionError ("Connection error.") stays transient by constructor name.
+      expect(isTransientError(new RealOpenAI.APIConnectionError({}))).toBe(true);
     });
 
     it('detects OpenAI SDK APIConnectionError by constructor name without retrying 409 Conflict', () => {

@@ -58,7 +58,7 @@ const TRANSIENT_MESSAGE_PATTERNS = [
   'network',
   'fetch failed',
   'socket hang up',
-  'connection error',
+  // No 'connection error' text match: the SDK's APIConnectionError is caught by name below (#1928).
   // Server errors (5xx)
   '500',
   '502',

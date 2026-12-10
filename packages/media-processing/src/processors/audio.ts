@@ -64,6 +64,18 @@ class PairingResolutionError extends Error {
   }
 }
 
+/**
+ * Attempt timeout that fired while the retry credential was still being resolved, before any
+ * provider request. Keeps the timeout message (so it stays transient) but is left out of the
+ * openai-compatible breaker and health accounting.
+ */
+class PairingResolutionTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PairingResolutionTimeoutError';
+  }
+}
+
 function toAbortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
 }
@@ -373,7 +385,7 @@ export class AudioProcessor extends BaseProcessor {
       return compat;
     } catch (error) {
       if (signal.aborted) {
-        throw toAbortError(signal);
+        throw new PairingResolutionTimeoutError(toAbortError(signal).message);
       }
       throw new PairingResolutionError(error instanceof Error ? error.message : String(error));
     }
@@ -625,7 +637,11 @@ export class AudioProcessor extends BaseProcessor {
         {
           timeoutMs: 0,
           shouldCountFailure: (error) =>
-            !(error instanceof PairingResolutionError || error instanceof OpenAICompatibleConfigError),
+            !(
+              error instanceof PairingResolutionError ||
+              error instanceof PairingResolutionTimeoutError ||
+              error instanceof OpenAICompatibleConfigError
+            ),
         },
       );
       return this.createSuccessResult(outcome.text, 'openai-compatible', outcome.model, language);
