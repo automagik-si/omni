@@ -7,7 +7,7 @@ import type { Database } from '@omni/db';
 import { installPairing, settingChangeHistory } from '@omni/db';
 import { createMediaProcessingService } from '@omni/media-processing';
 import { Param, type SQL } from 'drizzle-orm';
-import { PairingService, resolveOpenAICompatibleMediaConfig } from '../pairing';
+import { PairingService, PairingServiceError, resolveOpenAICompatibleMediaConfig } from '../pairing';
 import { SettingsService } from '../settings';
 
 const PAIRING_ENV_KEYS = [
@@ -1355,13 +1355,14 @@ describe('PairingService', () => {
 
       // Non-standard discovery issuer must NOT echo upstream free text
       discoveryIssuer = 'https://evil.example.invalid/UPSTREAM_FREE_TEXT';
-      try {
-        await service.discover();
-        throw new Error('expected discover to fail');
-      } catch (err) {
-        const msg = (err as Error).message;
-        expect(msg).not.toContain('UPSTREAM_FREE_TEXT');
-      }
+      const discoveryError = await service.discover().then(
+        () => null,
+        (err: unknown) => err,
+      );
+      expect(discoveryError).toBeInstanceOf(PairingServiceError);
+      const discoveryMsg = (discoveryError as Error).message;
+      expect(discoveryMsg).toBe('OIDC discovery issuer does not match configured issuer URL');
+      expect(discoveryMsg).not.toContain('UPSTREAM_FREE_TEXT');
       discoveryIssuer = undefined;
 
       // Non-standard error on poll must NOT appear
