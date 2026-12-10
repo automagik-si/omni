@@ -77,7 +77,20 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
     });
 
     const prevOpenAiBaseUrl = process.env.OPENAI_BASE_URL;
+    const prevGeminiApiKey = process.env.GEMINI_API_KEY;
     process.env.OPENAI_BASE_URL = `${fallbackOpenAiServer.url.origin}/v1`;
+    process.env.GEMINI_API_KEY = 'ambient-gemini-key-should-be-ignored';
+
+    const externalHosts: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const parsed = new URL(targetUrl);
+      if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+        externalHosts.push(parsed.hostname);
+        return new Response('blocked external request in test', { status: 500 });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
 
     const dir = await mkdtemp(join(tmpdir(), 'omni-media-pair-'));
     const audioPath = join(dir, 'voice.mp3');
@@ -105,6 +118,7 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
     try {
       const service = createMediaProcessingService({
         openaiApiKey: 'fallback-openai-key',
+        geminiApiKey: '',
         defaultLanguage: 'en',
         resolveAudioProvider: async () => dynamicState.audioProvider,
         resolveOpenAICompatible: async () => ({
@@ -176,9 +190,12 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
       expect(imgAfterUnpair.provider).toBe('openai');
       expect(compatHits).toHaveLength(4);
       expect(fallbackOpenAiHits).toHaveLength(2);
+      expect(externalHosts).toEqual([]);
     } finally {
       if (prevOpenAiBaseUrl === undefined) Reflect.deleteProperty(process.env, 'OPENAI_BASE_URL');
       else process.env.OPENAI_BASE_URL = prevOpenAiBaseUrl;
+      if (prevGeminiApiKey === undefined) Reflect.deleteProperty(process.env, 'GEMINI_API_KEY');
+      else process.env.GEMINI_API_KEY = prevGeminiApiKey;
       compatServer.stop(true);
       fallbackOpenAiServer.stop(true);
       await rm(dir, { recursive: true, force: true });
@@ -200,6 +217,7 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
     try {
       const service = createMediaProcessingService({
         openaiApiKey: 'openai-key',
+        geminiApiKey: '',
         audioProvider: 'openai',
         defaultLanguage: 'en',
         resolveAudioProvider: async () => 'openai',
@@ -215,6 +233,94 @@ describe('OpenAI-compatible dynamic pairing bearer in media processing', () => {
       expect(result.content).toBe('standard openai transcription');
       expect(requestedUrls).toEqual(['https://api.openai.com/v1/audio/transcriptions']);
       expect(resolverCalls).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-resolves OpenAI-compatible bearer, endpoint, and model before each audio retry attempt', async () => {
+    const attemptHits: Array<{ pathname: string; authorization: string | null; model: string }> = [];
+    let currentBearer = 'bearer-expiring-1';
+    let currentModel = 'compat-stt-1';
+    let resolveCalls = 0;
+
+    const compatServer = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const form = await req.formData();
+        const authHeader = req.headers.get('authorization');
+        attemptHits.push({
+          pathname: url.pathname,
+          authorization: authHeader,
+          model: String(form.get('model') ?? ''),
+        });
+        if (attemptHits.length === 1) {
+          // Simulate bearer expiring and model updating before the retry attempt runs
+          currentBearer = 'bearer-fresh-2';
+          currentModel = 'compat-stt-2';
+          return new Response('temporary outage', { status: 503 });
+        }
+        if (authHeader !== 'Bearer bearer-fresh-2') {
+          return new Response('expired bearer', { status: 401 });
+        }
+        return Response.json({ text: 'transcribed with refreshed bearer on retry' });
+      },
+    });
+
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-retry-bearer-'));
+    const audioPath = join(dir, 'voice.mp3');
+    await writeFile(audioPath, Buffer.from('mock-audio-bytes'));
+
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        defaultLanguage: 'en',
+        resolveAudioProvider: async () => 'openai-compatible',
+        resolveOpenAICompatible: async () => {
+          resolveCalls += 1;
+          return {
+            baseUrl: `${compatServer.url.origin}/v1`,
+            apiKey: currentBearer,
+            sttModel: currentModel,
+          };
+        },
+      });
+
+      const result = await service.process(audioPath, 'audio/mpeg');
+      expect(result.success).toBe(true);
+      expect(result.provider).toBe('openai-compatible');
+      expect(result.model).toBe('compat-stt-2');
+      expect(result.content).toBe('transcribed with refreshed bearer on retry');
+      expect(resolveCalls).toBe(2);
+      expect(attemptHits).toEqual([
+        { pathname: '/v1/audio/transcriptions', authorization: 'Bearer bearer-expiring-1', model: 'compat-stt-1' },
+        { pathname: '/v1/audio/transcriptions', authorization: 'Bearer bearer-fresh-2', model: 'compat-stt-2' },
+      ]);
+    } finally {
+      compatServer.stop(true);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns a transcription failure result when resolveAudioProvider rejects', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'omni-media-provider-err-'));
+    const audioPath = join(dir, 'voice.mp3');
+    await writeFile(audioPath, Buffer.from('mock-audio-bytes'));
+
+    try {
+      const service = createMediaProcessingService({
+        geminiApiKey: '',
+        defaultLanguage: 'en',
+        resolveAudioProvider: async () => {
+          throw new Error('settings store unavailable');
+        },
+      });
+
+      const result = await service.process(audioPath, 'audio/mpeg');
+      expect(result.success).toBe(false);
+      expect(result.processingType).toBe('transcription');
+      expect(result.errorMessage).toContain('settings store unavailable');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -36,6 +36,8 @@ const ACCESS_TOKEN_LEEWAY_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_POLL_INTERVAL_SECONDS = 5;
 const SLOW_DOWN_INCREMENT_SECONDS = 5;
+const REFRESH_SAVE_MAX_RETRIES = 3;
+const REFRESH_SAVE_BASE_DELAY_MS = 25;
 
 const DiscoveryMetadataSchema = z.object({
   issuer: z.string().min(1),
@@ -168,10 +170,33 @@ interface CachedAccessToken {
   resource: string | null;
 }
 
+interface PendingRotatedCredentials {
+  consumedRefreshToken: string;
+  accessToken: string;
+  accessTokenExpiresAt: Date;
+  refreshToken: string;
+  resource: string;
+  grantId: string | null;
+  accountName: string | null;
+  lastRefreshAt: Date;
+}
+
+interface InFlightRefresh {
+  resource: string | null;
+  promise: Promise<string | null>;
+}
+
 type RefreshOutcome =
-  | { kind: 'unpaired' }
-  | { kind: 'revoked' }
-  | { kind: 'token'; accessToken: string; expiresAtMs: number; resource: string | null };
+  | { kind: 'unpaired'; clearPendingRotation?: boolean }
+  | { kind: 'revoked'; clearPendingRotation?: boolean }
+  | {
+      kind: 'token';
+      accessToken: string;
+      expiresAtMs: number;
+      resource: string | null;
+      clearPendingRotation?: boolean;
+    }
+  | { kind: 'flushed-needs-refresh' };
 
 type PollTxOutcome = {
   result: PairingPollResult;
@@ -250,11 +275,16 @@ function resourceMatches(stored: string | null, requested: string | null): boole
   return !requested || !stored || stored === requested;
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class PairingService {
   private readonly now: () => number;
   private readonly requestTimeoutMs: number;
   private cachedToken: CachedAccessToken | null = null;
-  private inFlightRefresh: Promise<string | null> | null = null;
+  private inFlightRefresh: InFlightRefresh | null = null;
+  private pendingRotatedCredentials: PendingRotatedCredentials | null = null;
   private cacheGeneration = 0;
 
   constructor(
@@ -491,6 +521,7 @@ export class PairingService {
 
     this.cacheGeneration += 1;
     this.cachedToken = null;
+    this.pendingRotatedCredentials = null;
     log.info('Started install device pairing', { issuerUrl: metadata.issuer, interval: started.interval });
     return started;
   }
@@ -521,8 +552,10 @@ export class PairingService {
 
     if (outcome.clearCache) {
       this.cachedToken = null;
+      this.pendingRotatedCredentials = null;
     } else if (outcome.cached && this.cacheGeneration === generation) {
       this.cachedToken = outcome.cached;
+      this.pendingRotatedCredentials = null;
     }
     return outcome.result;
   }
@@ -690,72 +723,167 @@ export class PairingService {
    */
   async getAccessToken(options?: { resource?: string }): Promise<string | null> {
     const requestedResource = options?.resource?.trim() || (await this.resolveResourceOptional());
-    if (
-      this.cachedToken &&
-      isTokenStillFresh(this.cachedToken.expiresAtMs, this.now()) &&
-      resourceMatches(this.cachedToken.resource, requestedResource)
-    ) {
-      return this.cachedToken.accessToken;
-    }
 
-    if (this.inFlightRefresh) {
-      return this.inFlightRefresh;
-    }
-
-    const generation = this.cacheGeneration;
-    const promise = this.refreshUnderLock(requestedResource, generation).finally(() => {
-      if (this.inFlightRefresh === promise) {
-        this.inFlightRefresh = null;
+    while (true) {
+      if (
+        !this.pendingRotatedCredentials &&
+        this.cachedToken &&
+        isTokenStillFresh(this.cachedToken.expiresAtMs, this.now()) &&
+        resourceMatches(this.cachedToken.resource, requestedResource)
+      ) {
+        return this.cachedToken.accessToken;
       }
-    });
-    this.inFlightRefresh = promise;
-    return promise;
+
+      const current = this.inFlightRefresh;
+      if (current) {
+        if (current.resource === requestedResource) {
+          return current.promise;
+        }
+        // Different resource: wait for the current refresh to finish, then repeat
+        // the locked lookup for our own resource so refreshes stay serialized.
+        await current.promise.catch(() => undefined);
+        continue;
+      }
+
+      const generation = this.cacheGeneration;
+      const promise = this.refreshUnderLock(requestedResource, generation).finally(() => {
+        if (this.inFlightRefresh?.promise === promise) {
+          this.inFlightRefresh = null;
+        }
+      });
+      this.inFlightRefresh = { resource: requestedResource, promise };
+      return promise;
+    }
+  }
+
+  private async persistRotatedCredentials(tx: Database, credentials: PendingRotatedCredentials): Promise<void> {
+    const writeUpdate = async (handle: Database): Promise<void> => {
+      await handle
+        .update(installPairing)
+        .set({
+          accessToken: credentials.accessToken,
+          accessTokenExpiresAt: credentials.accessTokenExpiresAt,
+          refreshToken: credentials.refreshToken,
+          resource: credentials.resource,
+          grantId: credentials.grantId,
+          accountName: credentials.accountName,
+          lastRefreshAt: credentials.lastRefreshAt,
+          updatedAt: credentials.lastRefreshAt,
+        })
+        .where(eq(installPairing.id, SINGLETON_ID));
+    };
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= REFRESH_SAVE_MAX_RETRIES; attempt += 1) {
+      try {
+        if (typeof tx.transaction === 'function') {
+          await tx.transaction(async (sp) => writeUpdate(sp as unknown as Database));
+        } else {
+          await writeUpdate(tx);
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < REFRESH_SAVE_MAX_RETRIES) {
+          log.warn('Retrying pairing token persistence after database write failure', {
+            attempt: attempt + 1,
+            maxRetries: REFRESH_SAVE_MAX_RETRIES,
+            ...extractSafeErrorMeta(error),
+          });
+          await sleepMs(REFRESH_SAVE_BASE_DELAY_MS * 2 ** attempt);
+        }
+      }
+    }
+    throw lastError;
+  }
+
+  private async refreshLockedTx(tx: Database, requestedResource: string | null): Promise<RefreshOutcome> {
+    const row = await this.readSingletonRow(tx);
+    if (!row || row.status !== 'paired' || !row.refreshToken || !row.tokenEndpoint || !row.clientId) {
+      return { kind: 'unpaired', clearPendingRotation: true };
+    }
+
+    const effectiveResource = requestedResource ?? row.resource ?? null;
+    const pending = this.pendingRotatedCredentials;
+    if (pending && row.refreshToken === pending.consumedRefreshToken) {
+      return this.flushPendingRotation(tx, pending, effectiveResource);
+    }
+
+    if (
+      row.accessToken &&
+      row.accessTokenExpiresAt &&
+      isTokenStillFresh(row.accessTokenExpiresAt.getTime(), this.now()) &&
+      resourceMatches(row.resource, effectiveResource)
+    ) {
+      return {
+        kind: 'token',
+        accessToken: row.accessToken,
+        expiresAtMs: row.accessTokenExpiresAt.getTime(),
+        resource: row.resource ?? effectiveResource,
+        clearPendingRotation: Boolean(pending),
+      };
+    }
+
+    if (!effectiveResource) {
+      throw new PairingServiceError(
+        'Pairing resource is not configured (set pairing.resource or openai_compatible.base_url)',
+      );
+    }
+
+    return this.exchangeRefreshToken(tx, row, effectiveResource);
+  }
+
+  private async flushPendingRotation(
+    tx: Database,
+    pending: PendingRotatedCredentials,
+    effectiveResource: string | null,
+  ): Promise<RefreshOutcome> {
+    await this.persistRotatedCredentials(tx, pending);
+    if (
+      isTokenStillFresh(pending.accessTokenExpiresAt.getTime(), this.now()) &&
+      resourceMatches(pending.resource, effectiveResource)
+    ) {
+      return {
+        kind: 'token',
+        accessToken: pending.accessToken,
+        expiresAtMs: pending.accessTokenExpiresAt.getTime(),
+        resource: pending.resource,
+        clearPendingRotation: true,
+      };
+    }
+    return { kind: 'flushed-needs-refresh' };
   }
 
   private async refreshUnderLock(requestedResource: string | null, generation: number): Promise<string | null> {
-    const outcome = await this.withPairingLock(async (tx): Promise<RefreshOutcome> => {
-      const row = await this.readSingletonRow(tx);
-      if (!row || row.status !== 'paired' || !row.refreshToken || !row.tokenEndpoint || !row.clientId) {
-        return { kind: 'unpaired' };
+    while (true) {
+      const pendingBeforeTx = this.pendingRotatedCredentials;
+      const outcome = await this.withPairingLock((tx) => this.refreshLockedTx(tx, requestedResource));
+
+      if (outcome.kind === 'flushed-needs-refresh') {
+        if (this.pendingRotatedCredentials === pendingBeforeTx) {
+          this.pendingRotatedCredentials = null;
+        }
+        continue;
       }
 
-      const effectiveResource = requestedResource ?? row.resource ?? null;
-      if (
-        row.accessToken &&
-        row.accessTokenExpiresAt &&
-        isTokenStillFresh(row.accessTokenExpiresAt.getTime(), this.now()) &&
-        resourceMatches(row.resource, effectiveResource)
-      ) {
-        return {
-          kind: 'token',
-          accessToken: row.accessToken,
-          expiresAtMs: row.accessTokenExpiresAt.getTime(),
-          resource: row.resource ?? effectiveResource,
+      if (outcome.clearPendingRotation) {
+        this.pendingRotatedCredentials = null;
+      }
+
+      if (outcome.kind === 'unpaired' || outcome.kind === 'revoked') {
+        this.cachedToken = null;
+        return null;
+      }
+
+      if (this.cacheGeneration === generation) {
+        this.cachedToken = {
+          accessToken: outcome.accessToken,
+          expiresAtMs: outcome.expiresAtMs,
+          resource: outcome.resource,
         };
       }
-
-      if (!effectiveResource) {
-        throw new PairingServiceError(
-          'Pairing resource is not configured (set pairing.resource or openai_compatible.base_url)',
-        );
-      }
-
-      return this.exchangeRefreshToken(tx, row, effectiveResource);
-    });
-
-    if (outcome.kind === 'unpaired' || outcome.kind === 'revoked') {
-      this.cachedToken = null;
-      return null;
+      return outcome.accessToken;
     }
-
-    if (this.cacheGeneration === generation) {
-      this.cachedToken = {
-        accessToken: outcome.accessToken,
-        expiresAtMs: outcome.expiresAtMs,
-        resource: outcome.resource,
-      };
-    }
-    return outcome.accessToken;
   }
 
   private async exchangeRefreshToken(
@@ -787,7 +915,7 @@ export class PairingService {
       if (oauthError?.error === 'invalid_grant') {
         await tx.delete(installPairing).where(eq(installPairing.id, SINGLETON_ID));
         log.warn('Install pairing revoked by authorization server (invalid_grant); marked unpaired');
-        return { kind: 'revoked' };
+        return { kind: 'revoked', clearPendingRotation: true };
       }
       const suffix = oauthError?.error ? ` (${oauthError.error})` : '';
       throw new PairingServiceError(`Pairing token refresh failed with HTTP ${response.status}${suffix}`);
@@ -805,33 +933,36 @@ export class PairingService {
       throw new PairingServiceError('Pairing token refresh response is missing required token fields');
     }
 
-    // Nothing between reading the validated token answer and writing the rotated
-    // refresh token may throw (zero reuse grace).
+    // Nothing between reading the validated token answer and retaining/writing
+    // the rotated refresh token may throw (zero reuse grace).
     const tokenData = parsed.data;
     const refreshMs = this.now();
     const refreshedAt = new Date(refreshMs);
     const expiresAt = new Date(refreshMs + tokenData.expires_in * 1000);
     const nextAccountName = tokenData.id_token ? safeExtractAccountName(tokenData.id_token) : row.accountName;
 
-    await tx
-      .update(installPairing)
-      .set({
-        accessToken: tokenData.access_token,
-        accessTokenExpiresAt: expiresAt,
-        refreshToken: tokenData.refresh_token,
-        resource: effectiveResource,
-        grantId: tokenData.grant_id ?? row.grantId,
-        accountName: nextAccountName ?? row.accountName,
-        lastRefreshAt: refreshedAt,
-        updatedAt: refreshedAt,
-      })
-      .where(eq(installPairing.id, SINGLETON_ID));
+    const rotated: PendingRotatedCredentials = {
+      consumedRefreshToken: row.refreshToken ?? '',
+      accessToken: tokenData.access_token,
+      accessTokenExpiresAt: expiresAt,
+      refreshToken: tokenData.refresh_token,
+      resource: effectiveResource,
+      grantId: tokenData.grant_id ?? row.grantId,
+      accountName: nextAccountName ?? row.accountName,
+      lastRefreshAt: refreshedAt,
+    };
+
+    this.cachedToken = null;
+    this.pendingRotatedCredentials = rotated;
+
+    await this.persistRotatedCredentials(tx, rotated);
 
     return {
       kind: 'token',
-      accessToken: tokenData.access_token,
-      expiresAtMs: expiresAt.getTime(),
-      resource: effectiveResource,
+      accessToken: rotated.accessToken,
+      expiresAtMs: rotated.accessTokenExpiresAt.getTime(),
+      resource: rotated.resource,
+      clearPendingRotation: true,
     };
   }
 
@@ -903,15 +1034,19 @@ export class PairingService {
         return null;
       }
       await tx.delete(installPairing).where(eq(installPairing.id, SINGLETON_ID));
+      const pending = this.pendingRotatedCredentials;
+      const refreshTokenToRevoke =
+        pending && row.refreshToken === pending.consumedRefreshToken ? pending.refreshToken : row.refreshToken;
       return {
         revocationEndpoint: row.revocationEndpoint,
-        refreshToken: row.refreshToken,
+        refreshToken: refreshTokenToRevoke,
         clientId: row.clientId,
       };
     });
 
     this.cacheGeneration += 1;
     this.cachedToken = null;
+    this.pendingRotatedCredentials = null;
 
     if (!removed?.revocationEndpoint || !removed.refreshToken || !removed.clientId) {
       return { unpaired: true, revoked: false };
@@ -976,17 +1111,19 @@ export async function resolveOpenAICompatibleMediaConfig(
   pairing: Pick<PairingService, 'getAccessToken'> | undefined,
   capability?: OpenAICompatibleMediaCapability,
 ): Promise<OpenAICompatibleConfig> {
-  const [baseUrl, staticApiKey, sttModel, visionModel] = await Promise.all([
+  const [baseUrl, staticApiKey, sttModel, visionModel, explicitPairingResource] = await Promise.all([
     settings.getString('openai_compatible.base_url', 'OPENAI_COMPATIBLE_BASE_URL'),
     settings.getSecret('openai_compatible.api_key', 'OPENAI_COMPATIBLE_API_KEY'),
     settings.getString('stt.openai_compatible.model', 'OPENAI_COMPATIBLE_STT_MODEL'),
     settings.getString('media.openai_compatible.vision_model', 'OPENAI_COMPATIBLE_VISION_MODEL'),
+    settings.getString('pairing.resource', 'OMNI_PAIRING_RESOURCE'),
   ]);
 
   const trimmedBaseUrl = baseUrl?.trim() || undefined;
   const trimmedStaticKey = staticApiKey?.trim() || undefined;
   const trimmedSttModel = sttModel?.trim() || undefined;
   const trimmedVisionModel = visionModel?.trim() || undefined;
+  const trimmedExplicitResource = explicitPairingResource?.trim() || undefined;
 
   if (trimmedStaticKey) {
     return {
@@ -1000,8 +1137,9 @@ export async function resolveOpenAICompatibleMediaConfig(
   const needsBearer = Boolean(trimmedBaseUrl) && (capability === 'image' ? Boolean(trimmedVisionModel) : true);
 
   let bearerToken: string | undefined;
-  if (needsBearer && pairing) {
-    bearerToken = (await pairing.getAccessToken()) ?? undefined;
+  if (needsBearer && pairing && trimmedBaseUrl) {
+    const resource = trimmedExplicitResource ?? parseHttpUrl(trimmedBaseUrl, 'openai_compatible.base_url').origin;
+    bearerToken = (await pairing.getAccessToken({ resource })) ?? undefined;
   }
 
   return {

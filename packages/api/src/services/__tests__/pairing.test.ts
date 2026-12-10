@@ -70,13 +70,23 @@ function makePairingTestDb(options?: {
   const settingsByKey = (condition: unknown): SettingsRow[] =>
     settingsRows.filter((row) => boundStrings(condition).includes(row.key));
 
-  const makeHandle = () => ({
+  const makeHandle = (): Record<string, unknown> => ({
     execute: async (query: unknown) => {
       const text = JSON.stringify(query);
       if (text.includes('pg_advisory_xact_lock')) {
         lockCount += 1;
       }
       return [];
+    },
+    transaction: async <T>(fn: (sp: unknown) => Promise<T>): Promise<T> => {
+      const spSnapshot = pairingRow ? structuredClone(pairingRow) : null;
+      try {
+        return await fn(makeHandle());
+      } catch (err) {
+        // Simulate Postgres ROLLBACK TO SAVEPOINT without aborting the outer transaction
+        pairingRow = spSnapshot;
+        throw err;
+      }
     },
     insert: (table: unknown) => ({
       values: (v: Record<string, unknown>) => {
@@ -247,6 +257,7 @@ interface MockAuthServerOptions {
     accessToken: string;
     refreshToken: string;
     expiresIn: number;
+    resource: string;
   }) => Record<string, unknown>;
 }
 
@@ -340,6 +351,7 @@ function startMockAuthServer(initial: MockAuthServerOptions = {}) {
           accessToken: nextAccess,
           refreshToken: nextRefresh,
           expiresIn: state.refreshExpiresIn,
+          resource: resources[0],
         }),
       );
     }
@@ -1022,6 +1034,240 @@ describe('PairingService', () => {
       expect(auth.state.revokedGrant).toBe(false);
       expect(getPairingRow()?.refreshToken).toBe('rt-3');
       expect(getPairingRow()?.grantId).toBe('grant-001');
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('retries a failed refresh UPDATE inside the locked transaction and never replays the used refresh token', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 120,
+    });
+    let failUpdatesRemaining = 0;
+    const { db, getPairingRow, getLockCount, resetLockCount } = makePairingTestDb({
+      onPairingWrite: (op) => {
+        if (op === 'update' && failUpdatesRemaining > 0) {
+          failUpdatesRemaining -= 1;
+          const err = Object.assign(new Error('transient serialization failure'), { code: '40001' });
+          err.name = 'PostgresError';
+          throw err;
+        }
+      },
+    });
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('pairing.resource', 'https://gateway.example.com');
+
+    let nowMs = 1_700_000_000_000;
+    const service = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await service.start();
+      await service.poll();
+
+      nowMs += 45_000;
+      resetLockCount();
+      failUpdatesRemaining = 1;
+
+      const t1 = await service.getAccessToken();
+      expect(t1).toBe('at-refreshed-2');
+      expect(failUpdatesRemaining).toBe(0);
+      expect(getLockCount()).toBe(1);
+      expect(getPairingRow()?.refreshToken).toBe('rt-2');
+      expect(auth.state.requests.refresh).toHaveLength(1);
+      expect(auth.state.revokedGrant).toBe(false);
+
+      // Next refresh sends the rotated token rt-2, never the consumed rt-1
+      nowMs += 100_000;
+      const t2 = await service.getAccessToken();
+      expect(t2).toBe('at-refreshed-3');
+      expect(auth.state.requests.refresh).toHaveLength(2);
+      expect(auth.state.requests.refresh[1]?.params.get('refresh_token')).toBe('rt-2');
+      expect(getPairingRow()?.refreshToken).toBe('rt-3');
+      expect(auth.state.revokedGrant).toBe(false);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('retains rotated credentials in memory when every save fails, sends no replay, and saves them once DB recovers', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 120,
+    });
+    let blockUpdates = false;
+    const { db, getPairingRow } = makePairingTestDb({
+      onPairingWrite: (op, values) => {
+        if (op === 'update' && blockUpdates) {
+          const err = Object.assign(
+            new Error(`Failed query params: ${String(values.accessToken)},${String(values.refreshToken)}`),
+            { code: '57P03' },
+          );
+          err.name = 'DrizzleQueryError';
+          throw err;
+        }
+      },
+    });
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('pairing.resource', 'https://gateway.example.com');
+
+    let nowMs = 1_700_000_000_000;
+    const service = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await service.start();
+      await service.poll();
+
+      nowMs += 45_000;
+      blockUpdates = true;
+
+      // First call consumes rt-1 -> gets rt-2, but all DB save retries fail
+      await expect(service.getAccessToken()).rejects.toThrow('Pairing state update failed');
+      expect(auth.state.requests.refresh).toHaveLength(1);
+      expect(getPairingRow()?.refreshToken).toBe('rt-1');
+      expect(auth.state.revokedGrant).toBe(false);
+
+      // Second call while DB is still failing must NOT replay rt-1 to the auth server
+      await expect(service.getAccessToken()).rejects.toThrow('Pairing state update failed');
+      expect(auth.state.requests.refresh).toHaveLength(1);
+      expect(auth.state.revokedGrant).toBe(false);
+
+      // Once DB recovers while rotated access token is still fresh: saves rt-2 first and returns at-refreshed-2
+      blockUpdates = false;
+      const recovered = await service.getAccessToken();
+      expect(recovered).toBe('at-refreshed-2');
+      expect(getPairingRow()?.refreshToken).toBe('rt-2');
+      expect(auth.state.requests.refresh).toHaveLength(1);
+
+      // Even if a subsequent rotation fails to save AND expires before DB recovers, it saves rt-3 then uses rt-3
+      nowMs += 100_000;
+      blockUpdates = true;
+      await expect(service.getAccessToken()).rejects.toThrow('Pairing state update failed');
+      expect(auth.state.requests.refresh).toHaveLength(2);
+      expect(auth.state.requests.refresh[1]?.params.get('refresh_token')).toBe('rt-2');
+
+      // Advance past at-refreshed-3 expiry, then recover DB
+      nowMs += 130_000;
+      blockUpdates = false;
+      const afterExpiredRecovery = await service.getAccessToken();
+      expect(afterExpiredRecovery).toBe('at-refreshed-4');
+      expect(auth.state.requests.refresh).toHaveLength(3);
+      expect(auth.state.requests.refresh[2]?.params.get('refresh_token')).toBe('rt-3');
+      expect(getPairingRow()?.refreshToken).toBe('rt-4');
+      expect(auth.state.revokedGrant).toBe(false);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('does not share an in-flight refresh across different resources; each caller gets a token for its own resource', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 120,
+      refreshDelayMs: 60,
+      refreshResponseOverride: ({ refreshToken, expiresIn, resource }) => ({
+        access_token: `at-for:${resource}`,
+        refresh_token: refreshToken,
+        expires_in: expiresIn,
+        grant_id: 'grant-001',
+      }),
+    });
+    const { db } = makePairingTestDb();
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('pairing.resource', 'https://alpha.example.com');
+
+    let nowMs = 1_700_000_000_000;
+    const service = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await service.start();
+      await service.poll();
+      nowMs += 45_000;
+
+      const [tokenAlpha, tokenBeta] = await Promise.all([
+        service.getAccessToken({ resource: 'https://alpha.example.com' }),
+        service.getAccessToken({ resource: 'https://beta.example.com' }),
+      ]);
+
+      expect(tokenAlpha).toBe('at-for:https://alpha.example.com');
+      expect(tokenBeta).toBe('at-for:https://beta.example.com');
+      expect(auth.state.requests.refresh).toHaveLength(2);
+      expect(auth.state.requests.refresh.map((r) => r.params.get('resource'))).toEqual([
+        'https://alpha.example.com',
+        'https://beta.example.com',
+      ]);
+      expect(auth.state.requests.refresh[1]?.params.get('refresh_token')).toBe('rt-2');
+      expect(auth.state.revokedGrant).toBe(false);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('resolveOpenAICompatibleMediaConfig derives resource from the captured base URL and honors explicit pairing.resource', async () => {
+    const auth = startMockAuthServer({
+      initialPollQueue: ['approve'],
+      tokenExpiresIn: 60,
+      refreshExpiresIn: 120,
+      refreshResponseOverride: ({ refreshToken, expiresIn, resource }) => ({
+        access_token: `at-for:${resource}`,
+        refresh_token: refreshToken,
+        expires_in: expiresIn,
+        grant_id: 'grant-001',
+      }),
+    });
+    const { db } = makePairingTestDb();
+    const settings = new SettingsService(db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('openai_compatible.base_url', 'https://host-a.example.com/v1');
+    await settings.setValue('stt.openai_compatible.model', 'stt-1');
+
+    let nowMs = 1_700_000_000_000;
+    const pairing = new PairingService(db, settings, { now: () => nowMs });
+
+    try {
+      await pairing.start();
+      await pairing.poll();
+      nowMs += 45_000;
+
+      // Simulate openai_compatible.base_url changing immediately after the media resolver reads it
+      let baseUrlReads = 0;
+      const racingSettings = {
+        getSecret: (key: string, envFallback?: string) => settings.getSecret(key, envFallback),
+        getString: async (key: string, envFallback?: string, defaultValue?: string) => {
+          if (key === 'openai_compatible.base_url') {
+            baseUrlReads += 1;
+            const value = baseUrlReads === 1 ? 'https://host-a.example.com/v1' : 'https://host-b.example.com/v1';
+            if (baseUrlReads === 1) {
+              await settings.setValue('openai_compatible.base_url', 'https://host-b.example.com/v1');
+            }
+            return value;
+          }
+          return settings.getString(key, envFallback, defaultValue);
+        },
+      };
+
+      const cfg = await resolveOpenAICompatibleMediaConfig(racingSettings, pairing, 'audio');
+      expect(cfg.baseUrl).toBe('https://host-a.example.com/v1');
+      expect(cfg.apiKey).toBe('at-for:https://host-a.example.com');
+      expect(auth.state.requests.refresh[0]?.params.get('resource')).toBe('https://host-a.example.com');
+
+      // Explicit pairing.resource still wins over the base URL origin
+      await settings.setValue('pairing.resource', 'https://explicit-resource.example.com');
+      nowMs += 100_000;
+      const explicitCfg = await resolveOpenAICompatibleMediaConfig(settings, pairing, 'audio');
+      expect(explicitCfg.baseUrl).toBe('https://host-b.example.com/v1');
+      expect(explicitCfg.apiKey).toBe('at-for:https://explicit-resource.example.com');
+      expect(auth.state.requests.refresh[1]?.params.get('resource')).toBe('https://explicit-resource.example.com');
     } finally {
       auth.stop();
     }
