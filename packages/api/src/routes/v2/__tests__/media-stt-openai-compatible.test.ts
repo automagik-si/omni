@@ -22,10 +22,15 @@ import { mediaRoutes } from '../media';
 interface CapturedRequest {
   pathname: string;
   authorization: string | null;
-  model: FormDataEntryValue | null;
-  language: FormDataEntryValue | null;
-  responseFormat: FormDataEntryValue | null;
+  model: string | null;
+  language: string | null;
+  responseFormat: string | null;
   fileSize: number;
+}
+
+function textField(form: { get(name: string): unknown }, name: string): string | null {
+  const value = form.get(name);
+  return typeof value === 'string' ? value : null;
 }
 
 let compatServer: ReturnType<typeof Bun.serve>;
@@ -41,9 +46,9 @@ beforeAll(() => {
       captured.push({
         pathname: new URL(req.url).pathname,
         authorization: req.headers.get('authorization'),
-        model: form.get('model'),
-        language: form.get('language'),
-        responseFormat: form.get('response_format'),
+        model: textField(form, 'model'),
+        language: textField(form, 'language'),
+        responseFormat: textField(form, 'response_format'),
         fileSize: file instanceof Blob ? file.size : 0,
       });
       if (compatStatus !== 200) {
