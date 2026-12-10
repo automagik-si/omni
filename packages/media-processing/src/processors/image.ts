@@ -33,6 +33,23 @@ function isTimeoutError(error: unknown): boolean {
   return msg.includes('timed out') || msg.includes('timeout');
 }
 
+class OpenAICompatibleVisionConfigError extends Error {
+  constructor(
+    message: string,
+    readonly model: string,
+  ) {
+    super(message);
+    this.name = 'OpenAICompatibleVisionConfigError';
+  }
+}
+
+class PairingVisionResolutionError extends Error {
+  constructor(readonly originalMessage: string) {
+    super('Pairing credential resolution failed');
+    this.name = 'PairingVisionResolutionError';
+  }
+}
+
 /**
  * Image processor using Gemini Vision with OpenAI fallback
  */
@@ -116,6 +133,9 @@ export class ImageProcessor extends BaseProcessor {
     return new OpenAI({
       apiKey: compat.apiKey?.trim(),
       baseURL: compat.baseUrl?.trim().replace(/\/+$/, ''),
+      // Disable SDK-internal retries so executeWithResilience owns every retry
+      // and re-resolves credentials, endpoint, and model before each attempt.
+      maxRetries: 0,
     });
   }
 
@@ -283,24 +303,105 @@ export class ImageProcessor extends BaseProcessor {
   }
 
   /**
-   * Describe image using an admin-configured OpenAI-compatible server with retry + circuit breaker
+   * Describe image using an admin-configured OpenAI-compatible server with retry + circuit breaker.
+   * Re-resolves the credential, endpoint, and vision model before each retry attempt so rotated
+   * pairing tokens and setting changes take effect between attempts (static-key precedence kept).
    */
   private async describeWithOpenAICompatible(
-    compat: OpenAICompatibleConfig,
+    initialCompat: OpenAICompatibleConfig,
     imageData: Buffer,
     mimeType: string,
     prompt: string,
   ): Promise<ProcessingResult> {
-    const model = compat.visionModel?.trim() ?? 'unknown';
-    const client = this.createOpenAICompatibleClient(compat);
-    if (!client) {
-      return this.createFailedResult(
-        'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',
+    const timeouts = getMediaTimeouts();
+    const base64Data = imageData.toString('base64');
+    const dataUrl = `data:${mimeType};base64,${base64Data}`;
+    let lastResolvedModel = initialCompat.visionModel?.trim() || 'unknown';
+    let attemptIndex = 0;
+
+    try {
+      const { text, inputTokens, outputTokens, model } = await this.executeWithResilience(
         'openai-compatible',
-        model,
+        async () => {
+          const currentAttempt = attemptIndex++;
+          let compat: OpenAICompatibleConfig;
+          if (currentAttempt === 0) {
+            compat = initialCompat;
+          } else {
+            try {
+              compat = await this.resolveOpenAICompatibleConfig();
+            } catch (error) {
+              throw new PairingVisionResolutionError(error instanceof Error ? error.message : String(error));
+            }
+          }
+
+          const resolvedModel = compat.visionModel?.trim();
+          if (resolvedModel) {
+            lastResolvedModel = resolvedModel;
+          }
+          const client = this.createOpenAICompatibleClient(compat);
+          if (!client || !resolvedModel) {
+            throw new OpenAICompatibleVisionConfigError(
+              'OpenAI-compatible vision client not configured (missing base URL, API key, or vision model)',
+              resolvedModel || 'unknown',
+            );
+          }
+
+          const response = await client.chat.completions.create({
+            model: resolvedModel,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: prompt },
+                  {
+                    type: 'image_url',
+                    image_url: {
+                      url: dataUrl,
+                      detail: 'high',
+                    },
+                  },
+                ],
+              },
+            ],
+            max_completion_tokens: 1024,
+          });
+
+          return {
+            text: response.choices[0]?.message?.content ?? '',
+            inputTokens: response.usage?.prompt_tokens ?? 0,
+            outputTokens: response.usage?.completion_tokens ?? 0,
+            model: resolvedModel,
+          };
+        },
+        { timeoutMs: timeouts.imageTimeoutMs },
       );
+
+      return {
+        success: true,
+        content: text.trim(),
+        contentFormat: 'text',
+        processingType: 'description',
+        provider: 'openai-compatible',
+        model,
+        processingTimeMs: 0,
+        inputTokens,
+        outputTokens,
+        costCents: 0,
+      };
+    } catch (error) {
+      if (error instanceof OpenAICompatibleVisionConfigError) {
+        return this.createFailedResult(error.message, 'openai-compatible', error.model);
+      }
+      if (error instanceof PairingVisionResolutionError) {
+        return this.createFailedResult(error.originalMessage, 'openai-compatible', lastResolvedModel);
+      }
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      this.log.error('OpenAI-compatible description error', {
+        error: errorMsg,
+      });
+      return this.createFailedResult(errorMsg, 'openai-compatible', lastResolvedModel);
     }
-    return this.describeWithOpenAIClient(client, 'openai-compatible', model, imageData, mimeType, prompt);
   }
 
   /**
