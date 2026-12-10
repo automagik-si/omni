@@ -444,6 +444,12 @@ export const SCOPE_MAP: Record<string, string> = {
   'DELETE /settings/:key': 'settings:write',
   'GET /settings/:key/history': 'settings:read',
 
+  // --- install pairing (RFC-0008, issue #1916) ---
+  'GET /pairing': 'settings:write',
+  'POST /pairing/start': 'settings:write',
+  'POST /pairing/poll': 'settings:write',
+  'DELETE /pairing': 'settings:write',
+
   // --- turns ---
   'GET /turns': 'turns:admin',
   'GET /turns/stats': 'turns:admin',

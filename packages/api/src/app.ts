@@ -178,6 +178,14 @@ export function createApp(
     c.header('Cache-Control', 'no-store');
     await next();
   });
+  app.use('/api/v2/pairing', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    await next();
+  });
+  app.use('/api/v2/pairing/*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    await next();
+  });
 
   // Request safety: timeout and body size limits
   app.use('*', async (c, next) => {

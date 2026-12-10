@@ -37,6 +37,7 @@ import { mediaRoutes } from './media';
 import { messagesRoutes } from './messages';
 import { metricsRoutes } from './metrics';
 import { ownerRoutes } from './owner';
+import { pairingRoutes } from './pairing';
 import { payloadsRoutes } from './payloads';
 import { personsRoutes } from './persons';
 import { processedEventsRoutes } from './processed-events';
@@ -75,6 +76,7 @@ v2Routes.route('/journeys', journeysRoutes); // Journey tracing endpoints
 v2Routes.route('/persons', personsRoutes);
 v2Routes.route('/access', accessRoutes);
 v2Routes.route('/settings', settingsRoutes);
+v2Routes.route('/pairing', pairingRoutes); // Install-wide OAuth device-code pairing (RFC-0008, issue #1916)
 v2Routes.route('/owner', ownerRoutes); // The operator's way in: omni claim, omni approve, omni connect
 v2Routes.route('/system', systemRoutes); // This Omni's version and the updates its owner confirms
 v2Routes.route('/providers', providersRoutes);
