@@ -241,16 +241,19 @@ export class ImageProcessor extends BaseProcessor {
         this.config.openaiCompatibleVisionModel?.trim() || 'unknown',
       );
     } else if (hasCompat) {
-      // When all three OpenAI-compatible vision settings are configured, use that server first.
-      // Installs that leave them unset keep today's Gemini -> OpenAI order unchanged.
+      // When all three OpenAI-compatible vision settings are configured, that server is the only
+      // vision lane. Installs that leave them unset keep today's Gemini -> OpenAI order unchanged.
       result = await this.describeWithOpenAICompatible(compatResult.compat, imageData, mimeType, prompt);
     }
 
-    // Try Gemini (primary when OpenAI-compatible is unset; fallback otherwise)
-    if (!result?.success && this.config.geminiApiKey) {
-      if (result) {
-        this.log.info('OpenAI-compatible description failed, trying Gemini fallback...');
-      }
+    // The OpenAI-compatible lane never hands the image to another vendor: its failure is the
+    // job's failure (#1915).
+    if (result) {
+      return this.finishProcessing(result, startTime);
+    }
+
+    // Try Gemini (primary)
+    if (this.config.geminiApiKey) {
       result = await this.describeWithGemini(imageData, mimeType, prompt);
     }
 
@@ -262,10 +265,14 @@ export class ImageProcessor extends BaseProcessor {
       result = await this.describeWithOpenAI(imageData, mimeType, prompt);
     }
 
-    const finalResult =
-      result ?? this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none');
+    return this.finishProcessing(
+      result ?? this.createFailedResult('No vision API configured (missing Gemini or OpenAI API key)', 'none', 'none'),
+      startTime,
+    );
+  }
 
-    // Update processing time
+  /** Stamp the processing time on the final result and log its outcome. */
+  private finishProcessing(finalResult: ProcessingResult, startTime: number): ProcessingResult {
     finalResult.processingTimeMs = Math.round(performance.now() - startTime);
 
     if (finalResult.success) {

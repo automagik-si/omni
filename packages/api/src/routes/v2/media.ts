@@ -188,8 +188,9 @@ const sttRequestSchema = z.object({
  * POST /media/stt - Transcribe audio to text via the registered provider.
  *
  * Resolves the STT provider via the provider registry (explicit `provider`
- * param > `stt.provider` setting > first registered). Audio is supplied as
- * base64 in JSON to stay consistent with `/media/tts`.
+ * param > `stt.provider` setting > first registered). A named provider that is
+ * not registered answers 400 instead of falling back to another one. Audio is
+ * supplied as base64 in JSON to stay consistent with `/media/tts`.
  *
  * This endpoint powers the `omni listen` verb.
  */

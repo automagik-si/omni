@@ -6,10 +6,12 @@
  * the registry, which checks:
  *   1. Explicit `--provider <name>` flag from the caller
  *   2. Config default from settings (e.g. `tts.provider = "gemini"`)
- *   3. First registered provider for the capability (fallback)
+ *   3. First registered provider for the capability, only when nothing is named
+ *
+ * A name from 1 or 2 that is not registered is refused, never swapped for another provider.
  */
 
-import { createLogger } from '@omni/core';
+import { ERROR_CODES, OmniError, createLogger } from '@omni/core';
 import type { ProviderCapability, ProviderInterfaceMap } from './types';
 
 const log = createLogger('provider-registry');
@@ -28,7 +30,7 @@ export interface ProviderSettingsReader {
  *   const tts = await registry.resolve('tts');           // config default
  *   const tts = await registry.resolve('tts', 'gemini'); // explicit
  */
-class ProviderRegistry {
+export class ProviderRegistry {
   /** capability -> Map<providerName, providerInstance> */
   private providers = new Map<ProviderCapability, Map<string, ProviderInterfaceMap[ProviderCapability]>>();
   private settings: ProviderSettingsReader | null = null;
@@ -77,9 +79,10 @@ class ProviderRegistry {
    * Resolution order:
    *   1. Explicit `name` argument (e.g. `--provider gemini`)
    *   2. Config default from settings DB (`tts.provider = "gemini"`)
-   *   3. First registered provider (insertion order)
+   *   3. First registered provider (insertion order), only when nothing is named
    *
-   * Throws if no provider is registered for the capability.
+   * Throws if no provider is registered for the capability, and an OmniError
+   * (VALIDATION) when 1 or 2 names a provider that is not registered.
    */
   async resolve<C extends ProviderCapability>(capability: C, name?: string): Promise<ProviderInterfaceMap[C]> {
     const map = this.providers.get(capability);
@@ -89,26 +92,42 @@ class ProviderRegistry {
 
     // 1. Explicit name
     if (name) {
-      const provider = map.get(name);
-      if (!provider) {
-        const available = Array.from(map.keys()).join(', ');
-        throw new Error(`Provider "${name}" not found for "${capability}". Available: ${available}`);
-      }
-      return provider as ProviderInterfaceMap[C];
+      return this.requireRegistered(capability, map, name, 'explicit');
     }
 
-    // 2. Config default
+    // 2. Config default — a configured name that is not registered is refused, never swapped for
+    //    another vendor (#1915).
     if (this.settings) {
       const configKey = ProviderRegistry.CONFIG_KEY[capability];
-      const configDefault = await this.settings.getString(configKey);
-      if (configDefault && map.has(configDefault)) {
-        return map.get(configDefault) as ProviderInterfaceMap[C];
+      const configDefault = (await this.settings.getString(configKey))?.trim();
+      if (configDefault) {
+        return this.requireRegistered(capability, map, configDefault, configKey);
       }
     }
 
     // 3. First registered
     const first = map.values().next().value;
     return first as ProviderInterfaceMap[C];
+  }
+
+  /** Return the named provider, or throw a typed error naming the value, its source and the capability. */
+  private requireRegistered<C extends ProviderCapability>(
+    capability: C,
+    map: Map<string, ProviderInterfaceMap[ProviderCapability]>,
+    name: string,
+    source: string,
+  ): ProviderInterfaceMap[C] {
+    const provider = map.get(name);
+    if (provider) return provider as ProviderInterfaceMap[C];
+
+    const available = Array.from(map.keys());
+    const origin = source === 'explicit' ? 'Requested provider' : `Provider configured in "${source}"`;
+    throw new OmniError({
+      code: ERROR_CODES.VALIDATION,
+      message: `${origin} "${name}" is not registered for "${capability}". Available: ${available.join(', ')}`,
+      context: { capability, provider: name, source, available },
+      recoverable: true,
+    });
   }
 
   /**
