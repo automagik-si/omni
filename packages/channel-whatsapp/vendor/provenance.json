@@ -1,0 +1,236 @@
+{
+  "verifiedOn": "2026-12-11",
+  "upstreamRepository": "https://github.com/WhiskeySockets/Baileys",
+  "upstreamCommit": "ad949a85666cad3447b530e651e501f447e75486",
+  "release": "https://github.com/WhiskeySockets/Baileys/releases/tag/v7.2.1",
+  "official": {
+    "version": "7.2.1",
+    "tarball": "https://registry.npmjs.org/baileys/-/baileys-7.2.1.tgz",
+    "integrity": "sha512-RjYsBBICJIGRixq8a4KyWHeklhOQNtDGzfAhmPPKoSGeIWgCX5xTpINOPqim1WRlyEPCn1K/Lhjjr2HNZ6qhlg==",
+    "sha256": "dfea87293d48349399b7d10e757ff6235e1cb01e2434b8e55f7946f7bc49c8bf",
+    "licenseSha256": "7de58f2d05311a1966af48b13494f05a9b58165a169fb057bfeceb3891d8e833",
+    "npmEcdsaSignaturesVerified": true,
+    "provenance": "Subject SHA-512, source repository, tag and git commit matched; Sigstore certificate verification not performed"
+  },
+  "omni": {
+    "tarball": "baileys-v7.2.1.tgz",
+    "sha256": "ec6717d9196ed38e03a7548a958ea6a86b6af0af8f228e134df32d2149dd2a02",
+    "patchSha256": "2742a37cc1d20a58f1af2c4fea0f4efa155cf5c8cbdb7dfbca6b5b64e6876fe8",
+    "deltas": [
+      {
+        "path": "lib/Socket/Client/websocket.js",
+        "officialSha256": "7fa0326dfa68f957214419ec5667c9777978a1ea462932ae635dc62f1174c26c",
+        "omniSha256": "00535c37b58c2bfc56806d8a6a19e7f955973c3f50885c1f42b6027e56c9fbf6"
+      },
+      {
+        "path": "lib/Socket/business.d.ts",
+        "officialSha256": "e883bf8c54d621145d24419aff8d0d9890c7e165ff36d38381063ffee64e69df",
+        "omniSha256": "09673104d412205defe68efb51e594515ee9cea0ae8b621bc3f57db22024363b"
+      },
+      {
+        "path": "lib/Socket/chats.d.ts",
+        "officialSha256": "da2e991ef1c687c65ef326d70f5364feef86fb47987c99fea813231e01aad6c8",
+        "omniSha256": "dcfc2f393be2e011987c350d426987aabc490a10ad9f695e67c2a93661f98781"
+      },
+      {
+        "path": "lib/Socket/communities.d.ts",
+        "officialSha256": "8bad509d9433a9d31ef586e9b893c32d91ad1f426a1fe125dde1b6e285ac0080",
+        "omniSha256": "f49140a12a65c2cd875c8cc2cb051db2bbcd4763d251e9c2409f499bc92d175f"
+      },
+      {
+        "path": "lib/Socket/groups.d.ts",
+        "officialSha256": "2811dcf0ace8760616070faabe5fa4ed3c1226124ee9d576cff62af16723130d",
+        "omniSha256": "1e87cffdc7365389d9851467a50112950637d24f3a9e36f94612663fd3a1f7bc"
+      },
+      {
+        "path": "lib/Socket/index.d.ts",
+        "officialSha256": "3b04573bf5bde7450b5e0b40aa89f665cbe34f5c97ab2f30635b489df9a5b309",
+        "omniSha256": "4dfbffe565551f19c54afb754f81050cb1bda1430a50f14be16c17aa452a16d2"
+      },
+      {
+        "path": "lib/Socket/messages-recv.d.ts",
+        "officialSha256": "9d50a33725c3029e2b924d490667aafc3b2778da559a57574c833fdbced2cff0",
+        "omniSha256": "cb2bda7db6e90a77fe84f433be54c48cf425da81e69ef59036f5210abd6d3f82"
+      },
+      {
+        "path": "lib/Socket/messages-send.d.ts",
+        "officialSha256": "a9cb32de94922024fe795edf01bf173a731dd25348e2fab30136840cdaee2c55",
+        "omniSha256": "a3252c99e0073721d5bbb9eb99d0b25887ff4a7f94172672c4d4f45d1eec4bea"
+      },
+      {
+        "path": "lib/Socket/newsletter.d.ts",
+        "officialSha256": "4c68c8d7862cc05b04478bed212ffbd2066e116b1c9d21a0b685e7fe2731e626",
+        "omniSha256": "c7a31dd75fc316730ec7de4b0cc98a5f44c2cbb684bb1a79f253aee1b02dad7b"
+      },
+      {
+        "path": "lib/Socket/socket.d.ts",
+        "officialSha256": "2a74c6e564f12ecb53fd0979f7269d72f1c44c5e1770bdee585f0ea4a4f4a88d",
+        "omniSha256": "e57713d47e0ce1ea6b84f711d64dc813dfd21fa315e7e5b7ddcf35cec2b291e7"
+      },
+      {
+        "path": "lib/Socket/socket.js",
+        "officialSha256": "01a3a963b469521ba117cde86b4cec7fe8d511ba4a486aaf69ee0b577192534a",
+        "omniSha256": "ce17afd3a247d968bab2d5a42826417f3927900b9c08e6e0f2bce9ef0d9d859f"
+      },
+      {
+        "path": "lib/Types/Socket.d.ts",
+        "officialSha256": "05d51d2741b0d87d961c9b1886e0254a27fbfe92234235095061149a17e9c70b",
+        "omniSha256": "a237706e56beeca227d1f109a010b6b4c1f11f7fa9b33d64ce93b5924962b5eb"
+      },
+      {
+        "path": "lib/Types/State.d.ts",
+        "officialSha256": "806e4e853196eeee2c4a3671fa07a25eac7daa2550d0f6fc2a39c2610b5d9178",
+        "omniSha256": "dbe2d3c431fd5aafc72947dfe70d6effb02e845500d68bd2dd114402ac62bf78"
+      },
+      {
+        "path": "lib/Utils/decode-wa-message.js",
+        "officialSha256": "eda24fde41f6ddead32fc1fc7af7f8d757a73d7819452dbe2fc9385020f47eb0",
+        "omniSha256": "52a49042dfe58fde7aec5430c6669dce9b3be54dfda5834689deefad7ca21800"
+      },
+      {
+        "path": "lib/Utils/index.d.ts",
+        "officialSha256": "e9183310ce24bbf405903112f9c495a5af50a563cc72f9bf04c41dc09a98b3de",
+        "omniSha256": "2d4309af56a913f5636a658c8f9600e3db004f6cc9ea95924aaa80ab3cc94dc8"
+      },
+      {
+        "path": "lib/Utils/index.js",
+        "officialSha256": "e9183310ce24bbf405903112f9c495a5af50a563cc72f9bf04c41dc09a98b3de",
+        "omniSha256": "2d4309af56a913f5636a658c8f9600e3db004f6cc9ea95924aaa80ab3cc94dc8"
+      },
+      {
+        "path": "lib/Utils/passkey.d.ts",
+        "officialSha256": null,
+        "omniSha256": "7997d279f989c66c2e3e6a27154105cf3cad3ce704e6af6e139b9240cbc72836"
+      },
+      {
+        "path": "lib/Utils/passkey.js",
+        "officialSha256": null,
+        "omniSha256": "6b84e3ccc9d5f20e673457aeee3a59a84664dccb282581b9d16bdded2c22585a"
+      },
+      {
+        "path": "lib/Utils/validate-connection.js",
+        "officialSha256": "fb3f834c5fd1970a21e9851fcdade19594d6912c76d664f44eb1e0bd0d9a6e06",
+        "omniSha256": "16d4953a051d0a63c13bb68eceaf3cf1f7f373b0da60d6b810c36ace863f1f63"
+      }
+    ]
+  },
+  "previous": {
+    "baseCommit": "5ad84a0e7a703ef46509805588a62ac502821eac",
+    "version": "7.0.0-rc14",
+    "officialIntegrity": "sha512-pewtrljhWx5JTUBvvkXZz1fL3JPiwzjBsnhx/DWf2LWBx1cZNH7J/sF22xDehba5mySWUQU4a1Pwt7lWARUxaA==",
+    "officialSha256": "2eb4579d9594ff3b55359bcf5685e19f034bfd77e49da3a7d158474167791869",
+    "omniSha256": "b377d7792506d38b051be20fefbd8a981d148fafcea351bc4aaa72f9217ae336",
+    "deltas": [
+      {
+        "path": "lib/Socket/Client/websocket.js",
+        "officialSha256": "3344bcf808751d4cf1d25970ad5945c130e7f14d22814f7c2f6ac1a7b05e7de0",
+        "omniSha256": "76bde5205de126c98fb199e8deef8b289313ab01515104445c945153ca65c191"
+      },
+      {
+        "path": "lib/Socket/business.d.ts",
+        "officialSha256": "6c31f4e4607db36e0eb00305c4c8ba4cd42a91646b0a8fbdd575c689b524c3c1",
+        "omniSha256": "fefd4359ee5db69df80915cbe7e4d5a5ef6a3cc4b3bda2656cc67c840410fb24"
+      },
+      {
+        "path": "lib/Socket/chats.d.ts",
+        "officialSha256": "59d83a712d0a654aba4788f7ee588ed2445a02bdcf2353fb7a890120f918c1f0",
+        "omniSha256": "17177dc06b9d75e642fe3fbea4e99c80f564a86ac47e4ef606ba411abaeebf96"
+      },
+      {
+        "path": "lib/Socket/communities.d.ts",
+        "officialSha256": "f9d85a3a0a5328a821da831cdb879c9cd7be4982bc2a4cfeed97d228722e4282",
+        "omniSha256": "0512390564283cbbfdf26688570ec703fcbbd9793d0af93737d3ac64403ba250"
+      },
+      {
+        "path": "lib/Socket/groups.d.ts",
+        "officialSha256": "ae02902c527ddb629704686536c5f204831ff3930adaf3c52ef294d043d22aa6",
+        "omniSha256": "10baf1daed6ba8e903c6ec0723d2a5820663c888da536cb5953ffcaf2ce0e8ee"
+      },
+      {
+        "path": "lib/Socket/index.d.ts",
+        "officialSha256": "81b9aaba8e673ee7b48f13ddcd457cda4fe5e43b22f2a85f4e5637de68f83240",
+        "omniSha256": "a0b73e7900a0c65d243ad3fb9013ae2cf3aefe6517c1239aeab8d1b1de55c2d4"
+      },
+      {
+        "path": "lib/Socket/messages-recv.d.ts",
+        "officialSha256": "fac286a27e1fc7137458f72428d819163365f3aa9362ddb8d0fc2f8f1332810a",
+        "omniSha256": "cc5e0ccd59853132b9731571ebd7c9bd60a611124464c52553e852653d47c1d9"
+      },
+      {
+        "path": "lib/Socket/messages-send.d.ts",
+        "officialSha256": "f96464067e9dd6f41b580d151c26ec84ce138d96fcfbe75aa1dea460cf6b16cb",
+        "omniSha256": "c66607f690de6d5b299176a4cfc20de1e5339b4b8a0424322ec9cc12c8baa933"
+      },
+      {
+        "path": "lib/Socket/newsletter.d.ts",
+        "officialSha256": "b70f7215e51c36789023c8da41579d849ac22cf8ff0a3d2194d2853c3e4b1a9f",
+        "omniSha256": "1f4330ea5156bb5792c374afc5a233c839de6593bf7edaa1bf7fb14264f13adc"
+      },
+      {
+        "path": "lib/Socket/socket.d.ts",
+        "officialSha256": "800dcdb996a5213e5fd01212e94ccfd98d2549db214f7678d7f3b0ce30e80779",
+        "omniSha256": "0b084f4d6eb61776e8527bebe0c99b51f1e9baff22eb96ef14bd20d50b2c95cb"
+      },
+      {
+        "path": "lib/Socket/socket.js",
+        "officialSha256": "ff8b19ff02491fa080ee371f066d49c94acb903207dd0d9fdb5548e5a594fb4a",
+        "omniSha256": "e36f8362f4ea31baf3f78e0a340c03516609bab385a84d9ca9d5fc0194014aa8"
+      },
+      {
+        "path": "lib/Types/Socket.d.ts",
+        "officialSha256": "3555af5f3f73ceae7bb1b77018620b6a8cdfb21dc00029b4d655956eb86bb300",
+        "omniSha256": "cf657e45e2f5d69e5ccd60aaf72098fc4728c77283d485ad5a1bb85df060a945"
+      },
+      {
+        "path": "lib/Types/State.d.ts",
+        "officialSha256": "f4ee61646336d64fdc3bb90697b381434b9c7349cb0ca6c491d8042281bbc79d",
+        "omniSha256": "3a41572ab50e43c9b0eb2b72ac9bc970f3416b3c4fd06025d563572b4fff2b7b"
+      },
+      {
+        "path": "lib/Utils/crypto.d.ts",
+        "officialSha256": "5a7b03f8a76cf71b69307fca71473f5632d44f24106fc0176ce6afe9b852f1bd",
+        "omniSha256": "66f6d39532f1fdc5c20eb808a36010d5427ec15fee494692c5ff07b94f7d234a"
+      },
+      {
+        "path": "lib/Utils/decode-wa-message.js",
+        "officialSha256": "ddd2f90e538b509e83a80a3e5198feced0337240885f0abf75c7352a34afe7cc",
+        "omniSha256": "64feab3a2fcd196b85c5d200c6cb4aabbe104e54994aed246de15a98f536d544"
+      },
+      {
+        "path": "lib/Utils/index.d.ts",
+        "officialSha256": "d799ad2406d7196b6ceee553000c0efe7a9bdd84cf29e33f24e661cde81275bd",
+        "omniSha256": "e177b0f41b9316bc3aba87b748af8d8ce92525fbe1cbe4ddeb623c83e5116a82"
+      },
+      {
+        "path": "lib/Utils/index.js",
+        "officialSha256": "8b6987b137f7744051ef55907fb34a86e092544b3449e0121cf04f99ff9e0100",
+        "omniSha256": "c91769ad56f0b1a2a21aade782cfa01f6edd4c5429db8191fcf46a7ae4dedb2c"
+      },
+      {
+        "path": "lib/Utils/logger.d.ts",
+        "officialSha256": "e25cd540fd2f87ef0c9f1ca64511954bbcc1dcca667f7076f6de02042c0ca942",
+        "omniSha256": "cc324f6c9a19c6c666056aab377a11d65be89a7955df88fc96611772f9a910aa"
+      },
+      {
+        "path": "lib/Utils/messages-media.d.ts",
+        "officialSha256": "1ef47afca07e65144412ec95214f3627cdd48d18360eb1911c972de32d515fb1",
+        "omniSha256": "0c639f45a98b880627ff830a5d36e4ea5db35b3b570d672759b46f2f2647dd99"
+      },
+      {
+        "path": "lib/Utils/passkey.d.ts",
+        "officialSha256": null,
+        "omniSha256": "7997d279f989c66c2e3e6a27154105cf3cad3ce704e6af6e139b9240cbc72836"
+      },
+      {
+        "path": "lib/Utils/passkey.js",
+        "officialSha256": null,
+        "omniSha256": "6b84e3ccc9d5f20e673457aeee3a59a84664dccb282581b9d16bdded2c22585a"
+      },
+      {
+        "path": "lib/Utils/validate-connection.js",
+        "officialSha256": "eaf747d1857bfea28013d065751426c8893e573d03516f13084f01f57c5534c6",
+        "omniSha256": "2a7b4444624ecadcc0a556ba595dba010be908bbbfeade22942d87364a4d484d"
+      }
+    ]
+  }
+}
