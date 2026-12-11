@@ -1528,3 +1528,132 @@ describe('PairingService', () => {
     }
   });
 });
+
+describe('Pairing revoked by the authorization server (#1935)', () => {
+  const REVOKED_REASON = /pairing was revoked by the authorization server; pair again or unpair/i;
+
+  async function pairedThenRevoked() {
+    const auth = startMockAuthServer({ initialPollQueue: ['approve'], tokenExpiresIn: 60 });
+    const testDb = makePairingTestDb();
+    const settings = new SettingsService(testDb.db);
+    await settings.seedDefaults();
+    await settings.setValue('pairing.issuer_url', auth.issuerUrl);
+    await settings.setValue('openai_compatible.base_url', 'https://gateway.example.com/v1');
+    await settings.setValue('stt.openai_compatible.model', 'stt-1');
+    await settings.setValue('media.openai_compatible.vision_model', 'vision-1');
+    let nowMs = 1_700_000_000_000;
+    const service = new PairingService(testDb.db, settings, { now: () => nowMs });
+    await service.start();
+    await service.poll();
+    nowMs += 40_000;
+    auth.state.refreshMode = 'invalid_grant';
+    return { auth, settings, service, ...testDb };
+  }
+
+  test('invalid_grant keeps the row as revoked with tokens and device code cleared', async () => {
+    const { auth, service, getPairingRow } = await pairedThenRevoked();
+    try {
+      expect(await service.getAccessToken()).toBeNull();
+
+      const row = getPairingRow();
+      expect(row?.status).toBe('revoked');
+      expect(row?.accessToken).toBeNull();
+      expect(row?.accessTokenExpiresAt).toBeNull();
+      expect(row?.refreshToken).toBeNull();
+      expect(row?.deviceCode).toBeNull();
+      expect(row?.userCode).toBeNull();
+      expect(await service.isRevoked()).toBe(true);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('status() and poll() report a revoked install as unpaired', async () => {
+    const { auth, service, getPairingRow } = await pairedThenRevoked();
+    try {
+      await service.getAccessToken();
+
+      expect((await service.status()).status).toBe('unpaired');
+      expect((await service.poll()).status).toBe('unpaired');
+      // Neither read removes the revoked marker.
+      expect(getPairingRow()?.status).toBe('revoked');
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('start() after a revocation begins a new pairing', async () => {
+    const { auth, service } = await pairedThenRevoked();
+    try {
+      await service.getAccessToken();
+
+      const started = await service.start();
+
+      expect(started.userCode).toBe('ABCD-EFGH');
+      expect((await service.status()).status).toBe('pending');
+      expect(await service.isRevoked()).toBe(false);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('unpair() clears the revoked marker without calling the revocation endpoint', async () => {
+    const { auth, service, getPairingRow } = await pairedThenRevoked();
+    try {
+      await service.getAccessToken();
+
+      const result = await service.unpair();
+
+      expect(result).toEqual({ unpaired: true, revoked: false });
+      expect(getPairingRow()).toBeNull();
+      expect(await service.isRevoked()).toBe(false);
+      expect(auth.state.requests.revoke).toHaveLength(0);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('the media resolver fails with the fixed revoked reason, for the call that finds it and after', async () => {
+    const { auth, settings, service } = await pairedThenRevoked();
+    try {
+      await expect(resolveOpenAICompatibleMediaConfig(settings, service, 'image')).rejects.toThrow(REVOKED_REASON);
+      await expect(resolveOpenAICompatibleMediaConfig(settings, service, 'audio')).rejects.toThrow(REVOKED_REASON);
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('a static key still wins over a revoked pairing', async () => {
+    const { auth, settings, service } = await pairedThenRevoked();
+    try {
+      await service.getAccessToken();
+      await settings.setValue('openai_compatible.api_key', 'static-admin-key');
+
+      const cfg = await resolveOpenAICompatibleMediaConfig(settings, service, 'audio');
+
+      expect(cfg.apiKey).toBe('static-admin-key');
+    } finally {
+      auth.stop();
+    }
+  });
+
+  test('never paired and unpaired on purpose keep a keyless config (normal vendor order)', async () => {
+    const { auth, settings, service } = await pairedThenRevoked();
+    const neverDb = makePairingTestDb();
+    const neverSettings = new SettingsService(neverDb.db);
+    await neverSettings.seedDefaults();
+    await neverSettings.setValue('openai_compatible.base_url', 'https://gateway.example.com/v1');
+    const neverPaired = new PairingService(neverDb.db, neverSettings);
+    try {
+      const neverCfg = await resolveOpenAICompatibleMediaConfig(neverSettings, neverPaired, 'audio');
+      expect(neverCfg.apiKey).toBeUndefined();
+
+      await service.getAccessToken();
+      await service.unpair();
+      const unpairedCfg = await resolveOpenAICompatibleMediaConfig(settings, service, 'image');
+      expect(unpairedCfg.apiKey).toBeUndefined();
+    } finally {
+      auth.stop();
+    }
+  });
+});

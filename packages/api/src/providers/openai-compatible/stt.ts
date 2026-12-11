@@ -10,9 +10,14 @@
  */
 
 import type { OpenAICompatibleConfig } from '@omni/media-processing';
-import { requestOpenAICompatibleTranscription } from '@omni/media-processing';
+import { getMediaTimeouts, requestOpenAICompatibleTranscription } from '@omni/media-processing';
 import { guessFilename } from '../groq/stt';
 import type { ISttProvider, SttOptions, SttResult, SttSegment } from '../types';
+
+/** Upper bounds for the prompt hints; the whole prompt stays within the server's prompt cap. */
+const MAX_CONTEXT_CHARS = 1000;
+const MAX_GLOSSARY_CHARS = 1000;
+const MAX_PROMPT_CHARS = 4000;
 
 /** Resolves the OpenAI-compatible settings and credential for one call. */
 export type OpenAICompatibleSttConfigResolver = () => Promise<OpenAICompatibleConfig>;
@@ -46,8 +51,9 @@ export class OpenAICompatibleSttProvider implements ISttProvider {
       file: new Blob([audio], { type: mimeType }),
       fileName: guessFilename(mimeType),
       language: toServerLanguage(options?.language),
-      prompt: options?.prompt?.trim() || undefined,
+      prompt: composePrompt(options),
       responseFormat: wantTimestamps ? 'verbose_json' : 'json',
+      signal: requestSignal(options?.signal),
     });
 
     let segments: SttSegment[] | undefined;
@@ -72,4 +78,25 @@ export class OpenAICompatibleSttProvider implements ISttProvider {
 function toServerLanguage(language: string | undefined): string | undefined {
   const primary = language?.trim().split(/[-_]/)[0]?.toLowerCase();
   return primary || undefined;
+}
+
+/**
+ * The request ends at the media audio timeout (the media job's per-attempt bound) or when the
+ * caller's signal aborts, whichever comes first.
+ */
+function requestSignal(callerSignal: AbortSignal | undefined): AbortSignal {
+  const timeout = AbortSignal.timeout(getMediaTimeouts().audioTimeoutMs);
+  return callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
+}
+
+/** The caller's prompt, then the context and glossary hints, each bounded. Unchanged without hints. */
+function composePrompt(options: SttOptions | undefined): string | undefined {
+  const parts: string[] = [];
+  const prompt = options?.prompt?.trim();
+  if (prompt) parts.push(prompt);
+  const context = options?.context?.trim();
+  if (context) parts.push(`Context: ${context.slice(0, MAX_CONTEXT_CHARS)}`);
+  const terms = (options?.glossary ?? []).map((term) => term.trim()).filter(Boolean);
+  if (terms.length > 0) parts.push(`Glossary: ${terms.join(', ').slice(0, MAX_GLOSSARY_CHARS)}`);
+  return parts.length > 0 ? parts.join('\n\n').slice(0, MAX_PROMPT_CHARS) : undefined;
 }

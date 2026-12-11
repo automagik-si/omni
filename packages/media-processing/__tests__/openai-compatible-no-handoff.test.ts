@@ -230,3 +230,74 @@ describe('audio: OpenAI-compatible lane in use', () => {
     expect(vendorHits).toEqual(['openai-rest']);
   });
 });
+
+/**
+ * Replace every transcription lane with a recorder so the order is visible and nothing leaves the
+ * host (the Groq SDK does not go through the patched fetch). Every lane fails, so all run.
+ */
+function recordAttemptOrder(processor: AudioProcessor): string[] {
+  const order: string[] = [];
+  const lanes = {
+    transcribeWithOpenAiCompatible: 'openai-compatible',
+    transcribeWithOpenAiTranscriptions: 'openai-transcriptions',
+    transcribeWithOpenAiAudioChat: 'openai-chat',
+    transcribeWithGemini: 'gemini',
+    transcribeWithGroq: 'groq',
+  } as const;
+  const target = processor as unknown as Record<string, unknown>;
+  for (const [method, lane] of Object.entries(lanes)) {
+    target[method] = async () => {
+      order.push(lane);
+      return {
+        success: false,
+        provider: lane,
+        model: 'stub',
+        errorMessage: `${lane} stub failed`,
+        processingTimeMs: 0,
+      };
+    };
+  }
+  return order;
+}
+
+describe('audio: configured provider name', () => {
+  it('fails the job naming an unrecognised provider value and tries no lane', async () => {
+    recordVendorFetches();
+    const processor = new AudioProcessor({ ...vendorKeys, audioProvider: 'groqq', defaultLanguage: 'en' });
+    const order = recordAttemptOrder(processor);
+
+    const result = await processor.process(audioPath, 'audio/mpeg', { durationSeconds: 3 });
+
+    expect(result.success).toBe(false);
+    expect(result.errorMessage).toContain('"groqq"');
+    expect(order).toEqual([]);
+    expect(vendorHits).toEqual([]);
+  });
+
+  it('keeps Groq then OpenAI when groq is configured', async () => {
+    const processor = new AudioProcessor({ ...vendorKeys, audioProvider: 'groq', defaultLanguage: 'en' });
+    const order = recordAttemptOrder(processor);
+
+    await processor.process(audioPath, 'audio/mpeg', { durationSeconds: 3 });
+
+    expect(order).toEqual(['groq', 'openai-transcriptions']);
+  });
+
+  it('keeps the default OpenAI order when nothing is configured', async () => {
+    const processor = new AudioProcessor({ ...vendorKeys, defaultLanguage: 'en' });
+    const order = recordAttemptOrder(processor);
+
+    await processor.process(audioPath, 'audio/mpeg', { durationSeconds: 3 });
+
+    expect(order).toEqual(['openai-transcriptions', 'openai-chat', 'gemini', 'groq']);
+  });
+
+  it('treats a blank provider value as nothing configured', async () => {
+    const processor = new AudioProcessor({ ...vendorKeys, audioProvider: '  ', defaultLanguage: 'en' });
+    const order = recordAttemptOrder(processor);
+
+    await processor.process(audioPath, 'audio/mpeg', { durationSeconds: 3 });
+
+    expect(order).toEqual(['openai-transcriptions', 'openai-chat', 'gemini', 'groq']);
+  });
+});

@@ -93,3 +93,47 @@ describe('ProviderRegistry.resolve', () => {
     expect(await registry.resolve('stt', 'openai')).toBe(first);
   });
 });
+
+/** A reader that honours the env fallback name the way SettingsService.getString does. */
+function settingsWithEnv(values: Record<string, string>, env: Record<string, string>) {
+  const calls: Array<{ key: string; envFallback?: string }> = [];
+  const reader: ProviderSettingsReader = {
+    getString: async (key: string, envFallback?: string) => {
+      calls.push({ key, envFallback });
+      return values[key] ?? (envFallback ? env[envFallback] : undefined);
+    },
+  };
+  return { reader, calls };
+}
+
+describe('ProviderRegistry.resolve env fallback (#1935)', () => {
+  it('reads STT_PROVIDER when stt.provider is not set, as the media processor does', async () => {
+    const { reader } = settingsWithEnv({}, { STT_PROVIDER: 'groq' });
+    const { registry, second } = registryWith(reader);
+    expect(await registry.resolve('stt')).toBe(second);
+  });
+
+  it('lets the stored stt.provider win over STT_PROVIDER', async () => {
+    const { reader } = settingsWithEnv({ 'stt.provider': 'openai' }, { STT_PROVIDER: 'groq' });
+    const { registry, first } = registryWith(reader);
+    expect(await registry.resolve('stt')).toBe(first);
+  });
+
+  it('refuses an STT_PROVIDER value that is not registered', async () => {
+    const { reader } = settingsWithEnv({}, { STT_PROVIDER: 'nonexistent' });
+    const { registry } = registryWith(reader);
+    const error = await rejection(registry.resolve('stt'));
+    expect(error).toBeInstanceOf(OmniError);
+    expect((error as OmniError).message).toContain('"nonexistent"');
+  });
+
+  it('passes no env name for capabilities without one and no default value', async () => {
+    const { reader, calls } = settingsWithEnv({}, { STT_PROVIDER: 'groq' });
+    const registry = new ProviderRegistry();
+    registry.setSettings(reader);
+    const tts = { name: 'first-tts', synthesize: mock(async () => ({})) };
+    registry.register('tts', tts.name, tts as never);
+    expect(await registry.resolve('tts')).toBe(tts as never);
+    expect(calls).toEqual([{ key: 'tts.provider', envFallback: undefined }]);
+  });
+});

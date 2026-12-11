@@ -5,7 +5,8 @@
  * and is registered here. Verb commands resolve the active provider through
  * the registry, which checks:
  *   1. Explicit `--provider <name>` flag from the caller
- *   2. Config default from settings (e.g. `tts.provider = "gemini"`)
+ *   2. Config default from settings (e.g. `tts.provider = "gemini"`), then its env fallback
+ *      (`STT_PROVIDER` for stt, as the media processor reads it)
  *   3. First registered provider for the capability, only when nothing is named
  *
  * A name from 1 or 2 that is not registered is refused, never swapped for another provider.
@@ -46,6 +47,14 @@ export class ProviderRegistry {
   };
 
   /**
+   * Env fallback per capability, read when the setting is unset. Only names the media processor
+   * already reads; the route and the media job must pick the same provider (#1935).
+   */
+  private static readonly ENV_FALLBACK: Partial<Record<ProviderCapability, string>> = {
+    stt: 'STT_PROVIDER',
+  };
+
+  /**
    * Inject settings reader for config-based default resolution.
    * Called once during API startup after services are created.
    */
@@ -78,7 +87,7 @@ export class ProviderRegistry {
    *
    * Resolution order:
    *   1. Explicit `name` argument (e.g. `--provider gemini`)
-   *   2. Config default from settings DB (`tts.provider = "gemini"`)
+   *   2. Config default from settings DB (`tts.provider = "gemini"`), then its env fallback
    *   3. First registered provider (insertion order), only when nothing is named
    *
    * Throws if no provider is registered for the capability, and an OmniError
@@ -99,7 +108,8 @@ export class ProviderRegistry {
     //    another vendor (#1915).
     if (this.settings) {
       const configKey = ProviderRegistry.CONFIG_KEY[capability];
-      const configDefault = (await this.settings.getString(configKey))?.trim();
+      const envFallback = ProviderRegistry.ENV_FALLBACK[capability];
+      const configDefault = (await this.settings.getString(configKey, envFallback))?.trim();
       if (configDefault) {
         return this.requireRegistered(capability, map, configDefault, configKey);
       }
