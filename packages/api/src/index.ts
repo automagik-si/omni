@@ -112,6 +112,12 @@ let globalEventBus: EventBus | null = null;
 let globalChannelRegistry: ChannelRegistry | null = null;
 let globalInstanceMonitor: InstanceMonitor | null = null;
 let globalDispatcherCleanup: (() => Promise<void>) | null = null;
+/**
+ * The agent dispatcher lease's own connection. The lease (3.5 s, renewed every
+ * second) must not queue behind a saturated application pool: a renewal that
+ * waits past the lease lets another process take over.
+ */
+let globalDispatcherLeaseDb: ReturnType<typeof createDbHandle> | null = null;
 let globalTurnMonitor: TurnMonitor | null = null;
 
 /**
@@ -513,9 +519,11 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
 
     shutdownLog.info('Shutting down gracefully');
 
-    // Room for the subscription grace (8 s), the agent turns still running, the
-    // steps around them and the Sentry flush (5 s). Keep it a few seconds under
-    // the hosting platform's draining window (OMNI_SHUTDOWN_TIMEOUT_MS).
+    // Room for the subscription grace (8 s), the agent turns that cannot be
+    // handed to the next process (streamed replies; journaled turns are handed
+    // over within seconds and give the dispatcher lease up early), the steps
+    // around them and the Sentry flush (5 s). Keep it a few seconds under the
+    // hosting platform's draining window (OMNI_SHUTDOWN_TIMEOUT_MS).
     const forceExitTimer = setTimeout(() => {
       shutdownLog.warn('Force exiting (timeout)');
       process.exit(1);
@@ -581,6 +589,7 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
       // does not own its lifecycle and must not stop it on shutdown
       // (other consumers — genie, dev tools — share the same socket).
       shutdownLog.info('Closing database connections');
+      await globalDispatcherLeaseDb?.close();
       await closeDb();
 
       // Flush pending Sentry events before exit
@@ -634,7 +643,9 @@ async function setupEventBusServices(
     // Durable turns: inbound batches survive a crash or a deploy, and only the
     // lease holder dispatches (the old and the new process of a deploy never
     // answer one chat at the same time).
-    globalDispatcherCleanup = await setupAgentResponder(eventBus, services, db, { durableTurns: {} });
+    globalDispatcherCleanup = await setupAgentResponder(eventBus, services, db, {
+      durableTurns: { leaseDb: globalDispatcherLeaseDb?.db },
+    });
   } catch (error) {
     log.error('Failed to set up agent dispatcher', { error: String(error) });
   }
@@ -885,6 +896,7 @@ async function main() {
   }
   const db = createDb({ url: databaseUrl });
   globalDbRef = db;
+  globalDispatcherLeaseDb = createDbHandle({ url: databaseUrl, maxConnections: 1 });
 
   // Register early shutdown handler so SIGINT/SIGTERM during startup still cleans up
   const earlyShutdown = async () => {

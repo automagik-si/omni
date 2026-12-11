@@ -140,6 +140,8 @@ export class MessageDebouncer {
    * messages pending dispatches them right away.
    */
   private draining = false;
+  /** Set by {@link handOver}: nothing is buffered or dispatched any more. */
+  private handedOver = false;
   /** Timestamp of the first buffered message per chat — anchors the maxWaitMs cap. */
   private firstBufferedAt: Map<string, number> = new Map();
   /**
@@ -164,6 +166,8 @@ export class MessageDebouncer {
   }
 
   buffer(instanceId: string, chatId: string, message: BufferedMessage, config: DebounceConfig): void {
+    // Handed over: the message is in the journal, and the next leader replays it.
+    if (this.handedOver) return;
     const chatKey = getMessageDebounceKey(instanceId, chatId, message.payload.rawPayload);
     const current = this.buffers.get(chatKey);
     if (current?.length && !sameBatch(current, message)) {
@@ -437,6 +441,21 @@ export class MessageDebouncer {
     this.timers.clear();
     this.firstBufferedAt.clear();
     this.draining = final;
+  }
+
+  /**
+   * Durable turns at shutdown: drop what is buffered without dispatching it
+   * (each batch is an open journal row the next leader replays) and buffer
+   * nothing more. Returns the turns still running.
+   */
+  handOver(): Promise<void>[] {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    this.buffers.clear();
+    this.queued.clear();
+    this.firstBufferedAt.clear();
+    this.handedOver = true;
+    return [...this.running.values()];
   }
 
   clear(): void {
