@@ -16409,7 +16409,7 @@ function foundRow(omni3, { mac = false, linked = false } = {}) {
 var UNAVAILABLE_REASONS = Object.freeze({
   "too-old": "This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.",
   off: "Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.",
-  unclaimed: 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.'
+  unclaimed: 'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.'
 });
 function unavailableWords(reply) {
   console.warn("Omni cannot approve this app:", reply);
@@ -16514,6 +16514,11 @@ function ConnectOmni({ onPaired, embedded = false } = {}) {
     return () => window.removeEventListener(PAIRING_EVENT, onPairing);
   }, []);
   const pairingRow = (0, import_react13.useRef)(REMOTE);
+  const startPairing = (row, details) => {
+    pairingRow.current = row;
+    setFound((list) => list?.map((omni3) => omni3.id === row && omni3.pairing === "unclaimed" ? { ...omni3, pairing: "available", canPair: true } : omni3) ?? list);
+    setPairing(details);
+  };
   const finish = async (row, origin, version = null) => {
     setPairing(null);
     setTerminal(null);
@@ -16559,8 +16564,7 @@ function ConnectOmni({ onPaired, embedded = false } = {}) {
         if (row === REMOTE) setRemoteKey({ url: reply.url, reason: reply.reason, version: reply.version ?? null });
         setProblem(unavailableWords(reply));
       } else if (reply.pairing) {
-        pairingRow.current = row;
-        setPairing(reply.pairing);
+        startPairing(row, reply.pairing);
       } else if (reply.message) {
         console.warn("Omni connect action did not complete:", reply.message);
         setProblem(t("Could not connect to Omni. Try again."));
@@ -16595,9 +16599,8 @@ function ConnectOmni({ onPaired, embedded = false } = {}) {
       setTerminal(null);
       setProblem(unavailableWords(reply.result));
     } else if (reply.result.pairing) {
-      pairingRow.current = terminal?.row ?? REMOTE;
       setTerminal(null);
-      setPairing(reply.result.pairing);
+      startPairing(terminal?.row ?? REMOTE, reply.result.pairing);
     }
   };
   const cancelPairing = async () => {
@@ -20488,7 +20491,7 @@ var STRINGS = {
   "Use it": "使用它",
   "Sign-in from devices is off on this Omni.": "这个 Omni 已关闭设备登录。",
   "No owner yet": "还没有所有者",
-  'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.': '这个 Omni 还没有所有者。请在运行 Omni 的电脑上运行 "omni claim"，然后重试。',
+  'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.': '这个 Omni 还没有所有者。请在运行它的电脑上运行 "omni claim"（如果你的 Omni CLI 使用的是另一个 Omni，请加上 --server <name>），然后重试。',
   "That is not a link your Omni sends. It looks like https://your-omni/api/login/app?grant=…": "这不是你的 Omni 发送的链接。它看起来像 https://your-omni/api/login/app?grant=…",
   "Run Omni on this computer": "在这台电脑上运行 Omni",
   "Update it from a terminal:": "在终端里更新它：",

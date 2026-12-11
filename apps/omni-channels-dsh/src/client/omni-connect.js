@@ -118,7 +118,7 @@ export function foundRow(omni, { mac = false, linked = false } = {}) {
 const UNAVAILABLE_REASONS = Object.freeze({
   'too-old': 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.',
   off: 'Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.',
-  unclaimed: 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.',
+  unclaimed: 'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.',
 })
 export function unavailableWords(reply) {
   console.warn('Omni cannot approve this app:', reply)
@@ -234,6 +234,13 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
 
   // The row a pairing started from, so its success shows there.
   const pairingRow = useRef(REMOTE)
+  // A sign-in starts only on an Omni with an owner, so a found one seen unclaimed was claimed
+  // meanwhile: its row stops saying so, even if this sign-in is cancelled.
+  const startPairing = (row, details) => {
+    pairingRow.current = row
+    setFound(list => list?.map(omni => (omni.id === row && omni.pairing === 'unclaimed' ? { ...omni, pairing: 'available', canPair: true } : omni)) ?? list)
+    setPairing(details)
+  }
   const finish = async (row, origin, version = null) => {
     setPairing(null)
     setTerminal(null)
@@ -282,8 +289,7 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
         if (row === REMOTE) setRemoteKey({ url: reply.url, reason: reply.reason, version: reply.version ?? null })
         setProblem(unavailableWords(reply))
       } else if (reply.pairing) {
-        pairingRow.current = row
-        setPairing(reply.pairing)
+        startPairing(row, reply.pairing)
       } else if (reply.message) {
         console.warn('Omni connect action did not complete:', reply.message)
         setProblem(t('Could not connect to Omni. Try again.'))
@@ -324,9 +330,8 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
       setTerminal(null)
       setProblem(unavailableWords(reply.result))
     } else if (reply.result.pairing) {
-      pairingRow.current = terminal?.row ?? REMOTE
       setTerminal(null)
-      setPairing(reply.result.pairing)
+      startPairing(terminal?.row ?? REMOTE, reply.result.pairing)
     }
   }
 

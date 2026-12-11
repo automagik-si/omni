@@ -83,7 +83,7 @@ test('a typed address that cannot approve this app says why and what to do inste
   assert.equal(ui.unavailableWords({ status: 'unavailable', reason: 'too-old', version: '2.261006.2' }), 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.')
   assert.equal(ui.unavailableWords({ status: 'unavailable', reason: 'too-old', version: null }), 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.')
   assert.equal(ui.unavailableWords({ status: 'unavailable', reason: 'off' }), 'Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.')
-  assert.equal(ui.unavailableWords({ status: 'unavailable', reason: 'unclaimed' }), 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.')
+  assert.equal(ui.unavailableWords({ status: 'unavailable', reason: 'unclaimed' }), 'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.')
   assert.equal(ui.noticeWords('broad-key'), 'This key can do everything on your Omni; consider giving this device its own key.')
   assert.equal(ui.noticeWords(undefined), null)
 })

@@ -97,7 +97,7 @@ test('the reinstall card shows the install command from discovery verbatim', asy
 
 test('an Omni with no owner yet says to claim it, not that it is ready, and Connect says so again', async () => {
   const found = { id: '0123456789abcdef', url: 'http://localhost:8882', source: 'running', local: true, reachable: true, hasKey: false, pairing: 'unclaimed' }
-  const claim = 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.'
+  const claim = 'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.'
   answer = async endpoint => endpoint === 'omni-discover' ? { omnis: [found], sandbox: { atLogin: false } }
     : endpoint === 'omni-discover-use' ? { status: 'unavailable', reason: 'unclaimed', url: found.url, origin: 'localhost:8882', message: 'REMOTE' }
       : defaults(endpoint)
@@ -113,6 +113,23 @@ test('an Omni with no owner yet says to claim it, not that it is ready, and Conn
     assert.equal(shown(view.draw()), 2)
     assert.equal(text(view.draw()).includes('REMOTE'), false)
   } finally { view.unmount() }
+})
+
+test('an Omni seen with no owner that starts a sign-in was claimed: its row stops saying so, even after Cancel', async () => {
+  const found = { id: '0123456789abcdef', url: 'http://localhost:8882', source: 'running', local: true, reachable: true, hasKey: false, pairing: 'unclaimed' }
+  const pairing = { origin: 'localhost:8882', code: 'K7Q4-X9ZP', approveUrl: 'http://localhost:8882/login/device?user_code=K7Q4X9ZP', waLink: null, expiresAt: new Date(Date.now() + 600_000).toISOString(), pollIntervalMs: 2000 }
+  answer = async endpoint => endpoint === 'omni-discover' ? { omnis: [found], sandbox: { atLogin: false } }
+    : endpoint === 'omni-discover-use' ? { status: 'pairing', pairing }
+      : defaults(endpoint)
+  const view = connect()
+  try {
+    assert.ok(text(await draw(view)).includes('No owner yet'))
+    await click(view, 'Connect')
+    await click(view, 'Cancel')
+    const tree = await draw(view)
+    assert.equal(text(tree).includes('No owner yet'), false)
+    assert.ok(text(tree).includes('Ready'))
+  } finally { view.unmount(); timers.clear() }
 })
 
 const failOn = (endpoint, raw) => { answer = async name => { if (name === endpoint) throw new Error(raw); return defaults(name) } }
@@ -293,7 +310,7 @@ test('connect error privacy: known unavailable reasons use fixed en/zh copy, wit
   for (const [reason, expected] of [
     ['too-old', 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.'],
     ['off', 'Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.'],
-    ['unclaimed', 'This Omni has no owner yet. Run "omni claim" on the computer where Omni runs, then try again.'],
+    ['unclaimed', 'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.'],
   ]) for (const raw of probes) {
     warnings.length = 0
     const message = ui.unavailableWords({ reason, message: raw, version: raw })
