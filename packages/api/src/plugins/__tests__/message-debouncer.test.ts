@@ -167,6 +167,33 @@ describe('MessageDebouncer', () => {
       debouncer.clear();
       expect(debouncer.hasPending('inst-1', 'chat-1')).toBe(false);
     });
+
+    it('a handover dispatches nothing buffered, buffers nothing more and returns the running turns', async () => {
+      const batches: string[][] = [];
+      let finishRunning = () => {};
+      debouncer = new MessageDebouncer(async (_key, messages) => {
+        batches.push(messages.map((message) => message.payload.content.text ?? ''));
+        await new Promise<void>((resolve) => {
+          finishRunning = resolve;
+        });
+      });
+      debouncer.buffer('inst-1', 'chat-1', journaled('running', 'row-a'), disabledConfig);
+      await advance(0);
+      debouncer.buffer('inst-1', 'chat-1', journaled('waits', 'row-b'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-2', journaled('buffered', 'row-c'), fixedConfig);
+
+      const running = debouncer.handOver();
+      expect(running).toHaveLength(1);
+      debouncer.buffer('inst-1', 'chat-3', journaled('late', 'row-d'), disabledConfig);
+      expect(debouncer.hasPending('inst-1', 'chat-2')).toBe(false);
+      expect(debouncer.hasPending('inst-1', 'chat-3')).toBe(false);
+
+      finishRunning();
+      await Promise.all(running);
+      await advance(1_000);
+      // Only the turn already running ran: the rest stays in the journal for the next leader.
+      expect(batches).toEqual([['running']]);
+    });
   });
 
   describe('fixed mode — in-flight hold-back', () => {
