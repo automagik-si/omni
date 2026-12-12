@@ -7,117 +7,96 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0 License" /></a>
   <img src="https://img.shields.io/badge/runtime-Bun-f9f1e1?style=flat-square&logo=bun" alt="Bun" />
-  <img src="https://img.shields.io/badge/version-2.260908.13-8b5cf6?style=flat-square" alt="v2.260908.13" />
-  <img src="https://img.shields.io/badge/channels-11-25D366?style=flat-square" alt="11 channels" />
+  <img src="https://img.shields.io/badge/version-2.261211.2-8b5cf6?style=flat-square" alt="v2.261211.2" />
   <img src="https://img.shields.io/badge/event%20bus-NATS%20JetStream-27AAE1?style=flat-square" alt="NATS JetStream" />
+  <img src="https://img.shields.io/badge/journal-PostgreSQL-336791?style=flat-square" alt="PostgreSQL" />
 </p>
 
-<p align="center"><strong>Universal event-driven omnichannel messaging platform</strong></p>
-<p align="center">One API to send, receive, route, and automate messages across WhatsApp, Discord, Slack, Telegram, and more.<br/>CLI-first. Event-driven. Built for AI agents.</p>
+<p align="center"><strong>One API, every channel.</strong></p>
+<p align="center">Event-driven omnichannel messaging for WhatsApp, Discord, Slack, Telegram, and more — backed by NATS JetStream and PostgreSQL.<br/>Apache-2.0 open source, part of <a href="https://automagik.si">Automagik</a>.</p>
 
 <p align="center">
   <a href="#install">Install</a> •
   <a href="#quick-start">Quick Start</a> •
+  <a href="#channels">Channels</a> •
   <a href="#ai-agents">AI Agents</a> •
   <a href="#cli-reference">CLI</a> •
   <a href="#rest-api">API</a> •
   <a href="#sdks">SDKs</a> •
-  <a href="#development">Development</a>
+  <a href="#part-of-automagik">Automagik</a>
 </p>
 
 ---
 
-Think of Omni as a deep-sea octopus. Each **channel** is a tentacle reaching into a different messaging ecosystem. **Events** are nerve impulses flowing through NATS JetStream. The **core** is the brain: identity resolution, event routing, and a unified API that lets you treat every channel as one system.
+Omni connects messaging channels into one event-driven system. Every incoming or outgoing action is recorded in a PostgreSQL journal and published over NATS JetStream, giving your agents and apps one API, one identity graph, and durable event replay across channels.
 
 ## Why Omni?
 
 | | |
 |---|---|
-| 🔌 **One API, every channel** | Send WhatsApp, Discord, Slack, Telegram, and other channel messages with one interface |
-| ⚡ **Event-driven** | Every action produces an event. Subscribe, replay, automate |
-| 🧬 **Identity graph** | Resolve the same person across channels and instances |
-| 🤖 **AI-native** | Provider bindings, response gates, session strategies, automations, and agent dispatch |
-| 🔧 **Plugin architecture** | Build channels and integrations with the Channel SDK |
-| 📦 **SDKs** | TypeScript SDK, plus generated Python/Go clients for API consumers |
+| **One API, every channel** | Send, receive, and automate across WhatsApp, Discord, Slack, Telegram, and more through one CLI, REST API, and SDK |
+| **Event-driven backbone** | Every state change lands in a total-ordered PostgreSQL journal and streams over NATS JetStream |
+| **Cross-channel identity** | Resolve the same person across channels and instances |
+| **Built for AI agents** | Provider bindings, response gates, debouncing, access rules, agent manifests, and event triggers |
+| **Extensible** | Add custom channels with `@omni/channel-sdk` or consume via TypeScript, Go, and Python SDKs |
 
 ## Channels
 
-| Channel | Status | Highlights |
-|---------|--------|------------|
-| **WhatsApp** (Baileys) | ✅ Stable | QR/phone pairing, media, reactions, groups, contacts, presence |
-| **WhatsApp Cloud API** (Meta) | ✅ Available | Embedded Signup OAuth, templates HSM, webhook (HMAC-SHA256), media, location, reactions |
-| **Discord** | ✅ Stable | Bots, embeds, polls, buttons, threads, slash commands, voice channels |
-| **Slack** | ✅ Available | Socket Mode or HTTP, bot & user (xoxp) token modes, threads, scheduled messages, permalinks, pins, message search |
-| **Telegram** | ✅ Available | Bot API, inline keyboards, groups, channels, threads, polls |
-| **A2A** | ✅ Available | Agent-to-agent channel integrations |
-| **Gupshup** | ✅ Available | Custom Integration webhook support |
-| **H3rmes** (Mutant) | ✅ Available | Brazilian WhatsApp gateway — JWT auth, media, templates, interactive, Pix-ready webhook shapes |
-| **ASC Brazil** | ✅ Available | Brazilian WhatsApp BSP — Cloud API mirror, Meta-format webhooks, typing indicator, templates, interactive |
-| **ASC Flow** | ✅ Available | Brazilian BSP via the ASC platform Flow — REST callbacks, URA buttons/lists, Genesys handoff |
-| **Twilio WhatsApp** | ✅ Available | Twilio sender, webhook, and signature validation support |
+| Channel | Type ID | Highlights |
+|---------|---------|------------|
+| **WhatsApp** (Baileys) | `whatsapp-baileys` | QR/phone pairing, media, reactions, groups, contacts, presence |
+| **WhatsApp Cloud API** (Meta) | `whatsapp-business` | Embedded Signup OAuth, HSM templates, webhooks (HMAC-SHA256), media, location, reactions |
+| **Discord** | `discord` | Bots, embeds, polls, buttons, threads, slash commands, voice channels |
+| **Slack** | `slack` | Socket Mode or HTTP, bot & user (`xoxp`) tokens, threads, scheduled messages, pins, search |
+| **Telegram** | `telegram` | Bot API, inline keyboards, groups, channels, threads, polls |
+| **A2A** | `a2a` | Agent-to-agent channel integrations |
+| **Gupshup** | `gupshup` | Custom Integration webhook support |
+| **H3rmes** (Mutant) | `hermes` | Brazilian WhatsApp gateway — JWT auth, media, templates, interactive, Pix-ready webhooks |
+| **ASC Brazil** | `asc` | Brazilian WhatsApp BSP — Cloud API mirror, Meta-format webhooks, typing indicator, templates |
+| **ASC Flow** | `asc-flow` | Brazilian BSP via ASC Flow — REST callbacks, URA buttons/lists, Genesys handoff |
+| **Twilio WhatsApp** | `twilio-whatsapp` | Twilio sender, webhook, and signature validation |
+| **Zenvia** | `zenvia` | Zenvia WhatsApp API v2 outbound and per-instance webhook inbound |
+| **Webchat** *(prototype)* | `webchat` | Browser widget over HTTP POST (in) + SSE (out), plus voice echo test over WebSocket |
 
-Also in the box: **Harness** (`--channel harness`), an E2E agent-testing channel that captures outgoing messages verbatim so you can drive and assert on agent conversations from tests, and an internal channel used for agent-to-agent routing.
+Also included: **Harness** (`--channel harness`), an E2E agent-testing channel that captures outgoing messages verbatim for test assertions, and **Internal** (`internal`), an internal channel for in-process agent-to-agent routing.
 
 ## Install
 
-### Install script (recommended)
-
 ```bash
+# Full install (CLI + server wizard)
 curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash
-# CLI only, without the server wizard:
+
+# CLI only (skip local server setup)
 curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
-# dev builds (the variable goes on bash, not on curl):
+
+# Full server non-interactive
+curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
+
+# Dev builds (put OMNI_CHANNEL=next on bash, not on curl)
 curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | OMNI_CHANNEL=next bash
 ```
 
-Omni installs from its own GitHub releases, not from the npm registry. The script reads the
-signed release lane ([`omni-lane/README.md`](omni-lane/README.md)), downloads the release's
-package (`automagik-omni-<version>.tgz`), checks its sha256 (and its cosign signature when
-cosign is available), and installs it with `bun add -g <file>`. No npm token or `.npmrc` is
-needed. `omni update` updates the same way.
+Omni installs from signed [GitHub Releases](https://github.com/automagik-si/omni/releases) (`automagik-omni-<version>.tgz`, verified with SHA-256 and cosign when available) rather than npm. `omni update` updates the same way.
 
-> **Migrating from `@omni/cli`?** Run `bun remove -g @omni/cli` first.
+<details>
+<summary>Release details, manual source setup, and migrating from @omni/cli</summary>
 
-### From a release file
-
-Every release on [GitHub Releases](https://github.com/automagik-si/omni/releases) carries
-`automagik-omni-<version>.tgz` (with `.sha256`, a cosign `.bundle` and build provenance) and
-compiled binaries per platform:
+- **Migrating from `@omni/cli`:** Run `bun remove -g @omni/cli` first.
+- **Release lane:** The installer reads the signed release lane ([`omni-lane/README.md`](omni-lane/README.md)) and installs globally with `bun add -g <file>` (Bun 1.4.4; set `OMNI_ALLOW_BUN_DOWNGRADE=1` on `bash` to allow replacing a newer Bun).
+- **From a downloaded tarball:**
 
 ```bash
 bun add -g ./automagik-omni-<version>.tgz
 omni install              # bootstrap the local server/runtime with PM2
 ```
 
-The npm package `@automagik/omni` is no longer published. The installers fall back to it only
-when the release lane cannot be read, or names no release on the channel yet. The script runs on
-Bun 1.4.4: it installs it when Bun is missing, and refuses to replace a newer Bun unless you set
-`OMNI_ALLOW_BUN_DOWNGRADE=1` on `bash`. The script is served from `dev`, Omni's default branch;
-the channel, not the branch, picks the release.
-
-### Full server
+- **Connect CLI to a remote server:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
-```
-
-Supported script modes: **CLI only** (`--cli`) and **Full server** (`--server`).
-
-<details>
-<summary>Non-interactive & manual install</summary>
-
-```bash
-# CLI only
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --cli
-
-# Full server
-curl -fsSL https://raw.githubusercontent.com/automagik-si/omni/dev/install.sh | bash -s -- --server
-
-# Connect the CLI to a remote server after install
 omni auth login --api-url https://your-omni-server.example.com --api-key <your-api-key>
 ```
 
-**Manual:**
+- **Manual from source:**
 
 ```bash
 git clone https://github.com/automagik-si/omni.git && cd omni
@@ -131,10 +110,10 @@ API runs at `http://localhost:8882` · Swagger docs at `/api/v2/docs` · API key
 ## Quick Start
 
 ```bash
-# Authenticate
+# Authenticate (API key is printed in the startup banner)
 omni auth login --api-key <your-api-key>
 
-# WhatsApp — scan QR
+# WhatsApp (Baileys) — scan QR (use whatsapp-business for Meta Cloud API)
 omni instances create --name "my-whatsapp" --channel whatsapp-baileys
 omni instances qr <id> --watch
 
@@ -146,8 +125,8 @@ omni instances connect <id>
 omni instances create --name "my-telegram" --channel telegram --telegram-token <telegram-bot-token>
 omni instances connect <id>
 
-# Send messages
-omni send --to "+15555550100" --text "Hello from the deep 🐙"
+# Send a message (--instance is required unless defaultInstance is configured)
+omni send --instance <id> --to "+15555550100" --text "Hello from Omni"
 
 # Browse conversations
 omni chats list --unread --sort unread
@@ -155,7 +134,7 @@ omni chats list --unread --sort unread
 
 ## AI Agents
 
-Connect an agent provider and your instances can respond to messages, react to events, and route conversations across channels.
+Bind an agent provider to an instance so incoming messages flow through NATS to your agent and back through Omni's response gates:
 
 ```text
 Message received → NATS event → Agent Dispatcher → Provider → Response gate → Channel reply
@@ -191,7 +170,7 @@ Provider schemas: `agno` · `webhook` · `ag-ui` · `claude-code` · `a2a` · `n
 # Auto-reply
 omni automations create --name "welcome" \
   --trigger "message.received" \
-  --action send_message --action-config '{"text":"Got it! 🐙"}'
+  --action send_message --action-config '{"text":"Got it!"}'
 
 # Webhook on connection
 omni automations create --name "notify" \
@@ -209,25 +188,23 @@ omni automations create --name "priority-route" \
 
 ## Event Backbone
 
-Every state change lands in a total-ordered PostgreSQL journal and is published over NATS. The journal is the source of truth — you can filter it, trace it, wait on it, and consume it durably:
+Every state change lands in a total-ordered PostgreSQL journal and is published over NATS JetStream. Filter it, trace causation chains, wait on matching events, or consume durably:
 
 ```bash
 omni events list --type "message.*" --since 2h        # trailing-* glob type filters
-omni events types --since 7d                          # what's flowing: volume, schema status, subscribers
-omni events stream --pretty --exclude "custom.chat.*" # live tail, one line per event, minus the noise
-omni events trace <event-id>                          # causation chain, rendered as a tree
-omni events wait --type "custom.github.*" --timeout 60  # block until a matching event arrives
+omni events types --since 7d                          # volume, schema status, subscribers
+omni events stream --pretty --exclude "custom.chat.*" # live tail
+omni events trace <event-id>                          # causation chain as a tree
+omni events wait --type "custom.github.*" --timeout 60  # block until matching event
 
 # Durable named consumers — resumable cursors over the journal
 omni events consumers create deploy-watcher --type "custom.github.*"
 omni events follow --consumer deploy-watcher          # at-least-once, acks as it goes
 ```
 
-**Webhook sources** turn external systems into event emitters with configuration only — no code: raw-body signature verification (HMAC-SHA256/SHA1 or token match), per-source idempotency key templates, event-type mapping to `custom.<source>.<event>`, optional strict schema validation, and heartbeat-based connector liveness (`system.connector.stalled` / `recovered`). Working recipes: [GitHub](docs/runbooks/github-webhook-source.md) and [ClickUp](docs/runbooks/clickup-webhook-source.md).
-
-**Event schemas** are registered once (`omni events schema register`) and enforced at webhook ingress and automation `emit_event` — invalid payloads dead-letter instead of entering the journal.
-
-**Agent manifests** declare what each agent consumes and publishes (`omni agents manifest apply`, `omni agents graph`): the `publishes` list is enforced at emission time, and `accepts` compiles into managed routing automations. Automations can also buffer their emitted events and flush them in order only when the whole run succeeds (`--transactional-emissions`).
+- **Webhook sources** turn external systems into event emitters without code (HMAC-SHA256/SHA1 or token verification, idempotency templates, strict schema validation, connector heartbeat liveness). Recipes: [GitHub](docs/runbooks/github-webhook-source.md) · [ClickUp](docs/runbooks/clickup-webhook-source.md).
+- **Event schemas** (`omni events schema register`) validate webhook ingress and automation `emit_event` payloads; invalid payloads dead-letter instead of entering the journal.
+- **Agent manifests** (`omni agents manifest apply`, `omni agents graph`) enforce `publishes` at emission time, compile `accepts` into routing automations, and support `--transactional-emissions`.
 
 Deep dives: [event system](docs/architecture/event-system.md) · [durable consumers](docs/runbooks/durable-consumers.md) · [agent publish governance](docs/runbooks/agent-publish-governance.md)
 
@@ -235,14 +212,14 @@ Deep dives: [event system](docs/architecture/event-system.md) · [durable consum
 
 ```text
 ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐
-│  WhatsApp   │  │   Discord   │  │    Slack    │  │  Telegram   │  Tentacles
+│  WhatsApp   │  │   Discord   │  │    Slack    │  │  Telegram   │  Channels
 └──────┬──────┘  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘
        └────────────────┴────────────────┴────────────────┘
                          ┌─────────▼─────────┐
-                         │   NATS JetStream  │             Nerve system
+                         │   NATS JetStream  │             Event bus
                          └─────────┬─────────┘
                          ┌─────────▼─────────┐
-                         │     Omni Core     │             Brain
+                         │     Omni Core     │             PostgreSQL journal + routing
                          └─────────┬─────────┘
               ┌────────────────────┼────────────────────┐
         ┌─────▼─────┐        ┌─────▼─────┐        ┌─────▼─────┐
@@ -251,33 +228,35 @@ Deep dives: [event system](docs/architecture/event-system.md) · [durable consum
 ```
 
 <details>
-<summary>Project structure</summary>
+<summary>Monorepo structure (packages/*)</summary>
 
 ```text
 packages/
-├── core/                    # Events, identity, schemas
-├── db/                      # Drizzle ORM + PostgreSQL
-├── api/                     # Hono + REST + OpenAPI
-├── channel-sdk/             # Plugin SDK
-├── channel-whatsapp/        # WhatsApp Baileys
+├── core/                      # Events, identity, schemas
+├── db/                        # Drizzle ORM + PostgreSQL
+├── api/                       # Hono + REST + OpenAPI
+├── cli/                       # `omni` command
+├── channel-sdk/               # Plugin SDK
+├── channel-whatsapp/          # WhatsApp Baileys
 ├── channel-whatsapp-business/ # WhatsApp Cloud API (Meta)
-├── channel-discord/         # Discord
-├── channel-slack/           # Slack
-├── channel-telegram/        # Telegram
-├── channel-gupshup/         # Gupshup
-├── channel-hermes/          # H3rmes (Brazilian WhatsApp gateway)
-├── channel-twilio-whatsapp/ # Twilio WhatsApp
-├── channel-a2a/             # A2A channel
-├── channel-asc/             # ASC Brazil (ASCWhats GW, Cloud API mirror)
-├── channel-asc-flow/        # ASC platform Flow (Brazilian BSP)
-├── channel-harness/         # E2E agent-testing channel
-├── channel-internal/        # In-process agent-to-agent routing
-├── cli/                     # `omni` command
-├── media-processing/        # Media sync and extraction
-├── voice-client/            # Voice transport/codec library (Discord voice)
-├── sdk/                     # TypeScript SDK
-├── sdk-go/                  # Go SDK
-└── sdk-python/              # Python SDK
+├── channel-discord/           # Discord
+├── channel-slack/             # Slack
+├── channel-telegram/          # Telegram
+├── channel-gupshup/           # Gupshup
+├── channel-hermes/            # H3rmes (Brazilian WhatsApp gateway)
+├── channel-twilio-whatsapp/   # Twilio WhatsApp
+├── channel-zenvia/            # Zenvia WhatsApp
+├── channel-a2a/               # A2A channel
+├── channel-asc/               # ASC Brazil
+├── channel-asc-flow/          # ASC Flow
+├── channel-webchat/           # Browser Webchat prototype (HTTP + SSE)
+├── channel-harness/           # E2E agent-testing channel
+├── channel-internal/          # In-process agent-to-agent routing
+├── media-processing/          # Media sync and extraction
+├── voice-client/              # Voice transport/codec library
+├── sdk/                       # TypeScript SDK
+├── sdk-go/                    # Go SDK
+└── sdk-python/                # Python SDK
 ```
 
 </details>
@@ -287,39 +266,27 @@ packages/
 <details>
 <summary><strong>Core commands</strong> — send, chats, messages, instances, persons</summary>
 
-#### `send` — Send messages
-
 ```bash
-omni send --to "+15555550100" --text "Hello!"
-omni send --to "+15555550100" --media ./photo.jpg --caption "Check this out"
-omni send --to "+15555550100" --reaction "👍" --message <message-id>
-omni send --to "+15555550100" --sticker ./sticker.webp
-omni send --to "+15555550100" --contact --name "Example User" --phone "+15555550101"
-omni send --to "+15555550100" --location --lat 37.7749 --lng -122.4194 --address "San Francisco"
-omni send --to "discord-channel-id" --poll "Favorite color?" --options "Red,Blue,Green"
-omni send --to "discord-channel-id" --embed --title "Alert" --description "Server rebooting" --color "#ff0000"
-omni send --to "+15555550100" --presence typing
-```
+# Send messages (--instance can be omitted only when defaultInstance is configured)
+omni send --instance <id> --to "+15555550100" --text "Hello!"
+omni send --instance <id> --to "+15555550100" --media ./photo.jpg --caption "Check this out"
+omni send --instance <id> --to "+15555550100" --reaction "👍" --message <message-id>
+omni send --instance <id> --to "+15555550100" --sticker ./sticker.webp
+omni send --instance <id> --to "+15555550100" --contact --name "Example User" --phone "+15555550101"
+omni send --instance <id> --to "+15555550100" --location --lat 37.7749 --lng -122.4194 --address "San Francisco"
+omni send --instance <id> --to "discord-channel-id" --poll "Favorite color?" --options "Red,Blue,Green"
+omni send --instance <id> --to "discord-channel-id" --embed --title "Alert" --description "Server rebooting" --color "#ff0000"
+omni send --instance <id> --to "+15555550100" --presence typing
 
-#### `chats` — Manage conversations
-
-```bash
+# Conversations & search
 omni chats list --unread --sort unread
 omni chats messages <chat-id> --limit 20 --rich
 omni chats archive <chat-id>
 omni chats participants <chat-id> --add "+15555550100"
-```
-
-#### `messages` — Search and manage
-
-```bash
 omni messages search "meeting tomorrow" --instance <id> --limit 10
 omni messages read --chat <chat-id> --instance <id>
-```
 
-#### `instances` — Channel connections
-
-```bash
+# Instances (run `omni instances --help` for channel-specific commands)
 omni instances list
 omni instances create --name "work-whatsapp" --channel whatsapp-baileys
 omni instances qr <id> --watch
@@ -328,13 +295,8 @@ omni instances connect <id>
 omni instances sync <id> --type all --depth 30
 omni instances contacts <id> --limit 50
 omni instances groups <id>
-```
 
-Run `omni instances --help` for the full channel-specific command list.
-
-#### `persons` — Contact directory
-
-```bash
+# Contact directory
 omni persons search "Example User"
 omni persons get <id>
 omni persons presence <id>
@@ -345,113 +307,79 @@ omni persons presence <id>
 <details>
 <summary><strong>Management</strong> — keys, providers, automations, access, webhooks, schedule, tenants</summary>
 
-#### `keys` — API key management
-
 ```bash
+# API keys (scopes use namespace:action, e.g. messages:*, instances:read, *)
 omni keys create --name "agent-key" --scopes "messages:*,instances:read"
 omni keys list --status active
 omni keys revoke <id> --reason "Compromised"
-```
 
-#### `providers` — AI/agent providers
-
-```bash
+# Agent providers (schemas: agno | webhook | ag-ui | claude-code | a2a | nats-genie)
 omni providers create --name "webhook-agent" --schema webhook --base-url "https://agent.example.com" --api-key <provider-api-key>
 omni providers list
 omni providers test <id>
-```
 
-Schemas: `agno` · `webhook` · `ag-ui` · `claude-code` · `a2a` · `nats-genie`
-
-#### `automations` — Event-driven workflows
-
-```bash
-omni automations create --name "Auto-reply" --trigger "message.received" \
-  --action send_message --action-config '{"text":"Got it!"}'
+# Automations (actions: webhook | send_message | emit_event | log | call_agent)
+omni automations create --name "Auto-reply" --trigger "message.received" --action send_message --action-config '{"text":"Got it!"}'
 omni automations list --enabled
-omni automations test <id> --event <event-id>   # dry-run against a real journaled event: condition verdicts, no side effects
-```
+omni automations test <id> --event <event-id>
 
-Actions: `webhook` · `send_message` · `emit_event` · `log` · `call_agent`
-
-#### `access` — Access control
-
-```bash
+# Access control (modes: disabled | blocklist | allowlist)
 omni access create --type deny --instance <id> --phone "+15555550100" --action block
 omni access list --instance <id>
 omni access check --instance <id> --user "+15555550100"
-```
 
-Modes: `disabled` · `blocklist` · `allowlist`
-
-#### `webhooks` — External event sources
-
-```bash
+# Webhook sources (POST /api/v2/webhooks/ingress/:source)
 omni webhooks create --name "github-events" \
   --signature-algorithm hmac-sha256 --signature-header "X-Hub-Signature-256" --signature-prefix "sha256=" \
   --signature-secret-env GITHUB_WEBHOOK_SECRET \
   --event-type-mapping '{"source":"header","header":"X-GitHub-Event"}' \
   --idempotency-key-template "github:{headers.x-github-delivery}"
-omni webhooks heartbeat github-events            # connector liveness check-in
+omni webhooks heartbeat github-events
 omni webhooks trigger --type "custom.event" --payload '{"key":"value"}'
-```
 
-Sources receive on the public `POST /api/v2/webhooks/ingress/:source` endpoint (signature required). See the [GitHub](docs/runbooks/github-webhook-source.md) and [ClickUp](docs/runbooks/clickup-webhook-source.md) recipes.
-
-#### `schedule` — Scheduled messages
-
-```bash
-omni schedule send <instance> <chat-id> "Stand-up in 10" --at 2h   # ISO timestamp or 30m/2h/3d
+# Scheduled messages (native on Slack text-only; local sweeper elsewhere)
+omni schedule send <instance> <chat-id> "Stand-up in 10" --at 2h
 omni schedule list <instance>
 omni schedule cancel <id>
-```
 
-Delivery is native where the channel supports it (Slack, text-only); everywhere else a local sweeper sends at the scheduled time.
-
-#### `tenants` — Platform tenant control plane
-
-```bash
+# Platform multitenancy (requires OMNI_MULTITENANCY_ENABLED=true and PLATFORM credential)
 omni tenants create --slug acme --name "Acme" --max-key-ttl 7776000 --max-key-rate 100 --max-key-budget 1000 --reason "onboarding"
 omni tenants keys issue-root <tenant-id> --principal <uuid> --membership <uuid> --role tenant-owner \
   --name root --scopes "tenant:*" --expires 2026-12-01 --rate-limit 100 --budget 1000 --reason "bootstrap"
 omni multitenancy status
 ```
 
-Requires a PLATFORM-class credential and `OMNI_MULTITENANCY_ENABLED=true`; every command takes an audited `--reason`. Omni runs single-tenant by default — see [platform credential bootstrap](docs/deployment/platform-credential-bootstrap.md).
+Omni runs single-tenant by default — see [platform credential bootstrap](docs/deployment/platform-credential-bootstrap.md).
 
 </details>
 
 <details>
-<summary><strong>System</strong> — update, status, doctor, auth, config, events, logs</summary>
+<summary><strong>System & diagnostics</strong> — update, status, doctor, auth, config, events, logs</summary>
 
 ```bash
 omni update -y                                  # update CLI; restart only services that were already online
-omni update -y --no-restart                     # update CLI only; skip restarts and API-port health check
+omni update -y --no-restart                     # update CLI only; skip restarts and health check
 omni status                                     # verify runtime health
 omni doctor                                     # diagnose embedded runtime issues
-omni doctor --fix                               # repair safe runtime drift in-place
+omni doctor --fix                               # repair safe runtime drift in-place (never deletes DB data)
 omni auth login --api-key <your-api-key>        # authenticate
 omni config set defaultInstance <id>            # CLI settings
 omni events list --type "message.*" --since 2h  # event history (trailing-* globs)
 omni events types                               # observed event types: volume, schema, subscribers
-omni events stream --pretty                     # live tail, one colored line per event
+omni events stream --pretty                     # live tail
 omni events trace <event-id>                    # causation chain
-omni events wait --type "custom.x.*" --timeout 60  # block until a matching event
-omni events schema register <type> --file s.json   # register a payload schema
-omni events schema validate <type> --file p.json   # dry-run a payload, no event emitted
-omni events consumers create <name> --type "custom.x.*"  # durable cursor
-omni events follow --consumer <name>            # durable tail
-omni events replay --start --since 2024-01-01   # replay events
+omni events wait --type "custom.x.*" --timeout 60
+omni events schema register <type> --file s.json
+omni events schema validate <type> --file p.json
+omni events consumers create <name> --type "custom.x.*"
+omni events follow --consumer <name>
+omni events replay --start --since 2024-01-01
 omni journey show <correlation-id>              # per-message latency timeline
 omni batch create --instance <id> --type targeted_chat_sync --chat <chat-id>
 omni resync --instance <id>                     # history backfill
-omni logs list --level error --limit 50         # server logs
-omni dead-letters list --limit 20               # failed events
+omni logs list --level error --limit 50
+omni dead-letters list --limit 20
 ```
-
-`omni update` can exit non-zero after install only when restart runs (services were already online): in that path it checks API health on the configured API port and fails on restart or health-check errors.
-
-`omni doctor --fix` never deletes database data. It repairs safe runtime drift such as PM2 state, stored env, and CLI config; destructive cleanup remains manual.
 
 </details>
 
@@ -464,11 +392,9 @@ omni dead-letters list --limit 20               # failed events
 | **OpenAPI** | `/api/v2/openapi.json` |
 | **Auth** | `x-api-key` header |
 
-Main API groups include: `/auth`, `/instances`, `/messages`, `/chats`, `/events` (plus `/events/schemas`, `/events/consumers`, and per-event `/trace`), `/persons`, `/access`, `/settings`, `/providers`, `/automations`, `/webhooks`, `/scheduled-messages`, `/keys`, `/logs`, `/batch-jobs`, `/dead-letters`, `/media`, `/metrics`, `/event-ops`, `/payloads`, `/agents`, `/agent-state`, `/agent-tasks`, `/conversations`, `/context`, `/turns`, `/trust`, `/voice`, `/follow-up`, `/handoffs`, `/journeys`, `/instances/:id/whatsapp-templates`, and `/platform` (multitenancy control plane, flag-gated).
+Main API groups: `/auth`, `/instances`, `/messages`, `/chats`, `/events` (plus `/events/schemas`, `/events/consumers`, and `/trace`), `/persons`, `/access`, `/settings`, `/providers`, `/automations`, `/webhooks`, `/scheduled-messages`, `/keys`, `/logs`, `/batch-jobs`, `/dead-letters`, `/media`, `/metrics`, `/event-ops`, `/payloads`, `/agents`, `/agent-state`, `/agent-tasks`, `/conversations`, `/context`, `/turns`, `/trust`, `/voice`, `/follow-up`, `/handoffs`, `/journeys`, `/instances/:id/whatsapp-templates`, and `/platform` (flag-gated multitenancy).
 
 ## SDKs
-
-### TypeScript
 
 ```typescript
 import { createOmniClient } from '@omni/sdk';
@@ -485,94 +411,11 @@ await omni.messages.send({
 });
 ```
 
-### Python and Go
-
-Generated Python and Go clients live in `packages/sdk-python` and `packages/sdk-go`. They are useful for API consumers, but the TypeScript SDK is the primary maintained SDK for this release.
-
-Regenerate SDKs after API changes:
-
-```bash
-make sdk-generate
-```
-
-## Desktop app
-
-Omni's UI is the [Automagik desktop app](https://github.com/automagik-si/automagik/tree/dev/apps/desktop) (`omni desktop` opens it with Omni preloaded): it runs Omni on your machine or connects to a remote one. The API serves no web pages of its own.
+- **TypeScript (`@omni/sdk`)** is the primary maintained SDK.
+- **Go and Python** generated clients live in `packages/sdk-go` and `packages/sdk-python`. Regenerate after API changes with `make sdk-generate`.
 
 <details>
-<summary>🔐 API Keys & Security</summary>
-
-API key is generated on first boot and shown once in the startup banner.
-
-```bash
-omni keys create --name "admin" --scopes "*"
-omni keys create --name "reader" --scopes "messages:read,chats:read"
-omni keys create --name "channel-only" --scopes "messages:*" --instances "uuid1,uuid2"
-```
-
-Scopes use the `namespace:action` pattern: `messages:*`, `instances:read`, `*` for full access.
-
-Namespaces include: `messages`, `chats`, `instances`, `persons`, `events`, `access`, `settings`, `providers`, `automations`, `webhooks`, `keys`, `logs`, and `batch`.
-
-</details>
-
-<details>
-<summary>⚙️ Configuration & environment</summary>
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `API_PORT` | `8882` | API server port |
-| `DATABASE_URL` | `postgresql://...localhost:8432/omni` | PostgreSQL |
-| `NATS_URL` | `nats://localhost:4222` | Where clients connect to NATS |
-| `NATS_HOST` | `127.0.0.1` | Address the source-checkout PM2 NATS listens on (installer: `omni config set server.natsHost`) |
-| `OMNI_API_KEY` | *(auto)* | Override primary key |
-
-Set `*_MANAGED=false` for external services. Full list: `.env.example`.
-
-Managed NATS listens on loopback only once `omni-nats` is (re)created by `omni start`, `omni install` or a later `omni update` (`omni restart` keeps the previous arguments and warns when they differ). After upgrading an existing install, run `omni stop && omni start` once. Set `NATS_HOST` / `server.natsHost` to `0.0.0.0` only when other hosts must connect, and protect it (NATS auth/TLS or a private network). Apply with `omni stop && omni start`. See [docs/guides/install.md](docs/guides/install.md#nats-bind-address).
-
-| Service | PM2 Name (installer / source checkout) | Port |
-|---------|----------------------------------------|------|
-| API | `omni-api` / `omni-v2-api` | 8882 |
-| NATS | `omni-nats` / `omni-v2-nats` | 4222 |
-| PostgreSQL | `autopg-server` (canonical pgserve, managed by `omni install`) | 8432 |
-
-</details>
-
-## Development
-
-```bash
-make dev           # Start all services + API
-make test          # Run test suite
-make typecheck     # TypeScript checks
-make lint          # Biome lint
-make sdk-generate  # Regenerate SDKs from OpenAPI
-```
-
-<details>
-<summary>Configuration and environment</summary>
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `API_PORT` | `8882` | API server port |
-| `DATABASE_URL` | `postgresql://user:password@localhost:8432/omni` | PostgreSQL connection |
-| `NATS_URL` | `nats://localhost:4222` | Where clients connect to NATS |
-| `NATS_HOST` | `127.0.0.1` | Address the source-checkout PM2 NATS listens on (installer: `omni config set server.natsHost`) |
-| `OMNI_API_KEY` | auto-generated | Override primary API key |
-
-Set `*_MANAGED=false` for external services. Full list in `.env.example`.
-
-Managed NATS listens on loopback only once `omni-nats` is (re)created by `omni start`, `omni install` or a later `omni update` (`omni restart` keeps the previous arguments and warns when they differ). After upgrading an existing install, run `omni stop && omni start` once. Set `NATS_HOST` / `server.natsHost` to `0.0.0.0` only when other hosts must connect, and protect it (NATS auth/TLS or a private network). Apply with `omni stop && omni start`. See [docs/guides/install.md](docs/guides/install.md#nats-bind-address).
-
-| Service | PM2 Name (installer / source checkout) | Port |
-|---------|----------------------------------------|------|
-| API | `omni-api` / `omni-v2-api` | 8882 |
-| NATS | `omni-nats` / `omni-v2-nats` | 4222 |
-| PostgreSQL | `autopg-server` (canonical pgserve, managed by `omni install`) | 8432 |
-
-</details>
-
-## Channel SDK
+<summary>Channel SDK — build custom channel plugins</summary>
 
 ```typescript
 import { BaseChannelPlugin } from '@omni/channel-sdk';
@@ -590,21 +433,64 @@ export class MyPlugin extends BaseChannelPlugin {
 }
 ```
 
-## Tech Stack
+</details>
 
-| | |
+## Desktop app
+
+Omni's UI is the [Automagik desktop app](https://github.com/automagik-si/automagik/tree/dev/apps/desktop) (`omni desktop` opens it with Omni preloaded): it runs Omni on your machine or connects to a remote server. The API serves no web pages of its own.
+
+## Configuration & Development
+
+```bash
+make dev           # Start all services + API
+make test          # Run test suite
+make typecheck     # TypeScript checks
+make lint          # Biome lint
+make sdk-generate  # Regenerate SDKs from OpenAPI
+```
+
+<details>
+<summary>Environment variables, managed NATS bind address, and PM2 services</summary>
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `API_PORT` | `8882` | API server port |
+| `DATABASE_URL` | `postgresql://...localhost:8432/omni` | PostgreSQL connection |
+| `NATS_URL` | `nats://localhost:4222` | Where clients connect to NATS |
+| `NATS_HOST` | `127.0.0.1` | Address managed NATS listens on (installer: `omni config set server.natsHost`) |
+| `OMNI_API_KEY` | *(auto-generated)* | Override primary API key |
+
+Set `*_MANAGED=false` for external services. Full list in `.env.example`.
+
+Managed NATS listens on loopback (`127.0.0.1`) by default. Set `NATS_HOST` / `server.natsHost` to `0.0.0.0` only when other hosts must connect (protect with NATS auth/TLS or a private network), and apply with **`omni stop && omni start`** — `omni restart` reuses the previous arguments. See [docs/guides/install.md](docs/guides/install.md#nats-bind-address).
+
+| Service | PM2 Name (installer / source checkout) | Port |
+|---------|----------------------------------------|------|
+| API | `omni-api` / `omni-v2-api` | 8882 |
+| NATS | `omni-nats` / `omni-v2-nats` | 4222 |
+| PostgreSQL | `autopg-server` (pgserve, managed by `omni install`) | 8432 |
+
+</details>
+
+**Tech stack:** [Bun](https://bun.sh) · [Hono](https://hono.dev) (REST + OpenAPI) · PostgreSQL + [Drizzle](https://orm.drizzle.team) · [NATS JetStream](https://nats.io) · [Zod](https://zod.dev) · [Turborepo](https://turbo.build) · [Biome](https://biomejs.dev)
+
+## Part of Automagik
+
+Omni is Apache-2.0 open source and part of [Automagik](https://automagik.si) — open building blocks that put your own agents to work. Use Omni on its own, or connect it with the rest of the family:
+
+| Project | How it pairs with Omni |
 |---|---|
-| Runtime | [Bun](https://bun.sh) |
-| HTTP | [Hono](https://hono.dev) |
-| API | Hono REST + OpenAPI |
-| DB | PostgreSQL + [Drizzle](https://orm.drizzle.team) |
-| Events | [NATS JetStream](https://nats.io) |
-| Validation | [Zod](https://zod.dev) |
-| Monorepo | [Turborepo](https://turbo.build) |
-| Linter | [Biome](https://biomejs.dev) |
+| **[Automagik](https://github.com/automagik-si/automagik)** | Desktop & mobile app and persistent Bot team — `omni desktop` opens the Desktop UI preloaded with Omni |
+| **[Arca](https://github.com/automagik-si/arca)** | Self-host Omni, PostgreSQL, NATS, and Cloudflare tunnels on your own Linux machines from a passkey-approved template |
+| **[Genie](https://github.com/automagik-si/genie)** | Structured `/wish` engineering loop to turn chat requests into reviewed code branches and pull requests |
+| **[Arca OS](https://github.com/automagik-si/arca-os)** | Immutable bare-metal host OS dedicated to running Arca compute nodes |
+| **[Workit](https://github.com/automagik-si/workit)** | Google Workspace CLI (`wk`) and hosted Streamable HTTP MCP server (`https://workit.automagik.si/mcp`) |
+| **[Alex](https://github.com/automagik-si/alex)** | Agent harness and runtime for reproducible local and hosted execution |
+| **[Alexandria](https://github.com/automagik-si/alexandria)** | Open benchmarks and recipes ([live benchmarks](https://automagik.si/alexandria/benchmarks/)) |
+| **[automagik.si](https://automagik.si)** | Downloads, documentation, and invite-only early access waitlist for Automagik Cloud (not open for public signup yet) |
 
 ---
 
 <p align="center">
-  <a href="LICENSE">Apache-2.0</a> — do whatever you want, just don't blame the octopus. 🐙
+  <a href="LICENSE">Apache-2.0</a> — part of <a href="https://automagik.si">Automagik</a>.
 </p>
