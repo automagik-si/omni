@@ -28,7 +28,8 @@ describe('login pages', () => {
     expect(html).toContain('<a class="btn primary" id="openApp">Open in Automagik</a>');
     const script = scriptOf(html);
     expect(script).toContain("claimLink = (await claim('POST', '/token')).appLink || null;");
-    expect(script).toContain("if (claimLink) { $('openApp').href = claimLink; $('openHere').hidden = false; }");
+    expect(script).toContain("$('openApp').href = claimLink;");
+    expect(script).toContain("$('openHere').hidden = false;");
   });
 });
 
@@ -118,6 +119,34 @@ describe('the DSH fallback beside "Open in Automagik"', () => {
     expect(els.openFallback?.hidden).toBe(false);
     expect(els.openAddress?.textContent).toBe('https://omni.example.com');
     expect(els.copyAddress?.hidden).toBe(false);
+  });
+
+  test('on Windows the claim step shows the public address from the late app link', () => {
+    const elements = new Map<string, { textContent: string }>();
+    const document = {
+      getElementById(id: string) {
+        if (!elements.has(id)) elements.set(id, { textContent: '' });
+        return elements.get(id);
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    new Function(
+      'document',
+      'location',
+      'navigator',
+      'matchMedia',
+      'link',
+      `${scriptOf(claimPage())}
+claimLink = link; finish(false);`,
+    )(
+      document,
+      { href: 'http://localhost:8882/api/login/claim', host: 'localhost:8882', search: '' },
+      { userAgent: 'Windows NT 10.0' },
+      () => ({ matches: true }),
+      'omni://connect?url=https%3A%2F%2Fpublic.example.com&grant=example',
+    );
+    expect(elements.get('openAddress')?.textContent).toBe('https://public.example.com');
   });
 
   test('elsewhere it waits, and shows only when a click leaves the page in front', () => {

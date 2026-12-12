@@ -138,14 +138,17 @@ async function addPasskey() {
   const cred = await navigator.credentials.create({ publicKey: creationOptions(options) });
   await call('POST', '/api/auth/passkey/verify-registration', { response: credentialJSON(cred), name: navigator.platform || 'This device' });
 }
+function setOpenAddress() {
+  let url = ''; try { url = new URL($('openApp').href).searchParams.get('url') || ''; } catch {}
+  $('openAddress').textContent = url || omniBase();
+}
 // "Open in Automagik" is an omni:// link. Where nothing handles omni:// (Windows, which has no
 // Automagik build yet, or a computer without the app) the click does nothing at all. So the
 // DSH way in shows up front on Windows, and elsewhere once a click leaves the page in front.
 function openFallback() {
   const a = $('openApp'), box = $('openFallback'); if (!a || !box) return;
   const reveal = () => {
-    let url = ''; try { url = new URL(a.href).searchParams.get('url') || ''; } catch {}
-    $('openAddress').textContent = url || omniBase();
+    setOpenAddress();
     $('copyAddress').hidden = !navigator.clipboard; box.hidden = false;
   };
   $('copyAddress').onclick = () => navigator.clipboard.writeText($('openAddress').textContent).then(() => say('Copied. Paste it in DSH, under Channels → Connect your Omni.'), (e) => say(e.message, true));
@@ -217,7 +220,7 @@ let claimedByToken = false;
 // The one-time link the claim hands back: Automagik, connected to this Omni, with no other sign-in.
 let claimLink = null;
 function finish(viaPhone) {
-  if (claimLink) { $('openApp').href = claimLink; $('openHere').hidden = false; }
+  if (claimLink) { $('openApp').href = claimLink; setOpenAddress(); $('openHere').hidden = false; }
   say(''); show('done'); rail(1); glitch();
   speak("I'm yours! Now open me on your computer and give me a brain.");
   if (!viaPhone) $('doneLede').textContent = 'Approve new devices with omni approve on the server, or link WhatsApp later from this same link to approve them from your phone.';
