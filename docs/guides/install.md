@@ -2,6 +2,9 @@
 
 > This document is optimized for LLM agents. Every step is a command. Every command has an expected output. If a step fails, the error section tells you what went wrong.
 
+**Requires: Linux or macOS, x64 or arm64, internet access.** Native Windows is not supported: `omni install` and
+`omni start` stop there with an error. On Windows, run every step below inside WSL; see [Running on WSL](#running-on-wsl).
+
 ## Prerequisites
 
 | Dependency | Check | Install |
@@ -325,7 +328,49 @@ curl -fsSL https://bun.sh/install | bash -s bun-v1.4.4 \
 
 The install script runs `omni install --non-interactive` itself.
 
-Requires: Linux or macOS, x64 or arm64, internet access.
+## Running on WSL
+
+On Windows, install and run Omni inside a WSL 2 distro (for example Ubuntu from `wsl --install`), with the Linux
+steps above, from a WSL shell. Two WSL behaviours stop the server; neither is an Omni setting.
+
+**The server does not come back after `wsl --terminate` or a Windows restart.** The default PM2 mode writes no service
+unit, so nothing starts the processes again. Bring them back with:
+
+```bash
+omni start
+```
+
+`omni install` does not save PM2's process list, so `pm2 resurrect` only works after you ran `pm2 save` yourself while
+Omni was running.
+
+To start them with the distro, first save the process list while Omni is running:
+
+```bash
+pm2 save
+```
+
+Then enable systemd in WSL (`/etc/wsl.conf`: `[boot]` then `systemd=true`, followed by `wsl --shutdown` from Windows),
+start Omni again with `omni start`, and register PM2 as a service:
+
+```bash
+pm2 startup     # prints a sudo command; run it
+pm2 save
+```
+
+`pm2 startup` writes a system unit, which needs no login session. If you run Omni from `systemctl --user` units
+instead, also run `sudo loginctl enable-linger $USER` so they keep running after the shell closes.
+
+**WSL stops an idle distro.** When no `wsl.exe` process is open, Windows stops the distro after about a minute, even
+with the systemd unit above enabled, and the server stops with it. Workaround (outside Omni, until WSL offers a
+setting for it): keep one `wsl.exe` process open, for example with a Windows Task Scheduler task, triggered at logon,
+that runs:
+
+```
+wsl.exe -d <distro> --exec sleep infinity
+```
+
+With that task and the PM2 service in place the server survives idling and a Windows restart. `wsl -l -v` shows whether
+the distro is `Running` or `Stopped`.
 
 ## Next Steps
 
