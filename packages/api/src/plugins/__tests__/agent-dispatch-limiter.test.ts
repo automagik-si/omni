@@ -218,3 +218,33 @@ describe('AgentDispatchLimiter', () => {
     await expect(sameChatPromise).resolves.toBe('same-chat');
   });
 });
+
+describe('AgentDispatchLimiter async context', () => {
+  it('a queued run keeps the async context of its caller, not of the run that frees its slot', async () => {
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    const store = new AsyncLocalStorage<string>();
+    const limiter = new AgentDispatchLimiter({
+      defaultConcurrency: 1,
+      maxQueueDepth: 10,
+      maxQueueWaitMs: 60_000,
+      perChatConcurrency: 1,
+    });
+    const first = deferred();
+    const seen: Array<string | undefined> = [];
+    const a = store.run('turn-a', () =>
+      limiter.run(CTX, async () => {
+        seen.push(store.getStore());
+        await first.promise;
+      }),
+    );
+    const b = store.run('turn-b', () =>
+      limiter.run({ ...CTX, chatId: 'chat-2' }, async () => {
+        seen.push(store.getStore());
+      }),
+    );
+    await flushStartedRuns();
+    first.resolve();
+    await Promise.all([a, b]);
+    expect(seen).toEqual(['turn-a', 'turn-b']);
+  });
+});

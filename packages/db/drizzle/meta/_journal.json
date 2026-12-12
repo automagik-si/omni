@@ -736,6 +736,13 @@
       "when": 1790200000000,
       "tag": "0104_install_pairing",
       "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1790300000000,
+      "tag": "0105_durable_agent_turns",
+      "breakpoints": true
     }
   ]
 }

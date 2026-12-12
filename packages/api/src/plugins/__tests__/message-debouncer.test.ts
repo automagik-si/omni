@@ -105,6 +105,97 @@ describe('MessageDebouncer', () => {
     expect(debouncer.hasPending('inst-1', 'chat-1', { threadId: '100.002' })).toBe(true);
   });
 
+  describe('durable turns — one journal row per batch', () => {
+    function journaled(text: string, journalId: string, recovered = false): BufferedMessage {
+      const message = makeMessage(text);
+      message.metadata.journalId = journalId;
+      if (recovered) message.metadata.recovered = true;
+      return message;
+    }
+
+    it('never mixes messages of two journal rows in one batch, and keeps their order', async () => {
+      const batches: string[][] = [];
+      debouncer = new MessageDebouncer(async (_key, messages) => {
+        batches.push(messages.map((message) => `${message.metadata.journalId}:${message.payload.content.text}`));
+      });
+      debouncer.buffer('inst-1', 'chat-1', journaled('a1', 'row-a'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-1', journaled('b1', 'row-b'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-1', journaled('a2', 'row-a'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-1', journaled('b2', 'row-b'), fixedConfig);
+      expect(debouncer.hasPending('inst-1', 'chat-1')).toBe(true);
+      await advance(100);
+      await advance(100);
+      await debouncer.flushAll();
+
+      expect(batches).toEqual([
+        ['row-a:a1', 'row-a:a2'],
+        ['row-b:b1', 'row-b:b2'],
+      ]);
+      expect(debouncer.hasPending('inst-1', 'chat-1')).toBe(false);
+    });
+
+    it('a recovered message dispatches without waiting for the debounce window', async () => {
+      const batches: string[][] = [];
+      debouncer = new MessageDebouncer(async (_key, messages) => {
+        batches.push(messages.map((message) => message.payload.content.text ?? ''));
+      });
+      debouncer.buffer('inst-1', 'chat-1', journaled('replayed', 'row-r', true), fixedConfig);
+      await settleFlush();
+      expect(batches).toEqual([['replayed']]);
+    });
+
+    it('a sealed row drops its buffered copies, and the next row of the chat takes the buffer', async () => {
+      const batches: string[][] = [];
+      debouncer = new MessageDebouncer(async (_key, messages) => {
+        batches.push(messages.map((message) => message.payload.content.text ?? ''));
+      });
+      debouncer.buffer('inst-1', 'chat-1', journaled('a1', 'row-a'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-1', journaled('b1', 'row-b'), fixedConfig);
+      expect(debouncer.holdsJournal('row-a')).toBe(true);
+      expect(debouncer.dropJournal('row-a')).toBe(1);
+      expect(debouncer.holdsJournal('row-a')).toBe(false);
+      expect(debouncer.holdsJournal('row-b')).toBe(true);
+      await advance(100);
+      await debouncer.flushAll();
+      expect(batches).toEqual([['b1']]);
+    });
+
+    it('clear drops queued batches too', () => {
+      debouncer = new MessageDebouncer(async () => {});
+      debouncer.buffer('inst-1', 'chat-1', journaled('a1', 'row-a'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-1', journaled('b1', 'row-b'), fixedConfig);
+      debouncer.clear();
+      expect(debouncer.hasPending('inst-1', 'chat-1')).toBe(false);
+    });
+
+    it('a handover dispatches nothing buffered, buffers nothing more and returns the running turns', async () => {
+      const batches: string[][] = [];
+      let finishRunning = () => {};
+      debouncer = new MessageDebouncer(async (_key, messages) => {
+        batches.push(messages.map((message) => message.payload.content.text ?? ''));
+        await new Promise<void>((resolve) => {
+          finishRunning = resolve;
+        });
+      });
+      debouncer.buffer('inst-1', 'chat-1', journaled('running', 'row-a'), disabledConfig);
+      await advance(0);
+      debouncer.buffer('inst-1', 'chat-1', journaled('waits', 'row-b'), fixedConfig);
+      debouncer.buffer('inst-1', 'chat-2', journaled('buffered', 'row-c'), fixedConfig);
+
+      const running = debouncer.handOver();
+      expect(running).toHaveLength(1);
+      debouncer.buffer('inst-1', 'chat-3', journaled('late', 'row-d'), disabledConfig);
+      expect(debouncer.hasPending('inst-1', 'chat-2')).toBe(false);
+      expect(debouncer.hasPending('inst-1', 'chat-3')).toBe(false);
+
+      finishRunning();
+      await Promise.all(running);
+      await advance(1_000);
+      // Only the turn already running ran: the rest stays in the journal for the next leader.
+      expect(batches).toEqual([['running']]);
+    });
+  });
+
   describe('fixed mode — in-flight hold-back', () => {
     it('messages arriving during in-flight processing are not lost', async () => {
       const flushCalls: { chatKey: string; messages: BufferedMessage[] }[] = [];

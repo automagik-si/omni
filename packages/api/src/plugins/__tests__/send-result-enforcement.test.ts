@@ -191,9 +191,10 @@ describe('omni-F1: SendResult.success enforcement across outbound callers', () =
       sendMessage: async () => ({ success: false, error: 'rejected', timestamp: 0 }),
     } as never);
 
-    await expect(
-      __test__.sendResponseParts('whatsapp-baileys' as never, 'inst-1', 'chat-1', ['hello'], NO_DELAY),
-    ).rejects.toThrow('rejected');
+    const send = __test__.sendResponseParts('whatsapp-baileys' as never, 'inst-1', 'chat-1', ['hello'], NO_DELAY);
+    await expect(send).rejects.toThrow('rejected');
+    // Outside a journaled batch the refusal keeps the upstream error type (no ChannelDeliveryError).
+    await expect(send).rejects.toBeInstanceOf(OutboundDeliveryError);
   });
 
   test('agent-dispatcher dispatchToAgent rejects without legacy fallback and skips T9 when primary plugin.sendMessage returns success:false', async () => {

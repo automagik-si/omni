@@ -4345,6 +4345,67 @@ export type ProcessedEvent = typeof processedEvents.$inferSelect;
 export type NewProcessedEvent = Omit<typeof processedEvents.$inferInsert, 'tenantId'>;
 
 // ============================================================================
+// AGENT TURN JOURNAL — recovery log of the agent dispatcher
+// ============================================================================
+
+/**
+ * One row per debounced batch of inbound messages for one chat (thread). The
+ * dispatcher writes the batch here before NATS acks the message, so a batch
+ * survives a crash, an OOM kill or a deploy that outlasts the shutdown grace.
+ * Only the dispatcher leader (see {@link dispatcherLeases}) reads and writes it,
+ * and the next leader replays every row that is not `done`.
+ *
+ * States: `open` (messages still joining), `sealed` (dispatched to the agent),
+ * `replied` (the final channel chunks are stored; delivery in progress), `done`.
+ * A `done` row keeps no message or reply content; it stays for a week as the
+ * outcome record and is then purged.
+ *
+ * No tenant_id: this is the dispatcher's own control-plane log. The trusted
+ * tenant of each message travels inside its stored metadata, exactly as it does
+ * on the NATS envelope, and every replayed DB call runs in that tenant's scope.
+ */
+export const agentTurnJournal = pgTable(
+  'agent_turn_journal',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    instanceId: text('instance_id').notNull(),
+    /** getMessageDebounceKey(instance, chat, thread): one open batch per key. */
+    chatKey: text('chat_key').notNull(),
+    state: varchar('state', { length: 16 }).notNull().default('open'),
+    /** Ordered serialized BufferedMessage entries; emptied when the row is done. */
+    messages: jsonb('messages').$type<unknown[]>().notNull().default([]),
+    /** The channel sends of the reply, exactly as delivered, with their envelope. */
+    delivery: jsonb('delivery').$type<Record<string, unknown>>(),
+    chunksSent: integer('chunks_sent').notNull().default(0),
+    attempts: integer('attempts').notNull().default(0),
+    outcome: varchar('outcome', { length: 100 }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    openChatUq: uniqueIndex('agent_turn_journal_open_chat_uq').on(table.chatKey).where(sql`${table.state} = 'open'`),
+    unfinishedIdx: index('agent_turn_journal_unfinished_idx').on(table.createdAt).where(sql`${table.state} <> 'done'`),
+    doneIdx: index('agent_turn_journal_done_idx').on(table.updatedAt).where(sql`${table.state} = 'done'`),
+    stateCheck: check('agent_turn_journal_state_check', sql`state IN ('open', 'sealed', 'replied', 'done')`),
+  }),
+);
+
+export type AgentTurnJournalRow = typeof agentTurnJournal.$inferSelect;
+
+/**
+ * Leader leases. The agent dispatcher runs in one process at a time: a process
+ * consumes inbound messages only while it holds the `agent-dispatcher` lease, so
+ * the old and the new process of a deploy never answer the same chat at once,
+ * and the journal has a single owner.
+ */
+export const dispatcherLeases = pgTable('dispatcher_leases', {
+  name: varchar('name', { length: 100 }).primaryKey(),
+  owner: varchar('owner', { length: 100 }).notNull(),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ============================================================================
 // GENIE HOSTS — per-host fingerprint trust (omni-host-fingerprint-trust wish, D5)
 // ============================================================================
 

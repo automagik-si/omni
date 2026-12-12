@@ -50,6 +50,13 @@ export interface DispatchMetadata {
   resolvedInstance?: unknown;
   /** Route ID that matched during early resolution (null = no route matched) */
   routeId?: string | null;
+  /**
+   * The agent turn journal row (batch) this message was admitted into. A batch
+   * in memory never mixes rows: a message of another row waits as the next batch.
+   */
+  journalId?: string;
+  /** Set on messages replayed from the journal by a new leader: dispatch at once, no debounce wait. */
+  recovered?: boolean;
 }
 
 export interface DebounceConfig {
@@ -106,8 +113,21 @@ export function getMessageDebounceKey(
   return typeof threadId === 'string' && threadId ? `${chatKey}:${JSON.stringify(threadId)}` : chatKey;
 }
 
+/** Two messages belong to one batch unless both carry different journal rows. */
+function sameBatch(batch: BufferedMessage[], message: BufferedMessage): boolean {
+  const a = batch[0]?.metadata.journalId;
+  const b = message.metadata.journalId;
+  return a === undefined || b === undefined || a === b;
+}
+
 export class MessageDebouncer {
   private buffers: Map<string, BufferedMessage[]> = new Map();
+  /**
+   * Further batches of a chat, oldest first, waiting for the current one. Only
+   * filled when messages of different journal rows meet in one chat (a replay
+   * of two unfinished rows, or a new row while an older one is still buffered).
+   */
+  private queued: Map<string, BufferedMessage[][]> = new Map();
   private timers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   /** Chats with a flush in flight, mapped to the traceId of the batch being run. */
   private inFlight: Map<string, string | undefined> = new Map();
@@ -120,6 +140,8 @@ export class MessageDebouncer {
    * messages pending dispatches them right away.
    */
   private draining = false;
+  /** Set by {@link handOver}: nothing is buffered or dispatched any more. */
+  private handedOver = false;
   /** Timestamp of the first buffered message per chat — anchors the maxWaitMs cap. */
   private firstBufferedAt: Map<string, number> = new Map();
   /**
@@ -144,8 +166,17 @@ export class MessageDebouncer {
   }
 
   buffer(instanceId: string, chatId: string, message: BufferedMessage, config: DebounceConfig): void {
+    // Handed over: the message is in the journal, and the next leader replays it.
+    if (this.handedOver) return;
     const chatKey = getMessageDebounceKey(instanceId, chatId, message.payload.rawPayload);
-    const buffer = this.buffers.get(chatKey) ?? [];
+    const current = this.buffers.get(chatKey);
+    if (current?.length && !sameBatch(current, message)) {
+      this.enqueueBatch(chatKey, message);
+      this.lastConfig.set(chatKey, config);
+      log.info('agent_dispatch_batch_queued', { instanceId, chatId, traceId: message.metadata.traceId });
+      return;
+    }
+    const buffer = current ?? [];
     buffer.push(message);
     this.buffers.set(chatKey, buffer);
 
@@ -174,11 +205,79 @@ export class MessageDebouncer {
       return;
     }
 
-    if (this.draining) {
+    if (this.draining || message.metadata.recovered) {
       void this.flush(chatKey);
       return;
     }
     this.restartTimer(chatKey, config);
+  }
+
+  /** Put a message of another journal row behind the chat's current batch. */
+  private enqueueBatch(chatKey: string, message: BufferedMessage): void {
+    const batches = this.queued.get(chatKey) ?? [];
+    const last = batches[batches.length - 1];
+    if (last?.length && sameBatch(last, message)) last.push(message);
+    else batches.push([message]);
+    this.queued.set(chatKey, batches);
+  }
+
+  /** Make the next queued batch of a chat its current buffer. */
+  private promoteQueued(chatKey: string): void {
+    if (this.buffers.get(chatKey)?.length) return;
+    const batches = this.queued.get(chatKey);
+    const next = batches?.shift();
+    if (!batches?.length) this.queued.delete(chatKey);
+    if (next?.length) {
+      this.buffers.set(chatKey, next);
+      this.firstBufferedAt.set(chatKey, this.now());
+    }
+  }
+
+  /**
+   * Remove the messages of one journal row from the buffers. Called when the
+   * row is sealed: its batch already holds every message appended to it, so a
+   * copy still buffered (an admission that answered after the seal read the
+   * row) must neither flush again nor count as newer input.
+   */
+  dropJournal(journalId: string): number {
+    let dropped = 0;
+    const keep = (messages: BufferedMessage[]): BufferedMessage[] => {
+      const kept = messages.filter((message) => message.metadata.journalId !== journalId);
+      dropped += messages.length - kept.length;
+      return kept;
+    };
+    for (const [chatKey, messages] of this.buffers) {
+      const kept = keep(messages);
+      if (kept.length > 0) this.buffers.set(chatKey, kept);
+      else {
+        this.buffers.delete(chatKey);
+        this.firstBufferedAt.delete(chatKey);
+        const timer = this.timers.get(chatKey);
+        if (timer) clearTimeout(timer);
+        this.timers.delete(chatKey);
+        this.promoteQueued(chatKey);
+        // A chat with no turn running gets its promoted batch on a timer; a
+        // running one picks it up when its flush ends.
+        const config = this.lastConfig.get(chatKey);
+        if (!this.inFlight.has(chatKey) && this.buffers.get(chatKey)?.length && config) {
+          this.restartTimer(chatKey, config);
+        }
+      }
+    }
+    for (const [chatKey, batches] of this.queued) {
+      const kept = batches.map(keep).filter((batch) => batch.length > 0);
+      if (kept.length > 0) this.queued.set(chatKey, kept);
+      else this.queued.delete(chatKey);
+    }
+    return dropped;
+  }
+
+  /** Whether any message of this journal row is still waiting in a buffer. */
+  holdsJournal(journalId: string): boolean {
+    const has = (messages: BufferedMessage[]) => messages.some((message) => message.metadata.journalId === journalId);
+    for (const messages of this.buffers.values()) if (has(messages)) return true;
+    for (const batches of this.queued.values()) if (batches.some(has)) return true;
+    return false;
   }
 
   /**
@@ -189,7 +288,8 @@ export class MessageDebouncer {
    * re-flush then answers everything with full context.
    */
   hasPending(instanceId: string, chatId: string, rawPayload?: Record<string, unknown>): boolean {
-    return (this.buffers.get(getMessageDebounceKey(instanceId, chatId, rawPayload))?.length ?? 0) > 0;
+    const chatKey = getMessageDebounceKey(instanceId, chatId, rawPayload);
+    return (this.buffers.get(chatKey)?.length ?? 0) > 0 || (this.queued.get(chatKey)?.length ?? 0) > 0;
   }
 
   onUserTyping(instanceId: string, chatId: string, config: DebounceConfig): void {
@@ -278,6 +378,7 @@ export class MessageDebouncer {
       this.inFlight.delete(chatKey);
       // Before any re-dispatch below, which registers its own running entry.
       this.running.delete(chatKey);
+      this.promoteQueued(chatKey);
 
       // Messages that arrived while we were processing. Re-arm the debounce
       // window instead of flushing right away: an immediate flush answers a
@@ -290,7 +391,7 @@ export class MessageDebouncer {
       // refuse to restart a live timer, and here there is no live timer at all
       // — the window must start fresh for this new batch.
       const pending = this.buffers.get(chatKey);
-      if (pending?.length && this.draining) {
+      if (pending?.length && (this.draining || pending.some((m) => m.metadata.recovered))) {
         // Shutdown: no timer will fire, and waiting for other chats' turns could
         // run past the force-exit. This chat drains on its own.
         void this.flush(chatKey);
@@ -342,9 +443,25 @@ export class MessageDebouncer {
     this.draining = final;
   }
 
+  /**
+   * Durable turns at shutdown: drop what is buffered without dispatching it
+   * (each batch is an open journal row the next leader replays) and buffer
+   * nothing more. Returns the turns still running.
+   */
+  handOver(): Promise<void>[] {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    this.buffers.clear();
+    this.queued.clear();
+    this.firstBufferedAt.clear();
+    this.handedOver = true;
+    return [...this.running.values()];
+  }
+
   clear(): void {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.buffers.clear();
+    this.queued.clear();
     this.timers.clear();
     this.firstBufferedAt.clear();
     this.inFlight.clear();
