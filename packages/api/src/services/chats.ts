@@ -21,7 +21,7 @@ import {
   omniGroups,
   unwrapDbError,
 } from '@omni/db';
-import { and, asc, desc, eq, gt, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
+import { type SQL, and, asc, desc, eq, gt, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { sanitizeText } from '../utils/utf8';
@@ -79,6 +79,8 @@ export type InstanceOwner = Pick<Instance, 'id' | 'profileName' | 'ownerIdentifi
  * scoped instances service) so this service opens no direct `instances` read.
  */
 export type InstanceOwnerLookup = (instanceIds: string[]) => Promise<InstanceOwner[]>;
+
+type DmNameRow = Pick<Chat, 'id' | 'instanceId' | 'chatType' | 'externalId' | 'name'>;
 
 export interface ChatWithParticipants extends ChatWithIsGroup<Chat> {
   participants: ChatParticipant[];
@@ -162,14 +164,50 @@ export class ChatService {
     return result ?? null;
   }
 
-  private buildListConditions(options: ListChatsOptions) {
+  private async buildListWhere(options: ListChatsOptions, instanceOwners?: InstanceOwnerLookup) {
     const conditions = this.buildCoreFilters(options);
     this.applyStateFilters(conditions, options);
-    return conditions;
+    if (!options.search) return and(...conditions);
+
+    const pattern = `%${options.search}%`;
+    return and(
+      ...conditions,
+      or(
+        ilike(chats.name, pattern),
+        ilike(chats.description, pattern),
+        ilike(chats.externalId, pattern),
+        ilike(chats.canonicalId, pattern),
+        await this.searchDmNames(conditions, pattern, instanceOwners),
+      ),
+    );
+  }
+
+  /**
+   * ILIKE narrows the candidates. Only the participant name selected by the
+   * normal read path counts, never a hidden owner or a stale alias. Resolve
+   * before LIMIT so unrelated recent chats cannot crowd a match off the page.
+   */
+  private async searchDmNames(conditions: SQL[], pattern: string, instanceOwners?: InstanceOwnerLookup) {
+    const candidates = await this.db
+      .select({
+        id: chats.id,
+        instanceId: chats.instanceId,
+        externalId: chats.externalId,
+        chatType: chats.chatType,
+        name: chats.name,
+        matched: chatParticipants.displayName,
+      })
+      .from(chats)
+      .innerJoin(chatParticipants, eq(chatParticipants.chatId, chats.id))
+      .where(and(...conditions, eq(chats.chatType, 'dm'), ilike(chatParticipants.displayName, pattern)));
+
+    await this.enrichDmNames(candidates, instanceOwners);
+    const ids = candidates.filter((c) => c.name === c.matched).map((c) => c.id);
+    return ids.length ? sql`${chats.id} = ANY(${sql.param(ids)}::uuid[])` : undefined;
   }
 
   private buildCoreFilters(options: ListChatsOptions) {
-    const { instanceId, channel, chatType, excludeChatTypes, search, includeHidden = false } = options;
+    const { instanceId, channel, chatType, excludeChatTypes, includeHidden = false } = options;
 
     const conditions = [];
 
@@ -187,18 +225,6 @@ export class ChatService {
           excludeChatTypes.map((t) => sql`${t}`),
           sql`, `,
         )})`,
-      );
-    }
-
-    if (search) {
-      const searchPattern = `%${search}%`;
-      conditions.push(
-        or(
-          ilike(chats.name, searchPattern),
-          ilike(chats.description, searchPattern),
-          ilike(chats.externalId, searchPattern),
-          ilike(chats.canonicalId, searchPattern),
-        ),
       );
     }
 
@@ -255,7 +281,7 @@ export class ChatService {
     total: number;
   }> {
     const { sort = 'activity', limit = 50 } = options;
-    const conditions = this.buildListConditions(options);
+    const whereClause = await this.buildListWhere(options, instanceOwners);
 
     // Determine sort order
     const orderBy =
@@ -264,8 +290,6 @@ export class ChatService {
         : sort === 'name'
           ? [asc(chats.name), desc(chats.lastMessageAt)]
           : [desc(chats.lastMessageAt)];
-
-    const whereClause = conditions.length ? and(...conditions) : undefined;
 
     const items = await this.db
       .select()
@@ -358,7 +382,7 @@ export class ChatService {
    * the instance's profileName are skipped: they carry the owner's pushName (live and
    * history messages we sent), never the contact's, so the UI falls back to the number.
    */
-  private async enrichDmNames(items: Chat[], instanceOwners?: InstanceOwnerLookup): Promise<void> {
+  private async enrichDmNames(items: DmNameRow[], instanceOwners?: InstanceOwnerLookup): Promise<void> {
     const needsName = items.filter((c) => {
       if (c.chatType !== 'dm') return false;
       return !c.name || isRawJidName(c.name);
@@ -373,8 +397,18 @@ export class ChatService {
         displayName: chatParticipants.displayName,
       })
       .from(chatParticipants)
-      .where(and(inArray(chatParticipants.chatId, chatIds), sql`${chatParticipants.displayName} IS NOT NULL`))
-      .orderBy(asc(chatParticipants.chatId));
+      .where(
+        and(
+          sql`${chatParticipants.chatId} = ANY(${sql.param(chatIds)}::uuid[])`,
+          sql`${chatParticipants.displayName} IS NOT NULL`,
+        ),
+      )
+      // Search and display can see different batches. Break ties identically in both.
+      .orderBy(
+        asc(chatParticipants.chatId),
+        sql`${chatParticipants.lastSeenAt} DESC NULLS LAST`,
+        asc(chatParticipants.id),
+      );
 
     const instanceIds = [...new Set(needsName.map((c) => c.instanceId).filter((id): id is string => !!id))];
     const owners = instanceOwners && instanceIds.length ? await instanceOwners(instanceIds) : [];
