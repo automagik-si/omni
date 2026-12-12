@@ -24,15 +24,14 @@
  *             `template.status_changed`.
  *           - coexistence fields (`smb_message_echoes`, `history`,
  *             `smb_app_state_sync`): see the Coexistence section below.
- *       e. ALWAYS respond 200/204 — Meta de-activates the app after
- *          repeated non-2xx. Unknown phone_number_ids are logged + 200, NOT
- *          4xx'd.
+ *       e. Respond 503 after the whole batch on retryable publish failures.
+ *          Unknown phone_number_ids and permanent failures are logged + 200.
  *
  * Reference: docs/architecture/plugin-system.md + TalkFlow
  * `meta_webhook_routes.py` (Python original).
  */
 
-import { timingSafeEqualStrings } from '@omni/core';
+import { ERROR_CODES, OmniError, timingSafeEqualStrings } from '@omni/core';
 import {
   MetaHistoryChunkSchema,
   MetaHistoryMessageSchema,
@@ -141,7 +140,9 @@ export async function handleMetaWebhook(
     return new Response('OK', { status: 200 });
   }
 
-  await processValidatedPayload(plugin, validated.data);
+  if (!(await processValidatedPayload(plugin, validated.data))) {
+    return new Response('Service unavailable', { status: 503 });
+  }
 
   // Meta requires a fast 2xx. 200 with empty body is the canonical ack.
   return new Response('OK', { status: 200 });
@@ -259,8 +260,9 @@ function instancesAddressed(plugin: WhatsAppBusinessPlugin, address: ChangeAddre
   return plugin.findInstancesByWabaId(address.wabaId).map(([, state]) => state);
 }
 
-async function processValidatedPayload(plugin: WhatsAppBusinessPlugin, payload: MetaWebhookPayload): Promise<void> {
+async function processValidatedPayload(plugin: WhatsAppBusinessPlugin, payload: MetaWebhookPayload): Promise<boolean> {
   const logger = plugin.getLogger();
+  let complete = true;
 
   for (const entry of payload.entry) {
     // `entry.id` is the WABA id for WABA-scoped fields (alerts, account_update,
@@ -268,9 +270,15 @@ async function processValidatedPayload(plugin: WhatsAppBusinessPlugin, payload: 
     // it for the App id instead — we only consume it as a WABA hint and the
     // alert resolver tolerates a no-match by short-circuiting.
     for (const change of entry.changes) {
-      await processChange(plugin, change, entry.id, logger);
+      try {
+        await processChange(plugin, change, entry.id, logger);
+      } catch {
+        // Meta retries the entire webhook. Still attempt unrelated changes on this delivery.
+        complete = false;
+      }
     }
   }
+  return complete;
 }
 
 /** Meta webhook fields that are scoped to a WABA (no phone_number_id). */
@@ -555,8 +563,11 @@ async function processMessagesChange(
     ? (value.contacts as Array<{ profile?: { name?: string }; wa_id?: string }>)
     : undefined;
 
-  await emitInboundMessages(plugin, instanceId, messages, contacts, state.dedupeCache, logger);
-  await emitStatusUpdates(plugin, instanceId, statuses, logger);
+  try {
+    await emitInboundMessages(plugin, instanceId, messages, contacts, state.dedupeCache, logger);
+  } finally {
+    await emitStatusUpdates(plugin, instanceId, statuses, logger);
+  }
 }
 
 // --- Inbound messages ---
@@ -568,6 +579,11 @@ async function emitInboundMessages(
   dedupeCache: InboundDedupeCache,
   logger: WebhookLogger,
 ): Promise<void> {
+  // Every message gets its attempt. A retryable failure is rethrown after the loop so
+  // Meta redelivers the webhook; messages already published are deduped then. A
+  // permanent failure is only logged: a redelivery cannot succeed and would block
+  // the other messages of the webhook on every retry.
+  let retryable: unknown;
   for (const msg of messages) {
     try {
       // Already passed MetaWebhookPayloadSchema (which embeds the
@@ -577,12 +593,21 @@ async function emitInboundMessages(
       if (!m.id || !m.type) continue;
       await plugin.handleInboundMessage(instanceId, msg as MetaInboundMessage, contacts, dedupeCache);
     } catch (err) {
+      const permanent = isPermanentPublishFailure(err);
       logger.warn('[whatsapp-business] failed to emit inbound message', {
         instanceId,
+        permanent,
         err: String(err),
       });
+      if (!permanent && retryable === undefined) retryable = err;
     }
   }
+  if (retryable !== undefined) throw retryable;
+}
+
+/** The bus refused the event for good (it exceeds the NATS max_payload). */
+function isPermanentPublishFailure(err: unknown): boolean {
+  return err instanceof OmniError && err.code === ERROR_CODES.PAYLOAD_TOO_LARGE;
 }
 
 // --- Status updates (sent/delivered/read/failed) ---

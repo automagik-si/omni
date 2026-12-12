@@ -80,6 +80,63 @@ describe('TelegramStreamSender', () => {
     sender = new TelegramStreamSender(mockBot.bot, '12345');
   });
 
+  test('requests fallback when an error removes a partial reply', async () => {
+    await sender.onContentDelta({ phase: 'content', content: 'Partial reply' });
+    expect(mockBot.sent).toHaveLength(1);
+
+    const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+    expect(mockBot.deleted).toHaveLength(1);
+    expect(retained).toBe(false);
+  });
+
+  test('keeps the partial reply as the answer when its delete fails', async () => {
+    await sender.onContentDelta({ phase: 'content', content: 'Partial reply' });
+    mockBot.bot.api.deleteMessage = mock(async () => {
+      throw new Error('message can not be deleted');
+    }) as typeof mockBot.bot.api.deleteMessage;
+
+    const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+    expect(retained).toBe(true);
+  });
+
+  test.each([false, true])(
+    'requests fallback for an undeleted thinking placeholder (queued content: %s)',
+    async (queued) => {
+      await sender.onThinkingDelta({ phase: 'thinking', thinking: 'Looking', thinkingElapsedMs: 0 });
+      (sender as unknown as { thinkingStartMs: number }).thinkingStartMs = Date.now() - 60_000;
+      await sender.onThinkingDelta({ phase: 'thinking', thinking: 'Looking up', thinkingElapsedMs: 60_000 });
+      if (queued) await sender.onContentDelta({ phase: 'content', content: 'Pending' });
+      expect(mockBot.sent).toHaveLength(1);
+      mockBot.bot.api.deleteMessage = mock(async () => {
+        throw new Error('message can not be deleted');
+      }) as typeof mockBot.bot.api.deleteMessage;
+
+      const retained = await sender.onError({ phase: 'error', error: 'timeout' });
+
+      expect(retained).toBe(false);
+    },
+  );
+
+  test('waits for an in-flight placeholder before deciding whether to fall back', async () => {
+    let release = () => {};
+    mockBot.bot.api.sendMessage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ message_id: 42 });
+        }),
+    );
+    mockBot.bot.api.deleteMessage.mockRejectedValueOnce(new Error('delete failed'));
+    const sending = sender.onContentDelta({ phase: 'content', content: 'Partial' });
+    await tick(0);
+    const retained = sender.onError({ phase: 'error', error: 'timeout' });
+    release();
+    await sending;
+    expect(await retained).toBe(true);
+    expect(mockBot.bot.api.deleteMessage).toHaveBeenCalledWith('12345', 42);
+  });
+
   test('onFinal sends content as plain text when no thinking', async () => {
     const delta: StreamDelta & { phase: 'final' } = {
       phase: 'final',
@@ -144,6 +201,31 @@ describe('TelegramStreamSender', () => {
     // Total content should cover the full 5000 chars
     const totalSent = mockBot.sent.map((m) => m.text).join('');
     expect(totalSent.length).toBe(5000);
+  });
+
+  test('abort during the first final send stops the remaining chunks', async () => {
+    mockBot.bot.api.sendMessage.mockImplementationOnce(async () => {
+      await sender.abort();
+      return { message_id: 1 };
+    });
+
+    await sender.onFinal({ phase: 'final', content: 'x'.repeat(5000) });
+
+    expect(mockBot.bot.api.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  test('abort during the final edit stops the remaining chunks', async () => {
+    await sender.onContentDelta({ phase: 'content', content: 'Partial' });
+    mockBot.bot.api.editMessageText.mockImplementationOnce(async () => {
+      await sender.abort();
+      return true;
+    });
+
+    await sender.onFinal({ phase: 'final', content: 'x'.repeat(5000) });
+
+    expect(mockBot.bot.api.editMessageText).toHaveBeenCalledTimes(1);
+    expect(mockBot.bot.api.sendMessage).toHaveBeenCalledTimes(1);
+    expect(mockBot.deleted).toHaveLength(1);
   });
 
   test('onFinal edits placeholder if it exists', async () => {

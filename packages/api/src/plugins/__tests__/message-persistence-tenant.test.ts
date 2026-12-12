@@ -22,7 +22,7 @@
  *   4. the tenant comes from producer-stamped envelope metadata, NEVER from a
  *      payload field named `tenantId`;
  *   5. THE TRAP (G4 leg-2): the fire-and-forget writes this handler spawns
- *      (`chats.updateLastMessage`, `instances.updateLastMessageAt`,
+ *      (`instances.updateLastMessageAt`,
  *      `chats.upsertLidMapping`, the profile fetch) must run in their OWN worker
  *      transaction, not the handler's. Inheriting it would be a use-after-commit
  *      on a released connection the moment the handler returns.
@@ -113,18 +113,25 @@ function servicesWith(db: unknown, seen: Observation[]) {
         observe('chats.findOrCreateParticipant');
         return { participant: { displayName: null } };
       },
-      recordParticipantActivity: async () => {
+      recordParticipantActivity: async (_chatId: string, _from: string, tx: unknown) => {
+        expect(tx).toBe(currentTenantScope()?.tx ?? db);
         observe('chats.recordParticipantActivity');
-        return undefined;
-      },
-      updateLastMessage: async () => {
-        observe('chats.updateLastMessage');
         return undefined;
       },
     },
     messages: {
-      findOrCreate: async () => {
+      findStoredInInstanceChat: async () => {
+        observe('messages.findStoredInInstanceChat');
+        return null;
+      },
+      findOrCreate: async (
+        _chatId: string,
+        _externalId: string,
+        _defaults: unknown,
+        onCreate?: (tx: unknown) => Promise<void>,
+      ) => {
         observe('messages.findOrCreate');
+        await onCreate?.(currentTenantScope()?.tx ?? db);
         return { message: { id: 'message-uuid' }, created: true };
       },
       getByExternalId: async () => {
@@ -201,9 +208,7 @@ describe('message-persistence worker-tenant boundary (G5, ADR-0008)', () => {
     await drain();
 
     // Every service call the handler AWAITS is inside the tenant scope.
-    const awaited = seen.filter(
-      (o) => o.call !== 'chats.updateLastMessage' && o.call !== 'instances.updateLastMessageAt',
-    );
+    const awaited = seen.filter((o) => o.call !== 'instances.updateLastMessageAt');
     expect(awaited.length).toBeGreaterThan(3);
     for (const o of awaited) expect(o.tenantId).toBe(TENANT_A);
     expect(stamped.every((t) => t === TENANT_A)).toBe(true);
@@ -213,6 +218,9 @@ describe('message-persistence worker-tenant boundary (G5, ADR-0008)', () => {
       seen.filter((o) => o.call === 'chats.findOrCreate' || o.call === 'messages.findOrCreate').map((o) => o.tx),
     );
     expect(awaitedTxs.size).toBe(1);
+    const handlerTx = seen.find((o) => o.call === 'messages.findOrCreate')?.tx;
+    expect(handlerTx).toBeTruthy();
+    expect(seen.find((o) => o.call === 'chats.recordParticipantActivity')?.tx).toBe(handlerTx);
   });
 
   test('THE TRAP: fire-and-forget writes run in their OWN worker transaction, never the handler transaction', async () => {
@@ -229,10 +237,7 @@ describe('message-persistence worker-tenant boundary (G5, ADR-0008)', () => {
     expect(handlerTx).toBeTruthy();
 
     const detached = seen.filter(
-      (o) =>
-        o.call === 'chats.updateLastMessage' ||
-        o.call === 'instances.updateLastMessageAt' ||
-        o.call === 'chats.upsertLidMapping',
+      (o) => o.call === 'instances.updateLastMessageAt' || o.call === 'chats.upsertLidMapping',
     );
     expect(detached.length).toBeGreaterThan(0);
     for (const o of detached) {

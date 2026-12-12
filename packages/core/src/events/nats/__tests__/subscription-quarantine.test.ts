@@ -30,7 +30,7 @@ function fakeMsg(event: OmniEvent, rec: Recorded, redeliveryCount = 0) {
   return {
     data: new TextEncoder().encode(JSON.stringify(event)),
     headers: undefined,
-    info: { streamSequence: 1, redeliveryCount },
+    info: { streamSequence: 1, deliveryCount: redeliveryCount + 1, redeliveryCount: redeliveryCount + 1 },
     ack: () => {
       rec.acked = true;
     },

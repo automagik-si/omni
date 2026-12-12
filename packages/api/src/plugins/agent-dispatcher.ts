@@ -41,6 +41,7 @@ import {
   type BeforeAgentStartContext,
   type BeforeMessageWriteContext,
   CONTENT_TYPES,
+  type ChatHandoffActivatedPayload,
   ClaudeCodeAgentProvider,
   type ContentType,
   type EventBus,
@@ -114,6 +115,7 @@ import {
   type DispatchMetadata,
   MessageDebouncer,
   type QueuedBehindActiveRunInfo,
+  getMessageDebounceKey,
 } from './message-debouncer';
 import { extractPlatformTimestamp, resolveSenderIdentityForWorkItem } from './message-persistence';
 import { createSessionStorage } from './session-storage';
@@ -418,8 +420,8 @@ const PRESENCE_DEFAULT_MAX_WAIT_MS = 30_000; // hard cap under continuous typing
 let activeMessageDebouncer: MessageDebouncer | null = null;
 
 /** True when newer inbound messages are buffered for this chat than the batch that produced the current reply. */
-function hasPendingInbound(instanceId: string, chatId: string): boolean {
-  return activeMessageDebouncer?.hasPending(instanceId, chatId) ?? false;
+function hasPendingInbound(instanceId: string, chatId: string, messages: BufferedMessage[]): boolean {
+  return activeMessageDebouncer?.hasPending(instanceId, chatId, messages[0]?.payload.rawPayload) ?? false;
 }
 
 /**
@@ -429,9 +431,13 @@ function hasPendingInbound(instanceId: string, chatId: string): boolean {
  * messages immediately, so the follow-up run answers everything with full
  * context instead of the user receiving an out-of-date reply first.
  */
-function isReplySuperseded(instance: Instance | DispatchInstance, chatId: string): boolean {
+function isReplySuperseded(
+  instance: Instance | DispatchInstance,
+  chatId: string,
+  messages: BufferedMessage[],
+): boolean {
   const mode = (instance as { messageSupersedeMode?: string | null }).messageSupersedeMode ?? 'off';
-  return mode === 'discard' && hasPendingInbound(instance.id, chatId);
+  return mode === 'discard' && hasPendingInbound(instance.id, chatId, messages);
 }
 
 function getDebounceConfig(instance: Instance): DebounceConfig {
@@ -2473,6 +2479,8 @@ const activeStreams = new Map<string, StreamSender>();
 // runs that ignore it have their reply discarded on completion instead.
 
 interface ActiveRunEntry {
+  instanceId: string;
+  chatId: string;
   controller: AbortController;
   /** Unix ms when the run registered — compared against a cancel's requestedAt */
   startedAt: number;
@@ -2558,8 +2566,37 @@ export async function cancelActiveAgentRun(
   return true;
 }
 
+/** Reads the chat's agentPaused setting, for a pause that landed while a turn was queued. */
+async function isChatPaused(
+  db: Database,
+  services: Services,
+  tenantId: string | undefined,
+  instanceId: string,
+  chatId: string,
+): Promise<boolean> {
+  const chat = await runDispatchDb(db, tenantId, () => services.chats.findByExternalIdSmart(instanceId, chatId));
+  return (chat?.settings as ChatSettingsForGate | null)?.agentPaused === true;
+}
+
+/** True when the chat was paused, or this run was cancelled, before its stream started. */
+async function stoppedBeforeStream(
+  db: Database,
+  services: Services,
+  instanceId: string,
+  chatId: string,
+  messages: BufferedMessage[],
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (await isChatPaused(db, services, messages[0]?.metadata.trustedTenantId, instanceId, chatId)) {
+    await cancelActiveAgentRun(instanceId, chatId, 'chat_paused', { threadId: extractCancelThreadId(messages) });
+    return true;
+  }
+  return signal.aborted;
+}
+
 /** Route a single StreamDelta to the appropriate StreamSender method. */
-async function routeStreamDelta(sender: StreamSender, delta: StreamDelta): Promise<void> {
+// biome-ignore lint/suspicious/noConfusingVoidType: StreamSender.onError may return Promise<void> in senders that predate the result.
+async function routeStreamDelta(sender: StreamSender, delta: StreamDelta): Promise<boolean | void> {
   switch (delta.phase) {
     case 'thinking':
       await sender.onThinkingDelta(delta);
@@ -2571,8 +2608,7 @@ async function routeStreamDelta(sender: StreamSender, delta: StreamDelta): Promi
       await sender.onFinal(delta);
       break;
     case 'error':
-      await sender.onError(delta);
-      break;
+      return sender.onError(delta);
   }
 }
 
@@ -2644,12 +2680,9 @@ async function resolveStreamingCapabilities(
 /**
  * Consume a streaming generator, routing each delta to the sender.
  *
- * Returns true if the stream should be treated as "handled" (no fallback needed).
- * Returns false only if an error occurred AND no content was sent yet — meaning the
- * fallback path should run so the user still gets a response.
- *
- * If content was already sent before the error, we return true to prevent a double
- * reply from the fallback path.
+ * Returns false when an error leaves no reply, allowing the caller to fall back.
+ * Senders may report retained output from onError; legacy senders keep the prior
+ * content-based behavior.
  */
 async function consumeStream(
   generator: AsyncGenerator<StreamDelta>,
@@ -2657,15 +2690,18 @@ async function consumeStream(
   instanceId: string,
   chatId: string,
   traceId: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const startTime = Date.now();
   let hadError = false;
   let hadContent = false;
 
   for await (const delta of generator) {
+    if (signal?.aborted) break;
     if (delta.phase === 'error') hadError = true;
     if (delta.phase === 'content' || delta.phase === 'final') hadContent = true;
-    await routeStreamDelta(sender, delta);
+    const retained = await routeStreamDelta(sender, delta);
+    if (delta.phase === 'error' && retained !== undefined) hadContent = retained;
   }
 
   log.info('Streaming response complete', {
@@ -2677,8 +2713,7 @@ async function consumeStream(
     traceId,
   });
 
-  // If we already sent content to the user, treat as handled even on error.
-  // Falling back would cause a double reply.
+  // Only retained output suppresses fallback after an error.
   return hadContent || !hadError;
 }
 
@@ -2995,18 +3030,27 @@ async function dispatchViaStreamingProvider(
   // along so cancellation can halt-and-keep the partial stream output.
   const cancelController = new AbortController();
   const runKey = runAbortKey(instance.id, chatId, extractCancelThreadId(messages));
-  const runEntry: ActiveRunEntry = { controller: cancelController, startedAt: Date.now(), sender };
+  const runEntry: ActiveRunEntry = {
+    instanceId: instance.id,
+    chatId,
+    controller: cancelController,
+    startedAt: Date.now(),
+    sender,
+  };
   activeRunAborts.set(runKey, runEntry);
   trigger.abortSignal = cancelController.signal;
 
   const streamDispatchStart = Date.now();
   try {
+    // Register before the read so a concurrent pause either reaches this run or
+    // is visible here, including pauses delivered while this turn was queued.
+    if (await stoppedBeforeStream(db, services, instance.id, chatId, messages, cancelController.signal)) return true;
     const generator = resolved.provider.triggerStream(trigger);
 
     // Error deltas (timeout, circuit-breaker) are not exceptions — they just
     // clean up the placeholder.  Return false so the caller falls back to the
     // accumulate-then-reply path and the user still gets a response.
-    const streamResult = await consumeStream(generator, sender, instance.id, chatId, traceId);
+    const streamResult = await consumeStream(generator, sender, instance.id, chatId, traceId, cancelController.signal);
 
     // Sentry metrics: streaming dispatch count and latency
     if (streamResult && sentryEnabled()) {
@@ -3472,7 +3516,7 @@ async function triggerProviderWithCancellation(
 ): Promise<{ result: Awaited<ReturnType<IAgentProvider['trigger']>>; cancelled: boolean } | null> {
   const cancelController = new AbortController();
   const runKey = runAbortKey(instanceId, chatId, cancelThreadId);
-  const runEntry: ActiveRunEntry = { controller: cancelController, startedAt: Date.now() };
+  const runEntry: ActiveRunEntry = { instanceId, chatId, controller: cancelController, startedAt: Date.now() };
   activeRunAborts.set(runKey, runEntry);
 
   try {
@@ -3685,7 +3729,7 @@ async function dispatchViaProvider(
       // drop it — the debouncer's finally-block re-flush dispatches the
       // buffered messages right away, producing one reply with full context.
       // Never discard when a handoff fired: that announcement must go out.
-      const supersededByNewerInbound = !handoffTriggered && isReplySuperseded(instance, chatId);
+      const supersededByNewerInbound = !handoffTriggered && isReplySuperseded(instance, chatId, messages);
 
       // When the provider blocked a leaked error and substituted the customer-safe
       // fallback, route to a human on native-handoff channels (Gupshup) instead of
@@ -3912,7 +3956,7 @@ async function dispatchViaLegacy(
   // Stale-reply gate — same semantics as the provider path: when newer inbound
   // arrived during the run and messageSupersedeMode='discard', drop this reply
   // and let the debouncer re-flush answer with full context.
-  if (isReplySuperseded(instance, chatId)) {
+  if (isReplySuperseded(instance, chatId, messages)) {
     log.info('Agent response discarded — superseded by newer inbound', {
       instanceId: instance.id,
       chatId,
@@ -4479,7 +4523,7 @@ function takeQueuedAck(chatKey: string): AckHandle | undefined {
  * "received, waiting" and should survive as long as the SDK allows.
  */
 async function ackQueuedMessage(info: QueuedBehindActiveRunInfo): Promise<void> {
-  const chatKey = `${info.instanceId}:${info.chatId}`;
+  const chatKey = getMessageDebounceKey(info.instanceId, info.chatId, info.message.payload.rawPayload);
   let entry: { handle?: AckHandle; at: number } | undefined;
   try {
     const existing = queuedMessageAcks.get(chatKey);
@@ -4903,6 +4947,7 @@ async function processAgentResponse(
       // after the limiter wait, before provider/typing work. A skip returns
       // through the ack cleanup without entering the provider fallback funnel.
       if (instance.agentId && !(await applyAgentFkOverrides(db, instance.agentId, instance, dispatchTenantId))) return;
+      if (await isChatPaused(db, services, dispatchTenantId, instance.id, chatId)) return;
       void sendTypingPresence(channel, instance.id, chatId, 'composing');
       try {
         sendAgentAckMessage(channel, instance.id, chatId, agentAckMessage);
@@ -6528,6 +6573,13 @@ async function shouldSkipViaGate(
 }
 
 /**
+ * How long shutdown waits for inbound handlers that outlived the subscription's
+ * 8 s grace. With that grace it stays well inside the API's 40 s force-exit, so
+ * a stuck handler cannot also keep the persistence lanes from stopping cleanly.
+ */
+const LATE_INBOUND_HANDLER_WAIT_MS = 15_000;
+
+/**
  * Set up agent dispatcher - subscribes to message AND reaction events
  * Returns a cleanup function that should be called on shutdown.
  */
@@ -6651,11 +6703,34 @@ export async function setupAgentDispatcher(
   });
   activeMessageDebouncer = debouncer;
 
+  // The inbound triggers that feed the debouncer. Shutdown stops them before the
+  // final flush: a message taken after the flush is claimed and acked, then waits
+  // on a debounce timer that dies with the process. media.processed and the cancel
+  // fan-out stay open until the bus closes, because a flushed turn can still wait
+  // on a media result or be stopped.
+  const inboundSubscriptions: Array<Awaited<ReturnType<EventBus['subscribe']>>> = [];
+  // Their handlers still running. A handler can outlive the subscription's grace,
+  // for example on a slow idempotency claim, and buffer after the final flush;
+  // shutdown waits for these so that message still reaches the agent.
+  const runningInbound = new Set<Promise<void>>();
+  const subscribeInbound: EventBus['subscribe'] = (eventType, handler, options) =>
+    eventBus.subscribe(
+      eventType,
+      (event) => {
+        const run = handler(event);
+        runningInbound.add(run);
+        const forget = () => runningInbound.delete(run);
+        void run.then(forget, forget);
+        return run;
+      },
+      options,
+    );
+
   try {
     // ========================================
     // Subscribe to message.received
     // ========================================
-    await eventBus.subscribe(
+    const messageTrigger = await subscribeInbound(
       'message.received',
       async (event) => {
         const payload = event.payload as MessageReceivedPayload;
@@ -6775,13 +6850,20 @@ export async function setupAgentDispatcher(
         // prevents arbitrary-time replay of an old event.
         startFrom: 'new',
         concurrency: 1, // serial (#1200): per-chat debounce/turn state assumes messages arrive in chat order
+        // Pull a few at a time, as the persistence consumers do. With the nats.js
+        // default of 100, a serial lane holds messages past ack_wait (30 s), so NATS
+        // delivers them again while they wait and each copy spends one of the
+        // three deliveries. A shutdown hand-back moves a whole buffer to the next
+        // process at once, which made this frequent.
+        batchSize: 10,
       },
     );
+    inboundSubscriptions.push(messageTrigger);
 
     // ========================================
     // Subscribe to reaction.received
     // ========================================
-    await eventBus.subscribe(
+    const reactionTrigger = await subscribeInbound(
       'reaction.received',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6844,11 +6926,12 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): reaction trigger add/remove must apply in order
       },
     );
+    inboundSubscriptions.push(reactionTrigger);
 
     // ========================================
     // Subscribe to reaction.removed
     // ========================================
-    await eventBus.subscribe(
+    const reactionRemovedTrigger = await subscribeInbound(
       'reaction.removed',
       async (event) => {
         const payload = event.payload as ReactionReceivedPayload;
@@ -6910,11 +6993,12 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): reaction trigger add/remove must apply in order
       },
     );
+    inboundSubscriptions.push(reactionRemovedTrigger);
 
     // ========================================
     // Subscribe to presence.typing (for debounce)
     // ========================================
-    await eventBus.subscribe(
+    const typingTrigger = await subscribeInbound(
       'presence.typing',
       async (event) => {
         const payload = event.payload as { chatId: string; from: string };
@@ -6967,6 +7051,7 @@ export async function setupAgentDispatcher(
         concurrency: 1, // serial (#1200): typing start/stop must apply in order to extend debounce correctly
       },
     );
+    inboundSubscriptions.push(typingTrigger);
 
     // ========================================
     // Subscribe to media.processed (event-driven media wait)
@@ -7034,21 +7119,83 @@ export async function setupAgentDispatcher(
       },
     );
 
+    await eventBus.subscribe(
+      'chat.handoff_activated',
+      async (event) => {
+        const payload = event.payload as ChatHandoffActivatedPayload;
+        const chat = await runDispatchDb(db, trustedDispatchTenant(event.metadata), () =>
+          services.chats.getById(payload.chatId),
+        );
+        // The event carries an internal UUID, while runs use the external chat
+        // ID. Recheck current state so an old pause cannot cancel a resumed chat.
+        if (
+          chat.instanceId !== payload.instanceId ||
+          (chat.settings as ChatSettingsForGate | null)?.agentPaused !== true
+        ) {
+          return;
+        }
+        const prefix = runAbortKey(payload.instanceId, chat.externalId);
+        await Promise.all(
+          [...activeRunAborts.entries()]
+            .filter(([, entry]) => entry.instanceId === payload.instanceId && entry.chatId === chat.externalId)
+            .map(([key]) =>
+              cancelActiveAgentRun(payload.instanceId, chat.externalId, 'chat_paused', {
+                threadId: key.slice(prefix.length) || undefined,
+              }),
+            ),
+        );
+      },
+      // Each replica owns its run registry, so every replica must see the pause.
+      { startFrom: 'new' },
+    );
+
     log.info('Agent dispatcher initialized (message + reaction + reaction-removed + media + cancel triggers)');
   } catch (error) {
     log.error('Failed to set up agent dispatcher', { error: String(error) });
     clearInterval(mediaCleanupInterval);
+    // Do not leave the triggers opened so far consuming into a dispatcher that failed.
+    await Promise.all(inboundSubscriptions.map((subscription) => subscription.unsubscribe().catch(() => {})));
     debouncer.clear();
     throw error;
+  }
+
+  async function waitForLateInboundHandlers(): Promise<void> {
+    if (runningInbound.size === 0) return;
+    log.warn('Inbound dispatcher handlers still running after the subscription grace', {
+      count: runningInbound.size,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), LATE_INBOUND_HANDLER_WAIT_MS);
+    });
+    const settled = Promise.allSettled([...runningInbound]).then(() => false);
+    const timedOut = await Promise.race([settled, expired]);
+    clearTimeout(timer);
+    if (timedOut) {
+      log.warn('Gave up waiting for inbound dispatcher handlers', { count: runningInbound.size });
+    }
   }
 
   // Return cleanup function for graceful shutdown
   return async () => {
     log.info('Shutting down agent dispatcher');
     clearInterval(mediaCleanupInterval);
+    // Stop taking inbound messages first. The subscriptions give running handlers
+    // a grace period and hand back what they had not started, so what this process
+    // accepted is in the debouncer when it flushes.
+    await Promise.all(
+      inboundSubscriptions.map((subscription) =>
+        subscription.unsubscribe().catch((error: unknown) => {
+          log.warn('Failed to stop an inbound dispatcher subscription', { error: String(error) });
+        }),
+      ),
+    );
     // flushAll (not clear) so a burst buffered right before shutdown is
-    // delivered as a final turn instead of silently dropped.
-    await debouncer.flushAll();
+    // delivered as a final turn instead of silently dropped. Meanwhile wait for
+    // handlers that outlived the grace: the draining debouncer dispatches what
+    // they buffer at once, and the second flushAll waits for those turns.
+    await Promise.all([debouncer.flushAll({ final: true }), waitForLateInboundHandlers()]);
+    await debouncer.flushAll({ final: true });
 
     // Reject any pending media promises on shutdown
     for (const [mediaId, pending] of mediaCompletions.entries()) {

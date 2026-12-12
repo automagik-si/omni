@@ -47,7 +47,7 @@
  * THE FIRE-AND-FORGET TRAP (G4 leg-2)
  * -----------------------------------
  * This handler spawns several unawaited writes — the LID mapping upserts, the
- * chat/instance recency bumps, and the new-identity profile fetch. They outlive
+ * instance recency bump, and the new-identity profile fetch. They outlive
  * the handler, so they must NOT inherit its transaction: by the time their
  * continuations run it is committed and its connection is back in the pool, and
  * a query on it is a use-after-commit. Each therefore takes the trusted tenant
@@ -57,12 +57,19 @@
  * byte-identical down to the call order.
  */
 
-import type { EventBus, MessageReceivedPayload, MessageSentPayload, TypedOmniEvent } from '@omni/core';
+import {
+  type EventBus,
+  type MessageReceivedPayload,
+  type MessageSentPayload,
+  type OmniEvent,
+  RetryLaterError,
+  type TypedOmniEvent,
+} from '@omni/core';
 import { classifyEnvelope, createLogger, isValidUuid } from '@omni/core';
 import type { ChannelType, ChatType, Database, MessageType } from '@omni/db';
 import { omniEvents } from '@omni/db';
 import * as Sentry from '@sentry/bun';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { sentryEnabled } from '../lib/sentry-scrub';
 import type { Services } from '../services';
@@ -251,37 +258,20 @@ export function extractPlatformTimestamp(
 }
 
 /**
- * Build a chat preview string from a message payload.
- * For groups, prefixes with sender name. Includes media type badges.
+ * Parallel handlers for each of the received and sent persistence lanes. They
+ * share the process pool (10 connections by default) with the API and the other
+ * consumers, event persistence among them at concurrency 10. Without a tenant a
+ * handler holds a connection only inside its queries and messages.create; with a
+ * tenant it holds one for the whole work item. Raise it only after measuring API
+ * latency and postgres.js queueing under load.
  */
-function buildChatPreview(payload: MessageReceivedPayload, rawPayload: Record<string, unknown> | undefined): string {
-  const isGroup = payload.chatId.endsWith('@g.us') || rawPayload?.isGroup === true;
-  const isFromMe = rawPayload?.isFromMe === true;
+const PERSISTENCE_CONCURRENCY = 4;
 
-  const text = payload.content.text ?? '';
-  const badge =
-    payload.content.type !== 'text' ? (MEDIA_BADGES[payload.content.type] ?? `[${payload.content.type}]`) : '';
-  let preview = badge ? (text ? `${badge} ${text}` : badge) : text;
-
-  // Prefix with sender name for groups (not from self)
-  if (isGroup && !isFromMe) {
-    const sender = payload.senderName || (rawPayload?.pushName as string) || (rawPayload?.displayName as string) || '';
-    if (sender) preview = `${sender}: ${preview}`;
-  }
-
-  return preview.substring(0, 500);
+/** Ordering key for persistence: one chat of one instance. */
+function byChat(event: OmniEvent): string {
+  const chatId = (event.payload as { chatId?: unknown }).chatId;
+  return typeof chatId === 'string' && chatId ? `${event.metadata.instanceId}:${chatId}` : `event:${event.id}`;
 }
-
-const MEDIA_BADGES: Record<string, string> = {
-  image: '[Image]',
-  audio: '[Audio]',
-  video: '[Video]',
-  document: '[Document]',
-  sticker: '[Sticker]',
-  contact: '[Contact]',
-  location: '[Location]',
-  poll: '[Poll]',
-};
 
 const OUTBOUND_MEDIA_TYPES = new Set(['audio', 'image', 'video', 'document', 'sticker']);
 
@@ -330,13 +320,6 @@ export function buildSentMessageContentFields(payload: MessageSentPayload): {
     // like an answer to the turn (#912 review)
     rawPayload: payload.systemNotice ? { ...(sanitizedRawPayload ?? {}), omniSystemNotice: true } : sanitizedRawPayload,
   };
-}
-
-function buildSentChatPreview(payload: MessageSentPayload): string {
-  const text = payload.content.text ?? payload.content.caption ?? '';
-  const badge =
-    payload.content.type !== 'text' ? (MEDIA_BADGES[payload.content.type] ?? `[${payload.content.type}]`) : '';
-  return badge ? (text ? `${badge} ${text}` : badge) : text;
 }
 
 // ============================================================================
@@ -888,6 +871,7 @@ export async function maybeRecordMessageEdit(
   newText: string | undefined,
   platformTimestamp: Date,
   from: string | undefined,
+  eventId?: string,
 ): Promise<void> {
   const editedBy = truncate(from, 255) ?? undefined;
 
@@ -900,7 +884,7 @@ export async function maybeRecordMessageEdit(
     if (!target) return;
     const editedAtMs = rawPayload?.editedAt;
     const editedAt = new Date(typeof editedAtMs === 'number' ? editedAtMs : platformTimestamp.getTime());
-    await services.messages.recordEdit(target.id, newText ?? '', editedAt, editedBy);
+    await services.messages.recordEdit(target.id, newText ?? '', editedAt, editedBy, eventId);
     return;
   }
 
@@ -910,46 +894,64 @@ export async function maybeRecordMessageEdit(
 
   const editedAtMs = rawPayload.editDate;
   const editedAt = new Date(typeof editedAtMs === 'number' ? editedAtMs : platformTimestamp.getTime());
-  await services.messages.recordEdit(messageId, newText ?? '', editedAt, editedBy);
+  await services.messages.recordEdit(messageId, newText ?? '', editedAt, editedBy, eventId);
 }
 
-async function maybeRecordParticipantActivity(
-  services: Services,
-  chatId: string,
-  from: string | undefined,
-): Promise<void> {
-  if (!from) return;
-  const activityUserId = truncate(from, 255) ?? from;
-  await services.chats.recordParticipantActivity(chatId, activityUserId);
-}
-
-function maybeUpdateRecency(
+function maybeUpdateInstanceRecency(
   services: Services,
   instanceId: string,
-  chatId: string,
   rawPayload: Record<string, unknown> | undefined,
   payload: MessageReceivedPayload,
   platformTimestamp: Date,
   trustedTenantId: string | null,
 ): void {
-  // Edits should not bump recency.
+  // Edits should not bump recency. The chat summary is written by messages.create.
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
 
-  const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
-  const isFromMe = rawPayload?.isFromMe === true;
-  // Both writes are unawaited and outlive the handler transaction, so each opens
-  // its own worker scope rather than inheriting one that is about to commit.
-  runTenantWorkDb(services.db, trustedTenantId, () =>
-    services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe),
-  ).catch((error) => {
-    log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
-  });
-
+  // Unawaited and outlives the handler transaction, so it opens its own worker scope.
   runTenantWorkDb(services.db, trustedTenantId, () =>
     services.instances.updateLastMessageAt(instanceId, platformTimestamp),
   ).catch((error) => {
     log.debug('Failed to update instance lastMessageAt (non-critical)', { error: String(error) });
   });
+}
+
+async function findStoredCopy(
+  services: Services,
+  instanceId: string,
+  chatExternalId: string,
+  messageExternalId: string,
+  media: { mediaUrl?: string; mediaMimeType?: string; mediaLocalPath?: string },
+  trustedTenantId: string | null,
+): Promise<JournalLink | null> {
+  const stored = await runTenantWorkDb(services.db, trustedTenantId, () =>
+    services.messages.findStoredInInstanceChat(instanceId, chatExternalId, messageExternalId),
+  );
+  if (!stored) return null;
+  if (media.mediaUrl && !stored.mediaUrl) return null;
+  if (media.mediaMimeType && !stored.mediaMimeType) return null;
+  if (media.mediaLocalPath && !stored.mediaLocalPath) return null;
+  return stored;
+}
+
+/**
+ * An edit arrives as content type edit (WhatsApp, Discord) or, on Telegram, as the
+ * original externalId with rawPayload.isEdited. Either form may take the create
+ * path when the original row is missing.
+ */
+function isReceivedEdit(payload: MessageReceivedPayload): boolean {
+  return payload.content.type === 'edit' || payload.rawPayload?.isEdited === true;
+}
+
+function isReceivedCopyCandidate(
+  payload: MessageReceivedPayload,
+  metadata: { ingestMode?: 'realtime' | 'history-sync' },
+  existingOnly: boolean,
+): boolean {
+  if (existingOnly) return false;
+  if (metadata.ingestMode === 'history-sync') return false;
+  if (payload.content.type === 'edit') return false;
+  return payload.rawPayload?.isEdited !== true;
 }
 
 /** Chat/person linkage message-persistence resolved for an inbound event. */
@@ -960,11 +962,89 @@ const mutationTargetSchema = z.object({
   at: z.number().int().nonnegative().max(8_640_000_000_000_000).optional().catch(undefined),
 });
 
+/**
+ * Deliveries an edit, deletion or reaction may wait for its target.
+ * Sent messages and reactions run on separate subscriptions, so the target row
+ * may arrive late. On the sixth delivery the target is taken as never stored (a message older than the
+ * instance) and the event is acked, never dead-lettered. Must stay at or below the
+ * lane's maxRetries + 1, or the broker stops delivering before the last attempt.
+ *
+ * A message mutation marked inbound (`rawPayload.isFromMe === false`) does not wait and is
+ * acked as before: its target is published on this lane before it, so a missing one
+ * was almost always never stored, and retrying a burst of those (history revoked by
+ * a contact) held the lane for minutes in a load test. The trade-off: an inbound
+ * original written late (redelivered, or stored by another process) still misses
+ * its delete, as it did before. A mutation that does not say (Slack) waits.
+ */
+export const MUTATION_TARGET_ATTEMPTS = 6;
+
+/**
+ * Mutations one process lets wait at once. A burst of deletes of our own messages
+ * that were never stored (sent before the instance existed) took six deliveries
+ * each and held the received lane for minutes in a load test, at about 0.13 s of
+ * lane time per delivery. Past the cap a mutation is acked at once, as before the
+ * wait existed; twenty waiting mutations add at most about 13 s of lane work.
+ */
+export const MUTATION_WAIT_CAP = 20;
+const MUTATION_WAIT_TTL_MS = 60_000;
+
+/** Event ids of the mutations waiting for their target in this process. */
+export class MutationWaits {
+  private readonly until = new Map<string, number>();
+
+  constructor(
+    private readonly cap = MUTATION_WAIT_CAP,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** Whether this mutation may wait: it already waits here, or there is room. */
+  admit(eventId: string): boolean {
+    const now = this.now();
+    for (const [id, expiry] of this.until) if (expiry <= now) this.until.delete(id);
+    if (!this.until.has(eventId) && this.until.size >= this.cap) return false;
+    this.until.set(eventId, now + MUTATION_WAIT_TTL_MS);
+    return true;
+  }
+
+  /** Give back the place of a mutation that found its target or stopped waiting. */
+  release(eventId: string): void {
+    this.until.delete(eventId);
+  }
+}
+
+function waitForMutationTarget(
+  event: TypedOmniEvent<'message.received' | 'reaction.received' | 'reaction.removed'>,
+  missing: 'chat' | 'target',
+  waits: MutationWaits,
+): void {
+  const attempt = event.metadata.deliveryAttempt;
+  if (
+    event.type === 'message.received' &&
+    'rawPayload' in event.payload &&
+    event.payload.rawPayload?.isFromMe === false
+  ) {
+    return;
+  }
+  if (attempt === undefined || attempt >= MUTATION_TARGET_ATTEMPTS) {
+    waits.release(event.id);
+    log.info('Mutation target not found, not applied', { eventId: event.id, missing, attempt });
+    return;
+  }
+  if (waits.admit(event.id)) throw new RetryLaterError(`mutation ${missing} not stored yet`);
+  log.debug('Mutation target not found, too many waiting, not applied', {
+    eventId: event.id,
+    missing,
+    attempt,
+    contentType: 'content' in event.payload ? event.payload.content.type : event.type,
+  });
+}
+
 /** Apply a mutation in its existing chat without inserting a message for the event. */
 async function handleStoredMessageMutation(
   services: Services,
   event: TypedOmniEvent<'message.received'>,
   instanceId: string,
+  waits: MutationWaits,
 ): Promise<JournalLink | undefined> {
   const { payload } = event;
   const edit = payload.content.type === 'edit';
@@ -980,7 +1060,10 @@ async function handleStoredMessageMutation(
 
   const chatExternalId = truncate(payload.chatId, 255) ?? payload.chatId;
   const chat = await services.chats.findByExternalIdSmart(instanceId, chatExternalId);
-  if (!chat) return;
+  if (!chat) {
+    waitForMutationTarget(event, 'chat', waits);
+    return;
+  }
 
   const at = new Date(parsed.data.at ?? event.timestamp);
   const eventId = isValidUuid(event.id) ? event.id : undefined;
@@ -988,7 +1071,11 @@ async function handleStoredMessageMutation(
     event.metadata.channelType === 'slack'
       ? await services.messages.getSlackMessageParts(chat.id, targetExternalId)
       : [await services.messages.getByExternalId(chat.id, targetExternalId)].filter((target) => target !== null);
-  if (!targets.length) return;
+  if (!targets.length) {
+    waitForMutationTarget(event, 'target', waits);
+    return;
+  }
+  waits.release(event.id);
   for (const target of targets) {
     if (edit) {
       await services.messages.recordEdit(
@@ -1012,16 +1099,26 @@ async function handleStoredMessageMutation(
  * `eventId`. Idempotent; a no-op when the journal row does not exist yet
  * (then event-persistence resolves the link itself at insert time).
  */
-async function linkJournalRow(db: Database, eventId: string, link: JournalLink): Promise<void> {
+async function linkJournalRow(
+  db: Database,
+  tenantId: string | null,
+  eventId: string,
+  link: JournalLink,
+  onlyUnlinked = false,
+): Promise<void> {
   if (!isValidUuid(eventId)) return;
-  await scopedHandle(db)
-    .update(omniEvents)
-    .set({
-      chatUuid: link.chatUuid,
-      canonicalChatId: link.canonicalChatId,
-      personId: sql`coalesce(${omniEvents.personId}, ${link.personId})`,
-    })
-    .where(eq(omniEvents.id, eventId));
+  await runTenantWorkDb(db, tenantId, async () => {
+    await scopedHandle(db)
+      .update(omniEvents)
+      .set({
+        chatUuid: link.chatUuid,
+        canonicalChatId: link.canonicalChatId,
+        personId: sql`coalesce(${omniEvents.personId}, ${link.personId})`,
+      })
+      .where(and(eq(omniEvents.id, eventId), onlyUnlinked ? isNull(omniEvents.chatUuid) : undefined));
+  }).catch((err) => {
+    log.debug('Failed to link journal row (non-critical)', { eventId, error: String(err) });
+  });
 }
 
 const WHATSAPP_PHONE_JID_SUFFIX = '@s.whatsapp.net';
@@ -1172,6 +1269,7 @@ async function handleMessageReceived(
   eventTimestamp: number,
   trustedTenantId: string | null,
   identity: IdentityResult,
+  eventId?: string,
 ): Promise<JournalLink | undefined> {
   const channel = (metadata.channelType ?? 'whatsapp') as ChannelType;
   const isHistorySync = metadata.ingestMode === 'history-sync';
@@ -1257,33 +1355,43 @@ async function handleMessageReceived(
     return;
   }
 
-  const { message, created } = await services.messages.findOrCreate(chat.id, messageExternalId, {
-    source: isHistorySync ? 'sync' : 'realtime',
-    messageType: mapContentType(payload.content.type),
-    textContent: sanitizeText(payload.content.text),
-    // platformTimestamp is null only for realtime messages without messageTimestamp;
-    // fall back to event.timestamp (≈ now) — acceptable for realtime, not for history-sync
-    // (history-sync null case is already handled above with early return).
-    platformTimestamp: platformTimestamp ?? new Date(eventTimestamp),
-    senderPlatformUserId: truncate(payload.from, 255),
-    senderDisplayName,
-    senderPersonId: personId,
-    senderPlatformIdentityId: platformIdentityId,
-    isFromMe: rawPayload?.isFromMe === true,
-    hasMedia: !!(payload.content.mediaUrl || payload.content.mimeType),
-    mediaMimeType: truncate(payload.content.mimeType, 100),
-    mediaUrl: payload.content.mediaUrl,
-    mediaLocalPath: rawPayload?.mediaLocalPath as string | undefined,
-    replyToExternalId: truncate(payload.replyToId, 255),
-    quotedText: quotedMessage?.conversation as string | undefined,
-    quotedSenderName: await resolveQuotedSenderName(services, chat.id, quotedMessage),
-    // Thread (#889) — previously dropped: threadId rode along in the payload
-    // for per_thread session routing and was never persisted.
-    threadExternalId: truncate(payload.threadId, 255),
-    isThreadBroadcast: rawPayload?.isThreadBroadcast === true,
-    isForwarded: !!(rawPayload?.isForwarded || rawPayload?.forwardingScore),
-    rawPayload,
-  });
+  const { message, created } = await services.messages.findOrCreate(
+    chat.id,
+    messageExternalId,
+    {
+      source: isHistorySync ? 'sync' : 'realtime',
+      messageType: mapContentType(payload.content.type),
+      textContent: sanitizeText(payload.content.text),
+      // platformTimestamp is null only for realtime messages without messageTimestamp;
+      // fall back to event.timestamp (≈ now) — acceptable for realtime, not for history-sync
+      // (history-sync null case is already handled above with early return).
+      platformTimestamp: platformTimestamp ?? new Date(eventTimestamp),
+      senderPlatformUserId: truncate(payload.from, 255),
+      senderDisplayName,
+      senderPersonId: personId,
+      senderPlatformIdentityId: platformIdentityId,
+      isFromMe: rawPayload?.isFromMe === true,
+      hasMedia: !!(payload.content.mediaUrl || payload.content.mimeType),
+      mediaMimeType: truncate(payload.content.mimeType, 100),
+      mediaUrl: payload.content.mediaUrl,
+      mediaLocalPath: rawPayload?.mediaLocalPath as string | undefined,
+      replyToExternalId: truncate(payload.replyToId, 255),
+      quotedText: quotedMessage?.conversation as string | undefined,
+      quotedSenderName: await resolveQuotedSenderName(services, chat.id, quotedMessage),
+      // Thread (#889) — previously dropped: threadId rode along in the payload
+      // for per_thread session routing and was never persisted.
+      threadExternalId: truncate(payload.threadId, 255),
+      isThreadBroadcast: rawPayload?.isThreadBroadcast === true,
+      isForwarded: !!(rawPayload?.isForwarded || rawPayload?.forwardingScore),
+      isEdit: isReceivedEdit(payload),
+      rawPayload,
+    },
+    async (tx) => {
+      if (payload.from) {
+        await services.chats.recordParticipantActivity(chat.id, truncate(payload.from, 255) ?? payload.from, tx);
+      }
+    },
+  );
 
   // Telegram and WhatsApp edits can arrive as "message.received" with a stable externalId.
   // When we detect an edit, update the existing unified message instead of treating it as a duplicate.
@@ -1297,6 +1405,7 @@ async function handleMessageReceived(
     sanitizeText(payload.content.text) ?? undefined,
     platformTimestamp ?? new Date(eventTimestamp),
     payload.from,
+    eventId,
   );
 
   if (created) {
@@ -1313,14 +1422,10 @@ async function handleMessageReceived(
     );
   }
 
-  // Step 6: Record participant activity
-  await maybeRecordParticipantActivity(services, chat.id, payload.from);
-
-  // Step 7/8: Update chat + instance recency (edits should not bump recency)
-  maybeUpdateRecency(
+  // Update instance recency (edits should not bump recency)
+  maybeUpdateInstanceRecency(
     services,
     metadata.instanceId,
-    chat.id,
     rawPayload,
     payload,
     platformTimestamp ?? new Date(eventTimestamp),
@@ -1333,6 +1438,8 @@ async function handleMessageReceived(
  * Log detailed error info for message.received failures
  */
 function logMessageReceivedError(payload: MessageReceivedPayload, error: unknown): void {
+  // A mutation waiting for its target is retried, not failed.
+  if (error instanceof RetryLaterError) return;
   const rawPayload = payload.rawPayload;
   const quotedMsg = rawPayload?.quotedMessage as Record<string, unknown> | undefined;
   const longFields = findLongStrings(rawPayload, 'raw.');
@@ -1447,6 +1554,7 @@ export async function handleReactionState(
   services: Services,
   event: TypedOmniEvent<'reaction.received' | 'reaction.removed'>,
   added: boolean,
+  waits = new MutationWaits(),
 ): Promise<void> {
   const payload = event.payload;
   const metadata = event.metadata;
@@ -1458,9 +1566,10 @@ export async function handleReactionState(
       const chat = await services.chats.findByExternalIdSmart(instanceId, payload.chatId);
       const message = chat ? await services.messages.getByExternalId(chat.id, payload.messageId) : null;
       if (!chat || !message) {
-        log.debug('Target message not found for reaction', { chatId: payload.chatId, messageId: payload.messageId });
+        waitForMutationTarget(event, chat ? 'target' : 'chat', waits);
         return;
       }
+      waits.release(event.id);
 
       if (added) {
         // The chat's channel decides the semantics: on WhatsApp a new emoji
@@ -1482,10 +1591,12 @@ export async function handleReactionState(
       log.debug('Updated message reactions', { messageId: message.id, emoji: payload.emoji, added });
     });
   } catch (error) {
+    if (error instanceof RetryLaterError) throw error;
     log.error('Failed to update message reactions', {
       messageId: payload.messageId,
       error: String(error),
     });
+    throw error;
   }
 }
 
@@ -1494,9 +1605,56 @@ export async function handleReactionState(
 // ============================================================================
 
 /**
+ * Redeliveries before a received or sent message goes to the dead letter. NATS
+ * counts every delivery, including a message pulled and handed back unrun at
+ * shutdown, so each deploy while a message is pending uses one. 9 leaves room
+ * for hand-backs on top of the real attempts. Retry backoff is capped at 30 s,
+ * so a message that always fails reaches the dead letter a few minutes later
+ * than before.
+ */
+export const PERSISTENCE_MAX_RETRIES = 9;
+
+/** A delete, or a passive Slack edit, only mutates a row that already exists. */
+function isExistingOnlyMutation(payload: MessageReceivedPayload, metadata: OmniEvent['metadata']): boolean {
+  return (
+    payload.content.type === 'delete' ||
+    (metadata.channelType === 'slack' &&
+      payload.content.type === 'edit' &&
+      payload.rawPayload?.noAgentDispatch === true)
+  );
+}
+
+/** A stored message.received only needs its journal link checked on redelivery. */
+async function findReceivedStoredCopy(
+  services: Services,
+  payload: MessageReceivedPayload,
+  metadata: OmniEvent['metadata'],
+  instanceId: string,
+  existingOnly: boolean,
+  trustedTenantId: string | null,
+): Promise<JournalLink | null> {
+  if (!isReceivedCopyCandidate(payload, metadata, existingOnly)) return null;
+  return findStoredCopy(
+    services,
+    instanceId,
+    truncate(payload.chatId, 255) ?? payload.chatId,
+    truncate(payload.externalId, 255) ?? payload.externalId,
+    {
+      mediaUrl: payload.content.mediaUrl,
+      mediaMimeType: truncate(payload.content.mimeType, 100),
+      mediaLocalPath: payload.rawPayload?.mediaLocalPath as string | undefined,
+    },
+    trustedTenantId,
+  );
+}
+
+/**
  * Set up message persistence - subscribes to message events and writes to chats/messages tables
  */
 export async function setupMessagePersistence(eventBus: EventBus, services: Services): Promise<void> {
+  const mutationWaits = new MutationWaits();
+  // Reactions wait in their own budget, so a burst of them cannot make a delete ack unapplied.
+  const reactionWaits = new MutationWaits();
   try {
     // Subscribe to message.received with durable consumer for reliability
     // - durable: survives API restarts, resumes from last acked message
@@ -1535,11 +1693,21 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
           const workMetadata = { ...metadata, instanceId };
           // Resolved BEFORE the persistence transaction opens — its own work
           // item, its own scope, G6-gated (see the function's header).
-          const existingOnly =
-            payload.content.type === 'delete' ||
-            (metadata.channelType === 'slack' &&
-              payload.content.type === 'edit' &&
-              payload.rawPayload?.noAgentDispatch === true);
+          const existingOnly = isExistingOnlyMutation(payload, metadata);
+          const stored = await findReceivedStoredCopy(
+            services,
+            payload,
+            metadata,
+            instanceId,
+            existingOnly,
+            trustedTenantId,
+          );
+          if (stored) {
+            // A prior delivery may have committed the message but not its journal link.
+            await linkJournalRow(services.db, trustedTenantId, event.id, stored, true);
+            log.debug('Skipping message.received already stored', { externalId: payload.externalId });
+            return;
+          }
           const identity = existingOnly
             ? null
             : await resolveSenderIdentityForWorkItem(
@@ -1551,18 +1719,22 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
               );
           const journalLink = await runConsumerInTenantContext(services.db, event, () =>
             identity === null
-              ? handleStoredMessageMutation(services, event, instanceId)
-              : handleMessageReceived(services, payload, workMetadata, event.timestamp, trustedTenantId, identity),
+              ? handleStoredMessageMutation(services, event, instanceId, mutationWaits)
+              : handleMessageReceived(
+                  services,
+                  payload,
+                  workMetadata,
+                  event.timestamp,
+                  trustedTenantId,
+                  identity,
+                  isValidUuid(event.id) ? event.id : undefined,
+                ),
           );
           // After commit: the event-persistence consumer races this one, so its
           // journal row may have been written before the chat/person existed
           // (#1035). Own work scope, never the handler's transaction.
           if (journalLink) {
-            await runTenantWorkDb(services.db, trustedTenantId, () =>
-              linkJournalRow(services.db, event.id, journalLink),
-            ).catch((err) => {
-              log.debug('Failed to link journal row (non-critical)', { eventId: event.id, error: String(err) });
-            });
+            await linkJournalRow(services.db, trustedTenantId, event.id, journalLink);
           }
           // Sentry metric: message received count by channel
           if (sentryEnabled()) {
@@ -1587,10 +1759,16 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
       {
         durable: 'message-persistence-received',
         queue: 'message-persistence',
-        maxRetries: 3,
+        maxRetries: PERSISTENCE_MAX_RETRIES,
         retryDelayMs: 1000,
         startFrom: 'first',
-        concurrency: 1, // serial (#1200): a message row must exist before edits/deletes/receipts for it apply
+        ackWaitMs: 15 * 60_000,
+        batchSize: 10,
+        // One chat at a time, in order: a message row must exist before edits and
+        // deletes for it apply (#1200). Different chats run in parallel, because one
+        // serial lane cannot keep up with peak traffic when the DB is remote.
+        concurrency: PERSISTENCE_CONCURRENCY,
+        orderingKey: byChat,
       },
     );
 
@@ -1615,6 +1793,25 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
           const sentInstanceId = metadata.instanceId;
           const sentClassification = classifyEnvelope(metadata);
           const sentTenantId = sentClassification.world === 'tenant' ? sentClassification.tenantId : null;
+
+          if (
+            sentClassification.world !== 'quarantine' &&
+            (await findStoredCopy(
+              services,
+              sentInstanceId,
+              chatExternalId,
+              messageExternalId,
+              {
+                mediaUrl: payload.content.mediaUrl,
+                mediaMimeType: truncate(payload.content.mimeType, 100),
+                mediaLocalPath: payload.content.localPath,
+              },
+              sentTenantId,
+            ))
+          ) {
+            log.debug('Skipping message.sent already stored', { externalId: payload.externalId });
+            return;
+          }
 
           // The chat + message writes are one work item: one worker transaction.
           const { chat, message, created } = await runConsumerInTenantContext(services.db, event, async () => {
@@ -1664,6 +1861,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
               mediaUrl: sentContent.mediaUrl,
               mediaLocalPath: sentContent.mediaLocalPath,
               mediaMetadata: sentContent.mediaMetadata,
+              isEdit: payload.content.type === 'edit',
               rawPayload: sentContent.rawPayload,
               // Reply info - truncate varchar(255) fields
               replyToExternalId: truncate(payload.replyToId, 255),
@@ -1694,18 +1892,6 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
             });
           }
 
-          // Update chat recency — marks lastMessageFromMe=true so the chat no longer
-          // shows as pending/attention-needing after we send a reply.
-          // Unawaited: own worker scope, never the transaction that just committed.
-          runTenantWorkDb(services.db, sentTenantId, () =>
-            services.chats.updateLastMessage(
-              chat.id,
-              sanitizeText(buildSentChatPreview(payload)) ?? '',
-              new Date(event.timestamp),
-              true,
-            ),
-          ).catch((err: unknown) => log.debug('Failed to update chat recency (sent)', { error: String(err) }));
-
           // Track consumer offset after successful processing
           if (metadata.streamSequence) {
             await services.consumerOffsets.updateOffset(
@@ -1726,10 +1912,15 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
       {
         durable: 'message-persistence-sent',
         queue: 'message-persistence',
-        maxRetries: 3,
+        maxRetries: PERSISTENCE_MAX_RETRIES,
         retryDelayMs: 1000,
         startFrom: 'first',
-        concurrency: 1, // serial (#1200): sent-message row must exist before its edits/receipts apply
+        ackWaitMs: 15 * 60_000,
+        batchSize: 10,
+        // One chat at a time, in order: a sent-message row must exist before its
+        // edits apply (#1200). Different chats run in parallel.
+        concurrency: PERSISTENCE_CONCURRENCY,
+        orderingKey: byChat,
       },
     );
 
@@ -1874,23 +2065,31 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
     });
 
     // Subscribe to reaction.received / reaction.removed — per-message reactions (#1033)
-    await eventBus.subscribe('reaction.received', (event) => handleReactionState(services, event, true), {
-      durable: 'message-persistence-reaction-received',
-      queue: 'message-persistence',
-      maxRetries: 2,
-      retryDelayMs: 500,
-      startFrom: 'first',
-      concurrency: 1, // serial (#1200): reaction add/remove of one emoji must apply in order
-    });
+    await eventBus.subscribe(
+      'reaction.received',
+      (event) => handleReactionState(services, event, true, reactionWaits),
+      {
+        durable: 'message-persistence-reaction-received',
+        queue: 'message-persistence',
+        maxRetries: PERSISTENCE_MAX_RETRIES,
+        retryDelayMs: 500,
+        startFrom: 'first',
+        concurrency: 1, // serial (#1200): reaction add/remove of one emoji must apply in order
+      },
+    );
 
-    await eventBus.subscribe('reaction.removed', (event) => handleReactionState(services, event, false), {
-      durable: 'message-persistence-reaction-removed',
-      queue: 'message-persistence',
-      maxRetries: 2,
-      retryDelayMs: 500,
-      startFrom: 'first',
-      concurrency: 1, // serial (#1200): reaction add/remove of one emoji must apply in order
-    });
+    await eventBus.subscribe(
+      'reaction.removed',
+      (event) => handleReactionState(services, event, false, reactionWaits),
+      {
+        durable: 'message-persistence-reaction-removed',
+        queue: 'message-persistence',
+        maxRetries: PERSISTENCE_MAX_RETRIES,
+        retryDelayMs: 500,
+        startFrom: 'first',
+        concurrency: 1, // serial (#1200): reaction add/remove of one emoji must apply in order
+      },
+    );
 
     // Subscribe to instance.connected for post-reconnect backfill detection
     await eventBus.subscribe(

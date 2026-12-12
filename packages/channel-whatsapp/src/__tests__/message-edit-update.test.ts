@@ -99,3 +99,31 @@ describe('WhatsApp message edits via messages.update', () => {
     expect(h.emitReceived).not.toHaveBeenCalled();
   });
 });
+
+describe('WhatsApp deletions via messages.delete', () => {
+  it('a delete addressed by phone carries the LID chat id the original was stored under', async () => {
+    const ev = new EventEmitter();
+    const sock = { ev, presenceSubscribe: mock(async () => {}) } as unknown as Parameters<
+      typeof setupMessageHandlers
+    >[0];
+    const plugin = new WhatsAppPlugin();
+    const handleDeleted = mock(async () => {});
+    (plugin as unknown as { handleMessageDeleted: typeof handleDeleted }).handleMessageDeleted = handleDeleted;
+    // Mapping learned from an earlier message of this contact.
+    const phone = '5511999998888@s.whatsapp.net';
+    const lid = '123456789012345@lid';
+    (plugin as unknown as { lidMappingCache: Map<string, Map<string, string>> }).lidMappingCache.set(
+      'inst-1',
+      new Map([
+        [lid, phone],
+        [phone, lid],
+      ]),
+    );
+    setupMessageHandlers(sock, plugin, 'inst-1');
+    ev.emit('messages.delete', {
+      keys: [{ id: 'ORIG1', remoteJid: phone, fromMe: false }],
+    });
+    await flush();
+    expect(handleDeleted).toHaveBeenCalledWith('inst-1', 'ORIG1', lid, false);
+  });
+});

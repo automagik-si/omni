@@ -191,6 +191,12 @@ export interface CreateMessageOptions {
   isThreadBroadcast?: boolean;
   // Actor FK
   senderAgentId?: string | null;
+  /**
+   * An edit event stored as its own row (WhatsApp and Discord give it a fresh
+   * externalId). It carries the edit time, not the time of a new message, so it
+   * leaves the chat summary as it is.
+   */
+  isEdit?: boolean;
   // Raw data
   rawPayload?: Record<string, unknown>;
   // Event links (optional - only for realtime)
@@ -208,6 +214,16 @@ const MEDIA_BADGES: Record<string, string> = {
   location: '[Location]',
   poll: '[Poll]',
 };
+
+/**
+ * A platform timestamp ahead of Omni's clock is read as now. With any allowance
+ * above zero, a reply sent inside it would lose to the future-stamped message
+ * and the chat would read "lead waiting".
+ */
+function clampFuture(timestamp: Date): Date {
+  const now = Date.now();
+  return timestamp.getTime() > now ? new Date(now) : timestamp;
+}
 
 /** Build a rich preview string for the chat's lastMessagePreview */
 function buildMessagePreview(options: CreateMessageOptions): string {
@@ -281,6 +297,31 @@ function dropOtherEmojisOfUser(
     }
   }
   return { kept, counts: newCounts, dropped: reactions.length - kept.length };
+}
+
+function buildEditUpdate(
+  message: Message,
+  newText: string,
+  editedAt: Date,
+  editedBy: string | undefined,
+  history: boolean,
+): Partial<NewMessage> | null {
+  const editEntry: EditHistoryEntry = { text: newText, at: editedAt.toISOString(), by: editedBy };
+  const currentHistory = (message.editHistory as EditHistoryEntry[]) ?? [];
+  if (history && currentHistory.some((entry) => entry.at === editEntry.at && entry.text === newText)) return null;
+  const newHistory = [...currentHistory, editEntry];
+  if (history) newHistory.sort((a, b) => a.at.localeCompare(b.at));
+  const keepLatest = history && message.editedAt && message.editedAt > editedAt;
+
+  return {
+    textContent: keepLatest ? message.textContent : newText,
+    status: history && message.deletedAt ? 'deleted' : 'edited',
+    editCount: message.editCount + 1,
+    originalText: message.editCount === 0 ? message.textContent : message.originalText,
+    editHistory: newHistory,
+    editedAt: keepLatest ? message.editedAt : editedAt,
+    updatedAt: new Date(),
+  };
 }
 
 export class MessageService {
@@ -565,6 +606,31 @@ export class MessageService {
     return result ?? null;
   }
 
+  async findStoredInInstanceChat(instanceId: string, chatExternalId: string, externalId: string) {
+    const [result] = await this.db
+      .select({
+        id: messages.id,
+        chatUuid: chats.id,
+        canonicalChatId: chats.canonicalId,
+        personId: messages.senderPersonId,
+        mediaUrl: messages.mediaUrl,
+        mediaMimeType: messages.mediaMimeType,
+        mediaLocalPath: messages.mediaLocalPath,
+      })
+      .from(messages)
+      .innerJoin(chats, eq(chats.id, messages.chatId))
+      .where(
+        and(
+          eq(chats.instanceId, instanceId),
+          or(eq(chats.externalId, chatExternalId), eq(chats.canonicalId, chatExternalId)),
+          eq(messages.externalId, externalId),
+        ),
+      )
+      .limit(1);
+
+    return result ?? null;
+  }
+
   /** The Slack adapter stores each upload under <message ts>-file-<file id>. */
   async getSlackMessageParts(chatId: string, ts: string): Promise<Pick<Message, 'id' | 'deletedAt'>[]> {
     return this.db
@@ -697,9 +763,9 @@ export class MessageService {
   }
 
   /**
-   * Create a new message
+   * Create a message and run onCreate's database writes in the same transaction.
    */
-  async create(options: CreateMessageOptions): Promise<Message> {
+  async create(options: CreateMessageOptions, onCreate?: (tx: Database) => Promise<void>): Promise<Message> {
     return this.db.transaction(async (tx) => {
       // Insert message
       const [created] = await tx
@@ -751,29 +817,36 @@ export class MessageService {
         throw new Error('Failed to create message');
       }
 
-      // Update chat stats (in same transaction - ATOMIC)
+      // Chat summary, in the same transaction as the message: the only writer of
+      // last_message_at / _preview / _from_me for stored messages.
+      // Newer-only for every source: a late delivery (backlog, redelivery, history
+      // sync) must not roll back the summary of a newer message. On an equal
+      // timestamp an outbound message wins, so a tie never reads as "lead waiting".
+      // The comparison assumes both directions carry comparable clocks: outbound
+      // uses Omni's clock in ms; inbound uses the platform's time, which is Omni's
+      // receive time on GupShup but whole seconds on Baileys, where an inbound
+      // within 1 s after a send can lose to it. The clamp uses the clock at write
+      // time, so a future-stamped message stored late in a backlog is not caught.
+      // An edit stored as its own row carries the edit time and moves nothing.
       const preview = buildMessagePreview(options);
-      const timestamp = options.platformTimestamp.toISOString();
-      const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp}`;
+      const isFromMe = options.isFromMe ?? false;
+      const timestamp = clampFuture(options.platformTimestamp).toISOString();
+      const newer = options.isEdit
+        ? sql`false`
+        : sql`(${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${chats.lastMessageAt} = ${timestamp} AND ${isFromMe}))`;
       await tx
         .update(chats)
         .set({
-          // History arrives backwards. Compare against the row being updated so
-          // an older insert cannot replace a concurrent live message's summary.
-          lastMessageAt:
-            options.source === 'sync'
-              ? sql`CASE WHEN ${newer} THEN ${timestamp} ELSE ${chats.lastMessageAt} END`
-              : options.platformTimestamp,
-          lastMessagePreview:
-            options.source === 'sync'
-              ? sql`CASE WHEN ${newer} THEN ${preview} ELSE ${chats.lastMessagePreview} END`
-              : preview,
+          lastMessageAt: sql`CASE WHEN ${newer} THEN ${timestamp} ELSE ${chats.lastMessageAt} END`,
+          lastMessagePreview: sql`CASE WHEN ${newer} THEN ${preview} ELSE ${chats.lastMessagePreview} END`,
+          lastMessageFromMe: sql`CASE WHEN ${newer} THEN ${isFromMe} ELSE ${chats.lastMessageFromMe} END`,
           messageCount: sql`${chats.messageCount} + 1`,
           // Unread count is managed by platform-native events (chat.unread-updated)
           updatedAt: new Date(),
         })
         .where(eq(chats.id, options.chatId));
 
+      await onCreate?.(tx as unknown as Database);
       return created;
     });
   }
@@ -831,6 +904,7 @@ export class MessageService {
     chatId: string,
     externalId: string,
     defaults: Omit<CreateMessageOptions, 'chatId' | 'externalId'>,
+    onCreate?: (tx: Database) => Promise<void>,
   ): Promise<{ message: Message; created: boolean }> {
     const existing = await this.getByExternalId(chatId, externalId);
 
@@ -846,11 +920,14 @@ export class MessageService {
       return { message: existing, created: false };
     }
 
-    const message = await this.create({
-      chatId,
-      externalId,
-      ...defaults,
-    });
+    const message = await this.create(
+      {
+        chatId,
+        externalId,
+        ...defaults,
+      },
+      onCreate,
+    );
 
     return { message, created: true };
   }
@@ -876,6 +953,17 @@ export class MessageService {
   // Edit Tracking
   // =========================================================================
 
+  private async withLockedMessage(
+    id: string,
+    mutate: (tx: Database, message: Message) => Promise<Message>,
+  ): Promise<Message> {
+    return this.db.transaction(async (tx) => {
+      const [message] = await tx.select().from(messages).where(eq(messages.id, id)).limit(1).for('update');
+      if (!message) throw new NotFoundError('Message', id);
+      return mutate(tx as unknown as Database, message);
+    });
+  }
+
   /**
    * Record a message edit
    */
@@ -887,45 +975,32 @@ export class MessageService {
     latestEventId?: string,
     history = false,
   ): Promise<Message> {
-    const message = await this.getById(id);
+    return this.withLockedMessage(id, async (tx, message) => {
+      const raw = message.rawPayload ?? {};
+      const receipts = Array.isArray(raw.liveEditEventIds)
+        ? raw.liveEditEventIds.filter((eventId): eventId is string => typeof eventId === 'string')
+        : [];
+      if (latestEventId && receipts.includes(latestEventId)) return message;
 
-    // Build edit history entry
-    const editEntry: EditHistoryEntry = {
-      text: newText,
-      at: editedAt.toISOString(),
-      by: editedBy,
-    };
+      const update = buildEditUpdate(message, newText, editedAt, editedBy, history);
+      if (!update) return message;
 
-    // Get current edit history or initialize
-    const currentHistory = (message.editHistory as EditHistoryEntry[]) ?? [];
-    if (history && currentHistory.some((entry) => entry.at === editEntry.at && entry.text === newText)) return message;
-    const newHistory = [...currentHistory, editEntry];
-    if (history) newHistory.sort((a, b) => a.at.localeCompare(b.at));
-    const keepLatest = history && message.editedAt && message.editedAt > editedAt;
+      const [updated] = await tx
+        .update(messages)
+        .set({
+          ...update,
+          latestEventId: latestEventId ?? message.latestEventId,
+          rawPayload: latestEventId ? { ...raw, liveEditEventIds: [...receipts, latestEventId] } : message.rawPayload,
+        })
+        .where(eq(messages.id, id))
+        .returning();
 
-    // If this is the first edit, save original text
-    const originalText = message.editCount === 0 ? message.textContent : message.originalText;
+      if (!updated) {
+        throw new NotFoundError('Message', id);
+      }
 
-    const [updated] = await this.db
-      .update(messages)
-      .set({
-        textContent: keepLatest ? message.textContent : newText,
-        status: (history && message.deletedAt ? 'deleted' : 'edited') as MessageStatus,
-        editCount: message.editCount + 1,
-        originalText,
-        editHistory: newHistory,
-        editedAt: keepLatest ? message.editedAt : editedAt,
-        latestEventId: latestEventId ?? message.latestEventId,
-        updatedAt: new Date(),
-      })
-      .where(eq(messages.id, id))
-      .returning();
-
-    if (!updated) {
-      throw new NotFoundError('Message', id);
-    }
-
-    return updated;
+      return updated;
+    });
   }
 
   // =========================================================================
@@ -947,61 +1022,61 @@ export class MessageService {
     channel?: ChannelType,
     at?: Date,
   ): Promise<Message> {
-    const message = await this.getById(id);
+    return this.withLockedMessage(id, async (tx, message) => {
+      const reactionEntry: ReactionInfo = {
+        ...reaction,
+        at: (at ?? new Date()).toISOString(),
+      };
 
-    const reactionEntry: ReactionInfo = {
-      ...reaction,
-      at: (at ?? new Date()).toISOString(),
-    };
+      // Get current reactions or initialize
+      const storedReactions = (message.reactions as ReactionInfo[]) ?? [];
+      const storedCounts = (message.reactionCounts as Record<string, number>) ?? {};
 
-    // Get current reactions or initialize
-    const storedReactions = (message.reactions as ReactionInfo[]) ?? [];
-    const storedCounts = (message.reactionCounts as Record<string, number>) ?? {};
+      // One reaction per user per message: the user's other emojis go away.
+      const replacesPrevious = channel !== undefined && SINGLE_REACTION_PER_USER_CHANNELS.has(channel);
+      const {
+        kept: currentReactions,
+        counts: currentCounts,
+        dropped,
+      } = replacesPrevious
+        ? dropOtherEmojisOfUser(storedReactions, storedCounts, reaction.platformUserId, reaction.emoji)
+        : { kept: storedReactions, counts: storedCounts, dropped: 0 };
 
-    // One reaction per user per message: the user's other emojis go away.
-    const replacesPrevious = channel !== undefined && SINGLE_REACTION_PER_USER_CHANNELS.has(channel);
-    const {
-      kept: currentReactions,
-      counts: currentCounts,
-      dropped,
-    } = replacesPrevious
-      ? dropOtherEmojisOfUser(storedReactions, storedCounts, reaction.platformUserId, reaction.emoji)
-      : { kept: storedReactions, counts: storedCounts, dropped: 0 };
+      // Check if this user already has this reaction
+      const existingIndex = currentReactions.findIndex(
+        (r) => r.platformUserId === reaction.platformUserId && r.emoji === reaction.emoji,
+      );
 
-    // Check if this user already has this reaction
-    const existingIndex = currentReactions.findIndex(
-      (r) => r.platformUserId === reaction.platformUserId && r.emoji === reaction.emoji,
-    );
+      if (existingIndex >= 0 && dropped === 0) {
+        // Already exists, no change needed
+        return message;
+      }
 
-    if (existingIndex >= 0 && dropped === 0) {
-      // Already exists, no change needed
-      return message;
-    }
+      const newReactions = existingIndex >= 0 ? currentReactions : [...currentReactions, reactionEntry];
 
-    const newReactions = existingIndex >= 0 ? currentReactions : [...currentReactions, reactionEntry];
+      // Update reaction counts
+      const newCounts = { ...currentCounts };
+      if (existingIndex < 0) {
+        newCounts[reaction.emoji] = (newCounts[reaction.emoji] ?? 0) + 1;
+      }
 
-    // Update reaction counts
-    const newCounts = { ...currentCounts };
-    if (existingIndex < 0) {
-      newCounts[reaction.emoji] = (newCounts[reaction.emoji] ?? 0) + 1;
-    }
+      const [updated] = await tx
+        .update(messages)
+        .set({
+          reactions: newReactions,
+          reactionCounts: newCounts,
+          latestEventId: latestEventId ?? message.latestEventId,
+          updatedAt: new Date(),
+        })
+        .where(eq(messages.id, id))
+        .returning();
 
-    const [updated] = await this.db
-      .update(messages)
-      .set({
-        reactions: newReactions,
-        reactionCounts: newCounts,
-        latestEventId: latestEventId ?? message.latestEventId,
-        updatedAt: new Date(),
-      })
-      .where(eq(messages.id, id))
-      .returning();
+      if (!updated) {
+        throw new NotFoundError('Message', id);
+      }
 
-    if (!updated) {
-      throw new NotFoundError('Message', id);
-    }
-
-    return updated;
+      return updated;
+    });
   }
 
   /**
@@ -1011,41 +1086,41 @@ export class MessageService {
    * removal without saying which emoji went away.
    */
   async removeReaction(id: string, platformUserId: string, emoji: string, latestEventId?: string): Promise<Message> {
-    const message = await this.getById(id);
+    return this.withLockedMessage(id, async (tx, message) => {
+      const currentReactions = (message.reactions as ReactionInfo[]) ?? [];
+      const newReactions = currentReactions.filter(
+        (r) => !(r.platformUserId === platformUserId && (emoji === '' || r.emoji === emoji)),
+      );
 
-    const currentReactions = (message.reactions as ReactionInfo[]) ?? [];
-    const newReactions = currentReactions.filter(
-      (r) => !(r.platformUserId === platformUserId && (emoji === '' || r.emoji === emoji)),
-    );
-
-    // Update reaction counts
-    const currentCounts = (message.reactionCounts as Record<string, number>) ?? {};
-    const newCounts = { ...currentCounts };
-    for (const removed of currentReactions.filter((r) => !newReactions.includes(r))) {
-      const count = (newCounts[removed.emoji] ?? 0) - 1;
-      if (count > 0) {
-        newCounts[removed.emoji] = count;
-      } else {
-        delete newCounts[removed.emoji];
+      // Update reaction counts
+      const currentCounts = (message.reactionCounts as Record<string, number>) ?? {};
+      const newCounts = { ...currentCounts };
+      for (const removed of currentReactions.filter((r) => !newReactions.includes(r))) {
+        const count = (newCounts[removed.emoji] ?? 0) - 1;
+        if (count > 0) {
+          newCounts[removed.emoji] = count;
+        } else {
+          delete newCounts[removed.emoji];
+        }
       }
-    }
 
-    const [updated] = await this.db
-      .update(messages)
-      .set({
-        reactions: newReactions,
-        reactionCounts: Object.keys(newCounts).length > 0 ? newCounts : null,
-        latestEventId: latestEventId ?? message.latestEventId,
-        updatedAt: new Date(),
-      })
-      .where(eq(messages.id, id))
-      .returning();
+      const [updated] = await tx
+        .update(messages)
+        .set({
+          reactions: newReactions,
+          reactionCounts: Object.keys(newCounts).length > 0 ? newCounts : null,
+          latestEventId: latestEventId ?? message.latestEventId,
+          updatedAt: new Date(),
+        })
+        .where(eq(messages.id, id))
+        .returning();
 
-    if (!updated) {
-      throw new NotFoundError('Message', id);
-    }
+      if (!updated) {
+        throw new NotFoundError('Message', id);
+      }
 
-    return updated;
+      return updated;
+    });
   }
 
   // =========================================================================
