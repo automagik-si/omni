@@ -196,6 +196,8 @@ async function dispatchLocation(
 // ============================================================================
 
 export class NonStreamingSender implements StreamSender {
+  private aborted = false;
+
   constructor(
     private readonly bot: TelegramBotLike,
     private readonly chatId: string,
@@ -217,6 +219,7 @@ export class NonStreamingSender implements StreamSender {
     const chunks = splitMessage(text, 4096);
     let isFirst = true;
     for (const chunk of chunks) {
+      if (this.aborted) return;
       if (!chunk) continue;
       await this.bot.api.sendMessage(this.chatId, chunk, {
         ...(isFirst && this.replyToMessageId ? { reply_parameters: { message_id: this.replyToMessageId } } : {}),
@@ -231,7 +234,7 @@ export class NonStreamingSender implements StreamSender {
   }
 
   async abort(): Promise<void> {
-    // Nothing to abort — no messages were sent
+    this.aborted = true;
   }
 }
 

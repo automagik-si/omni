@@ -24,9 +24,8 @@
  *             `template.status_changed`.
  *           - coexistence fields (`smb_message_echoes`, `history`,
  *             `smb_app_state_sync`): see the Coexistence section below.
- *       e. ALWAYS respond 200/204 — Meta de-activates the app after
- *          repeated non-2xx. Unknown phone_number_ids are logged + 200, NOT
- *          4xx'd.
+ *       e. Respond 503 after the whole batch on retryable publish failures.
+ *          Unknown phone_number_ids and permanent failures are logged + 200.
  *
  * Reference: docs/architecture/plugin-system.md + TalkFlow
  * `meta_webhook_routes.py` (Python original).
@@ -141,9 +140,7 @@ export async function handleMetaWebhook(
     return new Response('OK', { status: 200 });
   }
 
-  try {
-    await processValidatedPayload(plugin, validated.data);
-  } catch {
+  if (!(await processValidatedPayload(plugin, validated.data))) {
     return new Response('Service unavailable', { status: 503 });
   }
 
@@ -263,8 +260,9 @@ function instancesAddressed(plugin: WhatsAppBusinessPlugin, address: ChangeAddre
   return plugin.findInstancesByWabaId(address.wabaId).map(([, state]) => state);
 }
 
-async function processValidatedPayload(plugin: WhatsAppBusinessPlugin, payload: MetaWebhookPayload): Promise<void> {
+async function processValidatedPayload(plugin: WhatsAppBusinessPlugin, payload: MetaWebhookPayload): Promise<boolean> {
   const logger = plugin.getLogger();
+  let complete = true;
 
   for (const entry of payload.entry) {
     // `entry.id` is the WABA id for WABA-scoped fields (alerts, account_update,
@@ -272,9 +270,15 @@ async function processValidatedPayload(plugin: WhatsAppBusinessPlugin, payload: 
     // it for the App id instead — we only consume it as a WABA hint and the
     // alert resolver tolerates a no-match by short-circuiting.
     for (const change of entry.changes) {
-      await processChange(plugin, change, entry.id, logger);
+      try {
+        await processChange(plugin, change, entry.id, logger);
+      } catch {
+        // Meta retries the entire webhook. Still attempt unrelated changes on this delivery.
+        complete = false;
+      }
     }
   }
+  return complete;
 }
 
 /** Meta webhook fields that are scoped to a WABA (no phone_number_id). */
@@ -559,8 +563,11 @@ async function processMessagesChange(
     ? (value.contacts as Array<{ profile?: { name?: string }; wa_id?: string }>)
     : undefined;
 
-  await emitInboundMessages(plugin, instanceId, messages, contacts, state.dedupeCache, logger);
-  await emitStatusUpdates(plugin, instanceId, statuses, logger);
+  try {
+    await emitInboundMessages(plugin, instanceId, messages, contacts, state.dedupeCache, logger);
+  } finally {
+    await emitStatusUpdates(plugin, instanceId, statuses, logger);
+  }
 }
 
 // --- Inbound messages ---

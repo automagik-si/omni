@@ -606,14 +606,13 @@ export class MessageService {
     return result ?? null;
   }
 
-  async findStoredInInstanceChat(
-    instanceId: string,
-    chatExternalId: string,
-    externalId: string,
-  ): Promise<Pick<Message, 'id' | 'mediaUrl' | 'mediaMimeType' | 'mediaLocalPath'> | null> {
+  async findStoredInInstanceChat(instanceId: string, chatExternalId: string, externalId: string) {
     const [result] = await this.db
       .select({
         id: messages.id,
+        chatUuid: chats.id,
+        canonicalChatId: chats.canonicalId,
+        personId: messages.senderPersonId,
         mediaUrl: messages.mediaUrl,
         mediaMimeType: messages.mediaMimeType,
         mediaLocalPath: messages.mediaLocalPath,

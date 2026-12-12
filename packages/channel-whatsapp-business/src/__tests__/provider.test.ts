@@ -225,6 +225,27 @@ describe('Meta-compatible provider (Kapso)', () => {
       expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.steady', 'wamid.flaky']);
     });
 
+    test('a failed inbound publish still lets statuses, later changes and later entries through before retry', async () => {
+      const payload = JSON.parse(inboundBody(META_PHONE_ID, 'wamid.retry'));
+      const first = payload.entry[0];
+      first.changes[0].value.statuses = [
+        { id: 'wamid.sent', status: 'delivered', recipient_id: CUSTOMER, timestamp: '1739230999' },
+      ];
+      first.changes.push(JSON.parse(inboundBody(META_PHONE_ID, 'wamid.change')).entry[0].changes[0]);
+      payload.entry.push(JSON.parse(inboundBody(META_PHONE_ID, 'wamid.entry')).entry[0]);
+      const body = JSON.stringify(payload);
+      const signature = `sha256=${await hmacHex(body, APP_SECRET)}`;
+      spyOn(bus, 'publish').mockRejectedValueOnce(new Error('bus down'));
+      const deliver = () => handleMetaWebhook(post(body, { 'x-hub-signature-256': signature }), plugin, APP_SECRET, '');
+      expect((await deliver()).status).toBe(503);
+      expect(bus.published.some((e) => e.type === 'message.delivered' && e.payload.externalId === 'wamid.sent')).toBe(
+        true,
+      );
+      expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.change', 'wamid.entry']);
+      expect((await deliver()).status).toBe(200);
+      expect(received().map((e) => e.payload.externalId)).toEqual(['wamid.change', 'wamid.entry', 'wamid.retry']);
+    });
+
     test('a Kapso-signed Meta-format webhook verifies and dispatches (no META_APP_SECRET needed)', async () => {
       const body = inboundBody(KAPSO_PHONE_ID, 'wamid.kapso-1');
       const response = await handleMetaWebhook(

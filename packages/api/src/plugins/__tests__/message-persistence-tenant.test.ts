@@ -113,7 +113,8 @@ function servicesWith(db: unknown, seen: Observation[]) {
         observe('chats.findOrCreateParticipant');
         return { participant: { displayName: null } };
       },
-      recordParticipantActivity: async () => {
+      recordParticipantActivity: async (_chatId: string, _from: string, tx: unknown) => {
+        expect(tx).toBe(currentTenantScope()?.tx ?? db);
         observe('chats.recordParticipantActivity');
         return undefined;
       },
@@ -123,8 +124,14 @@ function servicesWith(db: unknown, seen: Observation[]) {
         observe('messages.findStoredInInstanceChat');
         return null;
       },
-      findOrCreate: async () => {
+      findOrCreate: async (
+        _chatId: string,
+        _externalId: string,
+        _defaults: unknown,
+        onCreate?: (tx: unknown) => Promise<void>,
+      ) => {
         observe('messages.findOrCreate');
+        await onCreate?.(currentTenantScope()?.tx ?? db);
         return { message: { id: 'message-uuid' }, created: true };
       },
       getByExternalId: async () => {
@@ -211,6 +218,9 @@ describe('message-persistence worker-tenant boundary (G5, ADR-0008)', () => {
       seen.filter((o) => o.call === 'chats.findOrCreate' || o.call === 'messages.findOrCreate').map((o) => o.tx),
     );
     expect(awaitedTxs.size).toBe(1);
+    const handlerTx = seen.find((o) => o.call === 'messages.findOrCreate')?.tx;
+    expect(handlerTx).toBeTruthy();
+    expect(seen.find((o) => o.call === 'chats.recordParticipantActivity')?.tx).toBe(handlerTx);
   });
 
   test('THE TRAP: fire-and-forget writes run in their OWN worker transaction, never the handler transaction', async () => {

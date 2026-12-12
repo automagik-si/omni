@@ -69,7 +69,7 @@ import { classifyEnvelope, createLogger, isValidUuid } from '@omni/core';
 import type { ChannelType, ChatType, Database, MessageType } from '@omni/db';
 import { omniEvents } from '@omni/db';
 import * as Sentry from '@sentry/bun';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { sentryEnabled } from '../lib/sentry-scrub';
 import type { Services } from '../services';
@@ -916,22 +916,22 @@ function maybeUpdateInstanceRecency(
   });
 }
 
-async function isStoredCopy(
+async function findStoredCopy(
   services: Services,
   instanceId: string,
   chatExternalId: string,
   messageExternalId: string,
   media: { mediaUrl?: string; mediaMimeType?: string; mediaLocalPath?: string },
   trustedTenantId: string | null,
-): Promise<boolean> {
+): Promise<JournalLink | null> {
   const stored = await runTenantWorkDb(services.db, trustedTenantId, () =>
     services.messages.findStoredInInstanceChat(instanceId, chatExternalId, messageExternalId),
   );
-  if (!stored) return false;
-  if (media.mediaUrl && !stored.mediaUrl) return false;
-  if (media.mediaMimeType && !stored.mediaMimeType) return false;
-  if (media.mediaLocalPath && !stored.mediaLocalPath) return false;
-  return true;
+  if (!stored) return null;
+  if (media.mediaUrl && !stored.mediaUrl) return null;
+  if (media.mediaMimeType && !stored.mediaMimeType) return null;
+  if (media.mediaLocalPath && !stored.mediaLocalPath) return null;
+  return stored;
 }
 
 /**
@@ -1006,7 +1006,7 @@ export class MutationWaits {
     return true;
   }
 
-  /** Give back the place of a mutation that found its target. */
+  /** Give back the place of a mutation that found its target or stopped waiting. */
   release(eventId: string): void {
     this.until.delete(eventId);
   }
@@ -1026,6 +1026,7 @@ function waitForMutationTarget(
     return;
   }
   if (attempt === undefined || attempt >= MUTATION_TARGET_ATTEMPTS) {
+    waits.release(event.id);
     log.info('Mutation target not found, not applied', { eventId: event.id, missing, attempt });
     return;
   }
@@ -1098,16 +1099,26 @@ async function handleStoredMessageMutation(
  * `eventId`. Idempotent; a no-op when the journal row does not exist yet
  * (then event-persistence resolves the link itself at insert time).
  */
-async function linkJournalRow(db: Database, eventId: string, link: JournalLink): Promise<void> {
+async function linkJournalRow(
+  db: Database,
+  tenantId: string | null,
+  eventId: string,
+  link: JournalLink,
+  onlyUnlinked = false,
+): Promise<void> {
   if (!isValidUuid(eventId)) return;
-  await scopedHandle(db)
-    .update(omniEvents)
-    .set({
-      chatUuid: link.chatUuid,
-      canonicalChatId: link.canonicalChatId,
-      personId: sql`coalesce(${omniEvents.personId}, ${link.personId})`,
-    })
-    .where(eq(omniEvents.id, eventId));
+  await runTenantWorkDb(db, tenantId, async () => {
+    await scopedHandle(db)
+      .update(omniEvents)
+      .set({
+        chatUuid: link.chatUuid,
+        canonicalChatId: link.canonicalChatId,
+        personId: sql`coalesce(${omniEvents.personId}, ${link.personId})`,
+      })
+      .where(and(eq(omniEvents.id, eventId), onlyUnlinked ? isNull(omniEvents.chatUuid) : undefined));
+  }).catch((err) => {
+    log.debug('Failed to link journal row (non-critical)', { eventId, error: String(err) });
+  });
 }
 
 const WHATSAPP_PHONE_JID_SUFFIX = '@s.whatsapp.net';
@@ -1613,17 +1624,17 @@ function isExistingOnlyMutation(payload: MessageReceivedPayload, metadata: OmniE
   );
 }
 
-/** A redelivered message.received whose row is already stored needs no second write. */
-async function isReceivedStoredCopy(
+/** A stored message.received only needs its journal link checked on redelivery. */
+async function findReceivedStoredCopy(
   services: Services,
   payload: MessageReceivedPayload,
   metadata: OmniEvent['metadata'],
   instanceId: string,
   existingOnly: boolean,
   trustedTenantId: string | null,
-): Promise<boolean> {
-  if (!isReceivedCopyCandidate(payload, metadata, existingOnly)) return false;
-  return isStoredCopy(
+): Promise<JournalLink | null> {
+  if (!isReceivedCopyCandidate(payload, metadata, existingOnly)) return null;
+  return findStoredCopy(
     services,
     instanceId,
     truncate(payload.chatId, 255) ?? payload.chatId,
@@ -1683,7 +1694,17 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
           // Resolved BEFORE the persistence transaction opens — its own work
           // item, its own scope, G6-gated (see the function's header).
           const existingOnly = isExistingOnlyMutation(payload, metadata);
-          if (await isReceivedStoredCopy(services, payload, metadata, instanceId, existingOnly, trustedTenantId)) {
+          const stored = await findReceivedStoredCopy(
+            services,
+            payload,
+            metadata,
+            instanceId,
+            existingOnly,
+            trustedTenantId,
+          );
+          if (stored) {
+            // A prior delivery may have committed the message but not its journal link.
+            await linkJournalRow(services.db, trustedTenantId, event.id, stored, true);
             log.debug('Skipping message.received already stored', { externalId: payload.externalId });
             return;
           }
@@ -1713,11 +1734,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
           // journal row may have been written before the chat/person existed
           // (#1035). Own work scope, never the handler's transaction.
           if (journalLink) {
-            await runTenantWorkDb(services.db, trustedTenantId, () =>
-              linkJournalRow(services.db, event.id, journalLink),
-            ).catch((err) => {
-              log.debug('Failed to link journal row (non-critical)', { eventId: event.id, error: String(err) });
-            });
+            await linkJournalRow(services.db, trustedTenantId, event.id, journalLink);
           }
           // Sentry metric: message received count by channel
           if (sentryEnabled()) {
@@ -1779,7 +1796,7 @@ export async function setupMessagePersistence(eventBus: EventBus, services: Serv
 
           if (
             sentClassification.world !== 'quarantine' &&
-            (await isStoredCopy(
+            (await findStoredCopy(
               services,
               sentInstanceId,
               chatExternalId,

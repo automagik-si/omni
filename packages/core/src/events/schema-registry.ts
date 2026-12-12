@@ -145,6 +145,7 @@ const MODELED_OR_ANNOTATION_KEYWORDS = new Set([
   'required',
   'title',
   'description',
+  'format',
   '$comment',
   'default',
   'examples',

@@ -90,6 +90,17 @@ describe('checkSchemaCompatibility (additive-optional evolution rule)', () => {
     expect(checkSchemaCompatibility(previous, next).compatible).toBe(false);
   });
 
+  test('format is an annotation, while a changed pattern still constrains the payload', () => {
+    const previous = { type: 'string', format: 'date' };
+    const next = { ...previous, format: 'email' };
+    expect(validateEventPayload(previous, 'example').valid).toBe(true);
+    expect(validateEventPayload(next, 'example').valid).toBe(true);
+    expect(checkSchemaCompatibility(previous, next)).toEqual({ compatible: true, reasons: [] });
+    const tightened = { ...next, pattern: '^x' };
+    expect(validateEventPayload(tightened, 'example').valid).toBe(false);
+    expect(checkSchemaCompatibility(previous, tightened).compatible).toBe(false);
+  });
+
   test('refuses changing an unmodeled constraint that rejects an old payload', () => {
     const previous = { type: 'object', minProperties: 1 };
     const next = { ...previous, minProperties: 2 };

@@ -19,6 +19,7 @@ async function harness(stored: Record<string, unknown> | null) {
   }));
   const findOrCreateMessage = mock(async () => ({ message: { id: 'message-uuid' }, created: false }));
   const updateOffset = mock(async () => undefined);
+  const setJournalLink = mock((_values: unknown) => ({ where: async () => [] }));
 
   await setupMessagePersistence(
     {
@@ -27,7 +28,7 @@ async function harness(stored: Record<string, unknown> | null) {
       },
     } as unknown as EventBus,
     {
-      db: { update: () => ({ set: () => ({ where: async () => [] }) }) },
+      db: { update: () => ({ set: setJournalLink }) },
       chats: {
         findByExternalIdSmart: async () => null,
         findOrCreate: findOrCreateChat,
@@ -53,7 +54,15 @@ async function harness(stored: Record<string, unknown> | null) {
     if (!h) throw new Error(`no handler for ${type}`);
     return h;
   };
-  return { handler, findStored, findOrCreateIdentity, findOrCreateChat, findOrCreateMessage, updateOffset };
+  return {
+    handler,
+    findStored,
+    findOrCreateIdentity,
+    findOrCreateChat,
+    findOrCreateMessage,
+    updateOffset,
+    setJournalLink,
+  };
 }
 
 function received(content: Record<string, unknown>, metadata: Record<string, unknown> = {}, raw = {}) {
@@ -80,6 +89,21 @@ describe('message persistence skips a redelivered copy already stored', () => {
     await h.handler('message.received')(received({ type: 'text', text: 'oi' }));
 
     expect(h.findStored).toHaveBeenCalledWith('instance-1', '5511999999999', 'wamid-1');
+    expect(h.findOrCreateIdentity).not.toHaveBeenCalled();
+    expect(h.findOrCreateChat).not.toHaveBeenCalled();
+    expect(h.findOrCreateMessage).not.toHaveBeenCalled();
+    expect(h.updateOffset).not.toHaveBeenCalled();
+  });
+
+  test('redelivery repairs the journal link if interrupted after message commit', async () => {
+    const link = { chatUuid: 'chat-uuid', canonicalChatId: 'canonical-chat' };
+    const h = await harness({ id: 'message-uuid', ...link, personId: 'person-uuid' });
+    const event = received({ type: 'text', text: 'oi' }, { deliveryAttempt: 2 });
+    event.id = '3f8b1c2e-5d4a-4b6c-9e7f-0a1b2c3d4e5f';
+    await h.handler('message.received')(event);
+
+    expect(h.setJournalLink).toHaveBeenCalledTimes(1);
+    expect(h.setJournalLink.mock.calls[0]?.[0]).toMatchObject(link);
     expect(h.findOrCreateIdentity).not.toHaveBeenCalled();
     expect(h.findOrCreateChat).not.toHaveBeenCalled();
     expect(h.findOrCreateMessage).not.toHaveBeenCalled();

@@ -243,6 +243,12 @@ describe('a deletion that arrives before its target row', () => {
     const again = numbered(0);
     again.metadata.deliveryAttempt = 2;
     await expect(h.receive(again)).rejects.toBeInstanceOf(RetryLaterError);
+
+    // A mutation that gives up must free its slot immediately, before the TTL expires.
+    again.metadata.deliveryAttempt = MUTATION_TARGET_ATTEMPTS;
+    await h.receive(again);
+    expect(h.updateOffset).toHaveBeenCalledTimes(2);
+    await expect(h.receive(numbered(MUTATION_WAIT_CAP + 1))).rejects.toBeInstanceOf(RetryLaterError);
   });
 
   test('waiting reactions do not take the places of deletes', async () => {
