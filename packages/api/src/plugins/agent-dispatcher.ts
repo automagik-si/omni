@@ -1946,6 +1946,8 @@ async function untrackJournalTurn(outcome: string): Promise<void> {
     if (!closed && scope.lease) throw new ChannelDeliveryError('journal', 'not_leader');
     scope.delivered = true;
     scope.untracked = true;
+    // A closed stream cannot be replayed. Its fallback must finish here too.
+    scope.lease = undefined;
   });
 }
 
@@ -6484,6 +6486,7 @@ async function shouldProcessMessage(
   payload: MessageReceivedPayload,
   metadata: { instanceId?: string; channelType?: string; platformIdentityId?: string },
   trustedTenantId?: string,
+  claimDenial?: () => Promise<boolean>,
 ): Promise<Instance | null> {
   if (!metadata.instanceId) {
     logDrop('no instanceId in metadata', payload, undefined);
@@ -6640,7 +6643,14 @@ async function shouldProcessMessage(
   // messages still reach the debounce buffer. Counting per-inbound-message
   // silently dropped mid-thought messages and corrupted the agent context.
 
-  const accessDenied = await checkAccessWithFallback(accessService, instance, payload, channel, trustedTenantId);
+  const accessDenied = await checkAccessWithFallback(
+    accessService,
+    instance,
+    payload,
+    channel,
+    trustedTenantId,
+    claimDenial,
+  );
   if (accessDenied) return null;
 
   return instance;
@@ -6657,6 +6667,7 @@ async function checkAccessWithFallback(
   payload: { from: string; chatId: string; externalId?: string; rawPayload?: unknown },
   channel: ChannelType,
   trustedTenantId?: string,
+  claimDenial?: () => Promise<boolean>,
 ): Promise<boolean> {
   // Candidates: the primary id, then participantAlt (Baileys LID fallback) and
   // resolvedSenderPhone (annotated by channel-whatsapp when it resolves a LID
@@ -6692,6 +6703,8 @@ async function checkAccessWithFallback(
     },
   );
   if (accessResult.allowed) return false;
+  // Denied messages never reach journal admission. Deduplicate their visible effects here.
+  if (claimDenial && !(await claimDenial())) return true;
 
   logDrop(`access denied: ${accessResult.reason}`, payload, instance.id, { participantAlt });
 
@@ -6812,7 +6825,9 @@ const JOURNAL_PURGE_INTERVAL_MS = 60 * 60_000;
 
 const StoredBufferedMessageSchema = z.object({
   payload: z.object({ chatId: z.string() }).passthrough(),
-  metadata: z.object({ instanceId: z.string(), traceId: z.string() }).passthrough(),
+  metadata: z
+    .object({ instanceId: z.string(), traceId: z.string(), trustedTenantId: z.string().optional() })
+    .passthrough(),
   timestamp: z.number(),
 });
 
@@ -7238,10 +7253,20 @@ export async function setupAgentDispatcher(
       unsubscribe: async () => {},
     } as unknown as InboundSubscription;
   };
-  const openInbound = async (): Promise<void> => {
+  const openInbound = async (lease?: JournalLease): Promise<void> => {
     if (inboundOpen || shuttingDown) return;
     inboundOpen = true;
-    for (const open of inboundOpeners) inboundSubscriptions.push(await open());
+    const active = () => !shuttingDown && inboundOpen && (!lease || lease.leadership.holds(lease.fence));
+    for (const open of inboundOpeners) {
+      if (!active()) return;
+      const subscription = await open();
+      // closeInbound may have drained the list while subscribe was pending.
+      if (!active()) {
+        await subscription.unsubscribe();
+        return;
+      }
+      inboundSubscriptions.push(subscription);
+    }
   };
   const closeInbound = async (): Promise<void> => {
     inboundOpen = false;
@@ -7267,11 +7292,21 @@ export async function setupAgentDispatcher(
       options,
     );
 
+  const claimDeniedMessage = async (eventId: string): Promise<boolean> => {
+    if (!journalDb) return true; // Already claimed around the whole handler.
+    try {
+      const result = await withIdempotency(db, eventId, 'agent-dispatcher-msg', async () => {});
+      return result.executed;
+    } catch (error) {
+      throw new JournalAdmissionError(error);
+    }
+  };
+
   /**
    * The claim of an inbound event. Without the journal: today's processed_events
    * claim around the whole handler. With it: the claim and the batch append are
    * one statement at the point the message is buffered (see admitToJournal), so
-   * an acked message is always in the journal.
+   * an admitted message is always in the journal.
    */
   const claimInbound = async (
     eventId: string,
@@ -7404,6 +7439,16 @@ export async function setupAgentDispatcher(
       await finishJournal(db, row.id, 'superseded', fence);
       return 'next';
     }
+    // A staff member may have taken over since the channel refused the reply.
+    const first = parseStoredMessage(row.messages[0], row.id);
+    if (!first) {
+      await finishJournal(db, row.id, 'failed:unreadable', fence);
+      return 'next';
+    }
+    if (await isChatPaused(db, services, first.metadata.trustedTenantId, row.instanceId, first.payload.chatId)) {
+      await finishJournal(db, row.id, 'skipped:paused', fence);
+      return 'next';
+    }
     return (await resendJournalDelivery(db, row, lease)) ? 'next' : 'wait';
   };
 
@@ -7473,6 +7518,7 @@ export async function setupAgentDispatcher(
               payload,
               metadata,
               trustedTenantId,
+              () => claimDeniedMessage(event.id),
             );
             if (!instance) return;
 
@@ -7529,7 +7575,7 @@ export async function setupAgentDispatcher(
                 metadata: {
                   instanceId: instance.id,
                   channelType: metadata.channelType,
-                  personId: metadata.personId,
+                  personId: earlyPersonId,
                   platformIdentityId: metadata.platformIdentityId,
                   traceId,
                   correlationId: metadata.correlationId,
@@ -7867,11 +7913,12 @@ export async function setupAgentDispatcher(
         options.durableTurns?.owner ?? `dispatcher-${randomUUID()}`,
         {
           onAcquired: async () => {
+            const lease = currentLease();
+            if (!lease || shuttingDown) return;
             await recoverJournal(false);
-            // The lease may have been lost during a long recovery: never consume then.
-            if (!leadership?.isLeader) return;
-            await openInbound();
-            startJournalTimers();
+            if (!lease.leadership.holds(lease.fence) || shuttingDown) return;
+            await openInbound(lease);
+            if (lease.leadership.holds(lease.fence) && !shuttingDown) startJournalTimers();
           },
           onLost: async () => {
             stopJournalTimers();

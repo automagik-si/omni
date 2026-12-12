@@ -13,7 +13,7 @@
  * burst control for message triggers — no cap on inbound volume.
  */
 
-import { afterEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
 // Real @omni/core captured before mock.module below replaces it. Bun's
 // mock.module REPLACES the module (it does not merge), so the factory must
 // spread the real exports or OmniError/createLogger/etc. become undefined for
@@ -43,6 +43,8 @@ import {
   resolveQuotedMessage,
   setupAgentDispatcher,
 } from '../agent-dispatcher';
+
+import * as journal from '../agent-turn-journal';
 
 let streamingPlugin: unknown;
 let streamDeltas: StreamDelta[] = [];
@@ -347,7 +349,8 @@ function createReactionEvent(overrides: Record<string, unknown> = {}) {
 // ============================================================================
 
 describe('agent-dispatcher', () => {
-  it('sends a fallback when a stream error deletes previously displayed content', async () => {
+  it.each([false, true])('sends a fallback after a stream deletes output (handover: %s)', async (handover) => {
+    let leading = true;
     const visible: string[] = [];
     const sendMessage = mock(async (_instanceId: string, message: { content: { text?: string } }) => {
       visible.push(message.content.text ?? '');
@@ -360,6 +363,7 @@ describe('agent-dispatcher', () => {
       },
       onFinal: async () => {},
       onError: mock(async () => {
+        leading = false;
         visible.length = 0;
         return false;
       }),
@@ -389,25 +393,43 @@ describe('agent-dispatcher', () => {
         metadata: { instanceId: 'inst-1', traceId: 'trace-stream', channelType: 'discord' },
         timestamp: Date.now(),
       };
-      await __test__.dispatchToAgent(
-        createMockServices(),
-        createMockInstance({
-          agentStreamMode: true,
-          channel: 'discord',
-          agentInternalId: 'agent-1',
-        }) as unknown as Parameters<typeof __test__.dispatchToAgent>[1],
-        [message],
-        'dm',
-        'discord',
-        'chat-stream',
-        'user-1',
-        'person-1',
-        undefined,
-        'trace-stream',
-        undefined,
-        undefined,
-        mockDb,
-      );
+      const dispatch = () =>
+        __test__.dispatchToAgent(
+          createMockServices(),
+          createMockInstance({
+            agentStreamMode: true,
+            channel: 'discord',
+            agentInternalId: 'agent-1',
+          }) as unknown as Parameters<typeof __test__.dispatchToAgent>[1],
+          [message],
+          'dm',
+          'discord',
+          'chat-stream',
+          'user-1',
+          'person-1',
+          undefined,
+          'trace-stream',
+          undefined,
+          undefined,
+          mockDb,
+        );
+
+      if (handover) {
+        const finish = spyOn(journal, 'finishJournal').mockResolvedValue(true);
+        try {
+          await __test__.withJournalScope(mockDb, 'turn', dispatch, {
+            leadership: {
+              enter: async () => leading,
+              leave: () => {},
+              holds: () => leading,
+            } as unknown as journal.DispatcherLeadership,
+            fence: { lease: 'test', term: 'one' },
+          });
+          expect(finish).toHaveBeenCalledTimes(1);
+        } finally {
+          finish.mockRestore();
+        }
+      } else await dispatch();
 
       expect(sender.onError).toHaveBeenCalledTimes(1);
       expect(sendMessage).toHaveBeenCalled();
@@ -2894,6 +2916,135 @@ describe('agent-dispatcher', () => {
         } as unknown as import('@omni/db').Database,
       };
     }
+
+    // Exercise the real acquisition and recovery hooks without a database or broker.
+    async function durable(
+      bus: ReturnType<typeof createMockEventBus>,
+      services = createMockServices(),
+      rows: journal.JournalRow[] = [],
+    ) {
+      const { db } = createStatefulIdempotencyDb();
+      const leaseDb = {
+        insert: () => ({
+          values: (row: { owner: string }) => ({ onConflictDoUpdate: () => ({ returning: async () => [row] }) }),
+        }),
+        delete: () => ({ where: async () => {} }),
+      } as unknown as import('@omni/db').Database;
+      const list = spyOn(journal, 'listUnfinishedJournal').mockResolvedValue(rows);
+      const stop = await setupAgentDispatcher(bus as unknown as import('@omni/core').EventBus, services, db, {
+        durableTurns: { leaseDb },
+      });
+      try {
+        for (let i = 0; i < 100 && !bus.handlers.has('message.received'); i++) await Bun.sleep(5);
+        expect(bus.handlers.has('message.received')).toBe(true);
+        return stop;
+      } catch (error) {
+        await stop();
+        throw error;
+      } finally {
+        list.mockRestore();
+      }
+    }
+
+    it('durable admission retains the resolved person for replay when the envelope lacks it', async () => {
+      const bus = createMockEventBus();
+      const services = createMockServices({
+        persons: { getIdentityByPlatformId: async () => ({ personId: 'resolved' }) },
+        chats: { findByExternalIdSmart: async () => ({ id: 'chat' }) },
+      });
+      const admit = spyOn(journal, 'admitToJournal').mockResolvedValue('duplicate');
+      const stop = await durable(bus, services);
+      try {
+        const event = createMessageEvent();
+        await bus.fire('message.received', { ...event, metadata: { ...event.metadata, personId: undefined } });
+        expect(admit.mock.calls[0]?.[1].message).toMatchObject({ metadata: { personId: 'resolved' } });
+      } finally {
+        admit.mockRestore();
+        await stop();
+      }
+    });
+
+    it('durable denial requests pairing just once across redeliveries', async () => {
+      const bus = createMockEventBus();
+      const requestPairing = mock(async () => {});
+      const stop = await durable(
+        bus,
+        createMockServices({
+          access: {
+            checkAccess: async () => ({ allowed: false, mode: 'allowlist' }),
+            requestPairing,
+          },
+        }),
+      );
+      try {
+        for (let i = 0; i < 2; i++) await bus.fire('message.received', createMessageEvent());
+        expect(requestPairing).toHaveBeenCalledTimes(1);
+      } finally {
+        await stop();
+      }
+    });
+
+    it('durable shutdown unsubscribes an inbound trigger that finishes opening late', async () => {
+      const bus = createMockEventBus();
+      const subscribe = bus.subscribe;
+      const pending = Promise.withResolvers<void>();
+      bus.subscribe = mock(async (...args: Parameters<typeof subscribe>) => {
+        const sub = await subscribe(...args);
+        if (args[0] === 'message.received') await pending.promise;
+        return sub;
+      });
+      const stop = await durable(bus);
+      const stopped = stop();
+      pending.resolve();
+      await stopped;
+      expect(bus.stopped).toContain('message.received');
+      expect(bus.handlers.has('reaction.received')).toBe(false);
+    });
+
+    it('durable recovery respects a human pause after the original delivery failed', async () => {
+      const bus = createMockEventBus();
+      const services = createMockServices({
+        chats: { findByExternalIdSmart: async () => ({ settings: { agentPaused: true } }) },
+      });
+      const newer = spyOn(journal, 'hasNewerSentReply').mockResolvedValue(false);
+      const finish = spyOn(journal, 'finishJournal').mockResolvedValue(true);
+      const fail = spyOn(journal, 'countJournalDeliveryAttempt').mockResolvedValue(1);
+      try {
+        const stop = await durable(bus, services, [
+          {
+            id: 'turn',
+            state: 'replied',
+            instanceId: 'inst-1',
+            chatKey: 'key',
+            attempts: 0,
+            chunksSent: 0,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            messages: [
+              {
+                payload: { chatId: 'chat' },
+                metadata: { instanceId: 'inst-1', traceId: 'trace' },
+                timestamp: Date.now(),
+              },
+            ],
+            delivery: {
+              channel: 'discord',
+              instanceId: 'inst-1',
+              chatId: 'chat',
+              chunks: [{ text: 'answer' }],
+              messageFormatMode: 'convert',
+            },
+          },
+        ]);
+        await stop();
+        expect(finish.mock.calls[0]?.[2]).toBe('skipped:paused');
+        expect(fail).not.toHaveBeenCalled();
+      } finally {
+        newer.mockRestore();
+        finish.mockRestore();
+        fail.mockRestore();
+      }
+    });
 
     it('agent-dispatcher-msg: 5 redeliveries of the same event id → handler-side work runs exactly once', async () => {
       const eventBus = createMockEventBus();
