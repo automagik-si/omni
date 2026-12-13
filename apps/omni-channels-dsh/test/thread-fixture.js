@@ -230,7 +230,7 @@ export async function boot(t, home, { mask = false, services = {}, resumesDone, 
     const restrictable = scope => new Set([...ctx.tools.getAll().map(tool => tool.name), ...(scope === agent ? fake.preset : [])])
     const masks = new Set()
     agent.ctx = {
-      effect: () => {},
+      effect: execute => execute(),
       tools: {
         get: (name, scope) => agent.ctx.tools.getAll(scope).find(tool => tool.name === name),
         getAll: scope => [...restrictable(scope)].filter(name => scope !== agent || [...masks].every(mask =>

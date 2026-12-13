@@ -20,7 +20,7 @@ import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import * as toolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
-import { defineTool, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolRegistryUnavailableError, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { sessionContext } from './session-context.js'
 import { START_TASK_REFUSAL } from '../src/host/grants.js'
 import { MEDIA_FILE_BYTES } from '../src/host/omni.js'
@@ -1296,6 +1296,37 @@ test('an answer Session its earlier restriction narrowed gets grep once settings
   await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
   assert.equal((await preExecute(b, 'grep', child.sessionId, { pattern: 'returns' })).kind, 'allow')
   assert.deepEqual(b.restricts.filter(entry => entry.agent === agent).at(-1).filter.allow, [...ANSWER_CHAT_TOOLS, 'read', 'grep'])
+})
+
+test('unloading leaves a live answer child closed until the next plugin attaches its own ceiling', async t => {
+  const b = await answerBench(t, { allowedTools: ['read'] })
+  const child = await b.child()
+  const { ctx, stub } = await realTools(t, 'ptc')
+  for (const name of ANSWER_CHAT_TOOLS) ctx.tools.register(b.ctx.registeredTools.get(name))
+  for (const name of ['read', 'grep', 'write']) ctx.tools.register(stub(name))
+  const agent = { id: child.sessionId, session: { id: child.sessionId } }
+  const scope = createScope(ctx, agent)
+  agent.ctx = scope.ctx
+  const effects = agent.ctx.fiber.getEffects().length
+  const visible = () => ctx.tools.getAll(agent).map(tool => tool.name).sort()
+  b.channels.resolveAgent = () => agent
+  await b.channels.prepareAnswerThread(child)
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read'].sort())
+  await b.stop()
+  await assert.rejects(b.channels.prepareAnswerThread(child), /no scoped tool registry/)
+  assert.throws(visible, ToolRegistryUnavailableError)
+  assert.equal(agent.ctx.fiber.getEffects().length, effects)
+
+  const next = await boot(t, b.home, { services: { permissionPresets: b.presets } })
+  await next.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
+  next.channels.resolveAgent = () => agent
+  await next.channels.prepareAnswerThread(child)
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
+  assert.equal((await preExecute({ ...next, agentOf: () => agent }, 'grep', agent.id)).kind, 'allow')
+  await scope.dispose()
+  assert.equal(next.channels.answerPresetReady(child), false)
+  await next.stop()
+  assert.throws(visible, ToolRegistryUnavailableError)
 })
 
 // DSH's real registry (dsh-tools, dsh-scope) as a web host composes it: the file tools are

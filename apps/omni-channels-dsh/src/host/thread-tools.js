@@ -192,10 +192,10 @@ export function install(rt) {
   const { ctx, state } = rt
 
   const answerAgents = new Map()
-  const restrictions = new WeakMap()
+  const restrictions = new Map()
   const allowedBySession = new Map()
   const warnedUnserved = new Set()
-  const nativeAnswers = new WeakSet()
+  let unloaded = false
   const ANSWER_REFUSAL = 'Answer children use only their permitted read-only and chat tools.'
   rt.answerToolRefusal = exec => {
     // #1704: a person's mounted tools belong to their own child's Session alone, whatever Session
@@ -299,20 +299,31 @@ export function install(rt) {
   async function containAnswer(agent, thread, { remount = false } = {}) {
     // The actual Session and its live registry are verified at every event admission,
     // recreation and call. A failed restriction/preset never falls back to Auto review.
-    if (typeof agent?.ctx?.tools?.restrict !== 'function') throw new Error('This Session has no scoped tool registry.')
+    if (unloaded || typeof agent?.ctx?.tools?.restrict !== 'function') throw new Error('This Session has no scoped tool registry.')
     const presets = ctx.get?.('permissionPresets')
     if (typeof presets?.current !== 'function') throw new Error('This host cannot verify read-only permissions.')
     const tools = agent.ctx.tools
-    if (!nativeAnswers.has(agent)) {
-      tools.setRoot(new NativeToolRegistry())
-      nativeAnswers.add(agent)
+    let entry = restrictions.get(agent)
+    if (!entry) {
+      const releaseRoot = tools.setRoot(new NativeToolRegistry())
+      entry = {}
+      // Either lifetime can end first. Unload the root before lifting the mask so
+      // a surviving child stays closed until the next plugin selects a root.
+      entry.dispose = agent.ctx.effect(() => () => {
+        restrictions.delete(agent)
+        if (answerAgents.get(thread.sessionId) === agent) {
+          answerAgents.delete(thread.sessionId)
+          allowedBySession.delete(thread.sessionId)
+        }
+        try { releaseRoot() } finally { entry.release?.() }
+      }, 'omni-channels: answer registry')
+      restrictions.set(agent, entry)
     }
     const served = new Set(tools.getAll(agent).map(tool => tool.name))
     const missingChat = ANSWER_CHAT_TOOLS.find(name => !served.has(name))
     if (missingChat !== undefined) throw new Error(`The host does not serve answer chat tool "${missingChat}".`)
     const bot = rt.botOf(thread.ownerBotId)
     const answer = answerSettingsOf(bot)
-    const previous = restrictions.get(agent)
     // A knowledge folder adds its read tools silently. Only warn about staff selections.
     const extras = new Set(answer.allowedTools)
     if (answer.knowledgeFolder) for (const name of KNOWLEDGE_TOOLS) extras.add(name)
@@ -324,7 +335,7 @@ export function install(rt) {
       }
       // getAll sees our previous restriction. Test whether a hidden name is inherited
       // with an intersecting restriction, keeping the existing one in force throughout.
-      if (previous) {
+      if (entry.release) {
         let lift
         try { lift = tools.restrict({ allow: [name] }) } catch { /* unavailable on this host */ }
         if (lift) {
@@ -340,14 +351,15 @@ export function install(rt) {
       }
     }
     const signature = JSON.stringify(allow)
-    let release = previous?.release
-    if (previous?.signature !== signature) {
-      release = tools.restrict({ allow })
-      previous?.release()
+    if (entry.signature !== signature) {
+      const previous = entry.release
+      entry.release = tools.restrict({ allow })
+      entry.signature = signature
+      previous?.()
     }
     // Another scope may still deny an inherited tool. Keep the guard as narrow as the registry.
     const visible = allow.filter(name => served.has(name) || tools.get(name, agent) !== undefined)
-    restrictions.set(agent, { signature, allow: visible, release })
+    entry.allow = visible
     answerAgents.set(thread.sessionId, agent)
     allowedBySession.set(thread.sessionId, visible)
     await setReadOnly(rt, thread.sessionId, agent)
@@ -992,6 +1004,10 @@ export function install(rt) {
       for (const thread of rt.threads.list().filter(isAnswerChild)) await rt.prepareAnswerThread(thread)
     }).catch(error => rt.warn('omni-channels: answer children are held: %s', error.message))
   }, 'omni-channels: restore answer ceilings')
+  ctx.effect(() => () => {
+    unloaded = true
+    for (const entry of restrictions.values()) entry.dispose()
+  }, 'omni-channels: release answer registries')
   // A thread put on Auto review whose DSH has it no more (the plugin switched off): DSH refuses
   // to restore that Session ("cannot restore preset auto without its active integration") in
   // its own agent/created listener. This one runs before it (both are prepended, this one
