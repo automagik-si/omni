@@ -486,10 +486,9 @@ The AST oracle checks dependency closure and unchanged bytes outside the five se
 
 ## Install
 
-The plugin needs DSH `>=0.2.2-rc.1 <0.2.3-0` (from 0.2.2-rc.1 up to the next patch, so rc.1 and rc.2
-both load; its tests run on 0.2.2-rc.2; DSH turns the plugin off outside the range), the Bot team
-plugin (`@automagik/bots-dsh`
-`>=3.87.0 <3.261000.0`: Automagik's 3.N releases from the first that admits DSH 0.2.2) and an Omni no older than its `engines.omni`
+The plugin needs DSH `>=0.3.0-rc.1 <0.4.0-0` (tested on `0.3.0-rc.1`) and a Bot team
+plugin compatible with that DSH release (`@automagik/bots-dsh`
+`>=3.87.0 <3.261000.0`). It also needs an Omni no older than its `engines.omni`
 minimum. Its version is the Omni release of its last change: an Omni release moves it only when
 this folder changed, so it can trail the newest Omni. Add the Automagik
 marketplace index to DSH's plugin market ([marketplace/README.md](../../marketplace/README.md)

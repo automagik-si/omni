@@ -150,7 +150,7 @@ test('person binding: each capability mounts into its own child\'s Session only;
   // B's registry (its agent scope) and contained list lack A's tools.
   assert.deepEqual([...b.fake.scopes.get(a.sessionId)], ['mcp__orders-a__lookup'])
   assert.deepEqual([...b.fake.scopes.get(bee.sessionId)], ['mcp__orders-b__lookup'])
-  const served = new Set(b.ctx.tools.schemas().map(schema => schema.name))
+  const served = new Set(b.ctx.tools.getAll().map(schema => schema.name))
   for (const entry of b.restricts) assert.ok(entry.filter.allow.every(name => served.has(name)), 'restrict() names only global tools')
   const allowOf = child => b.restricts.filter(entry => entry.sessionId === child.sessionId).at(-1).filter.allow
   assert.ok(!allowOf(bee).some(name => name.startsWith('mcp__')))

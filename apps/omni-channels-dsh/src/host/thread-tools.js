@@ -23,7 +23,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, sep } from 'node:path'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { noteOmniStop, omniActorOf, operatesOmni } from './grants.js'
@@ -38,18 +38,6 @@ import { setReadOnly } from './subscriptions.js'
 import { ANSWER_CHAT_TOOLS, answerSettingsOf, isAnswerChild, KNOWLEDGE_TOOLS, permissionsOf, SHARED_NOTES_MAX, THREAD_DEFAULTS, threadDefaultsOf, THREAD_TOOLS } from './threads.js'
 
 export { permissionsOf }
-
-// The tools an answer Session can be restricted to: the set DSH's tools.restrict() checks
-// (dsh-tools ToolsService.view(agent).restrictableNames, the Agent being its scope's key). It
-// holds the global registry and what the Session's agent preset registers, which is where a
-// web host serves read, read_image, glob and grep, and no restriction narrows it, this
-// plugin's own included, so a remount can still add a tool the preset has. The Session's own
-// registrations are not in it (#1704's person tools, admitted by prefix below).
-export function restrictableToolNamesOf(agent) {
-  const names = typeof agent?.ctx?.tools?.view === 'function' ? agent.ctx.tools.view(agent)?.restrictableNames : undefined
-  if (typeof names?.has !== 'function') throw new Error('This host cannot verify which answer tools are served.')
-  return names
-}
 
 // DSH's Auto review preset (dsh-experimental-auto-review): each call is reviewed by the
 // thread's own model before it runs with full access, and a denied one asks the user.
@@ -314,40 +302,57 @@ export function install(rt) {
     if (typeof agent?.ctx?.tools?.restrict !== 'function') throw new Error('This Session has no scoped tool registry.')
     const presets = ctx.get?.('permissionPresets')
     if (typeof presets?.current !== 'function') throw new Error('This host cannot verify read-only permissions.')
-    const served = restrictableToolNamesOf(agent)
+    const tools = agent.ctx.tools
+    if (!nativeAnswers.has(agent)) {
+      tools.setRoot(new NativeToolRegistry())
+      nativeAnswers.add(agent)
+    }
+    const served = new Set(tools.getAll(agent).map(tool => tool.name))
     const missingChat = ANSWER_CHAT_TOOLS.find(name => !served.has(name))
     if (missingChat !== undefined) throw new Error(`The host does not serve answer chat tool "${missingChat}".`)
     const bot = rt.botOf(thread.ownerBotId)
     const answer = answerSettingsOf(bot)
-    const configuredExtras = answer.allowedTools
-    // #1689: a knowledge folder adds those of its read tools the Session offers, with no warning
-    // (staff did not pick them); the guard scopes each of their calls to the folder.
-    const knowledge = answer.knowledgeFolder ? KNOWLEDGE_TOOLS.filter(name => served.has(name) && !configuredExtras.includes(name)) : []
-    const allow = [...ANSWER_CHAT_TOOLS, ...configuredExtras.filter(name => {
-      if (served.has(name)) return true
+    const previous = restrictions.get(agent)
+    // A knowledge folder adds its read tools silently. Only warn about staff selections.
+    const extras = new Set(answer.allowedTools)
+    if (answer.knowledgeFolder) for (const name of KNOWLEDGE_TOOLS) extras.add(name)
+    const allow = [...ANSWER_CHAT_TOOLS]
+    for (const name of extras) {
+      if (served.has(name)) {
+        allow.push(name)
+        continue
+      }
+      // getAll sees our previous restriction. Test whether a hidden name is inherited
+      // with an intersecting restriction, keeping the existing one in force throughout.
+      if (previous) {
+        let lift
+        try { lift = tools.restrict({ allow: [name] }) } catch { /* unavailable on this host */ }
+        if (lift) {
+          lift()
+          allow.push(name)
+          continue
+        }
+      }
       const warning = `${thread.ownerBotId}:${name}`
-      if (!warnedUnserved.has(warning)) {
+      if (answer.allowedTools.includes(name) && !warnedUnserved.has(warning)) {
         warnedUnserved.add(warning)
         rt.warn('omni-channels: answer bot %s allowed tool %s is not served; leaving it out', thread.ownerBotId, name)
       }
-      return false
-    }), ...knowledge]
-    const signature = JSON.stringify(allow)
-    const previous = restrictions.get(agent)
-    if (previous?.signature !== signature) {
-      const release = agent.ctx.tools.restrict({ allow })
-      previous?.release?.()
-      restrictions.set(agent, { signature, allow, release })
     }
+    const signature = JSON.stringify(allow)
+    let release = previous?.release
+    if (previous?.signature !== signature) {
+      release = tools.restrict({ allow })
+      previous?.release()
+    }
+    // Another scope may still deny an inherited tool. Keep the guard as narrow as the registry.
+    const visible = allow.filter(name => served.has(name) || tools.get(name, agent) !== undefined)
+    restrictions.set(agent, { signature, allow: visible, release })
     answerAgents.set(thread.sessionId, agent)
-    allowedBySession.set(thread.sessionId, allow)
+    allowedBySession.set(thread.sessionId, visible)
     await setReadOnly(rt, thread.sessionId, agent)
     if (rt.threadKeys.keyFor(thread.id) === null) throw new Error('The answer child needs a key locked to its one chat.')
     if (!rt.answerPresetReady(thread)) throw new Error('The answer child is not on read-only permissions.')
-    if (!nativeAnswers.has(agent)) {
-      agent.ctx.tools.setExecutor(new NativeToolExecutor(agent.ctx))
-      nativeAnswers.add(agent)
-    }
     await personMount(agent, thread, remount)
   }
   rt.prepareAnswerThread = async thread => containAnswer(await rt.resolveAgent(thread.sessionId), thread, { remount: true })
@@ -917,8 +922,8 @@ export function install(rt) {
   // The thread's Session keeps DSH's whole tool list. Right after the thread is added (its
   // agent/created came before it was a thread), and on every later agent/created of a thread's
   // Session (a resume, a clear, a compaction): its agent runs its tools natively, since DSH
-  // picks the executor nearest the agent, so one in the agent's own scope wins over a preset's
-  // PTC executor, which collapses every call into run_code and keeps its inner effects off
+  // picks the registry nearest the agent, so one in the agent's own scope wins over a preset's
+  // PTC registry, which collapses every call into run_code and keeps its inner effects off
   // Auto review's path. And once per thread its Session goes on DSH's Auto review preset (the
   // record keeps `autoReview`, so a preset the owner picks for it later stays); a DSH without
   // Auto review keeps its default preset, and the next agent tries again.
@@ -960,9 +965,9 @@ export function install(rt) {
     if (isAnswerChild(thread)) return containAnswer(agent, thread)
     held.add(agent)
     try {
-      agent.ctx.tools.setExecutor(new NativeToolExecutor(agent.ctx))
+      agent.ctx.tools.setRoot(new NativeToolRegistry())
     } catch (error) {
-      rt.warn('omni-channels: the thread Session %s keeps its tool executor: %s', sessionId, error?.message ?? error)
+      rt.warn('omni-channels: the thread Session %s keeps its tool registry: %s', sessionId, error?.message ?? error)
     }
     if (agent.session !== undefined) autoReview(agent, thread)
   }

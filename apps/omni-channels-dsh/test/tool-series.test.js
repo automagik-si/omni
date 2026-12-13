@@ -1,13 +1,13 @@
 // A Session whose tool series lost every tool of its first request (#1699): the model provider
 // refuses each of its requests, compaction included, with "tools: at least one tool must have
-// defer_loading=false". The fixtures run DSH's own fold (dsh-session) and request projection
+// defer_loading=false". The fixtures run DSH's own fold (dsh-session-store) and request projection
 // (dsh-llm) on the event sequence such a Session logged, on both of DeepSeek's tool-update routes.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { createDeveloperMessage, projectToolUpdates } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { strandedSeries } from '../src/host/tool-series.js'
+import { sessionContext } from './session-context.js'
 import { ANSWER_MASTER, INSTANCE, answerBench, saved } from './thread-fixture.js'
 
 const CONFIG = { provider: 'deepseek', model: 'deepseek-flash' }
@@ -20,13 +20,10 @@ const FIRST = names(1, 57)
 const LATER = names(58, 14)
 const ALL = [...FIRST, ...LATER]
 const sorted = list => [...list].sort()
-// The harness's DSH. On 0.2.2-rc.1 (the live host's, and the oldest this plugin admits) the
-// addition-only route of deepseek-flash drops each declaration no longer offered, the removed
-// first-request tool included, and keeps only deferred additions: the live refusal. From rc.2
-// that route rebuilds the baseline at that change by itself (dsh-llm rebaseAdditionOnlyHistory):
-// the 57 go in full, the 14 after them stay deferred. In-history never rebuilds.
-const DSH_LLM = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@deepseek-ai/dsh-llm')), 'utf8')).version
-const ADDITION_ONLY_REBUILDS = DSH_LLM !== '0.2.2-rc.1'
+// The addition-only route rebuilds its baseline after the original tools disappear.
+const root = await sessionContext()
+after(() => root.fiber.dispose())
+const createSession = async id => Session.fromData(await root.sessionData.create(id), { mode: 'create' })
 const ROUTES = ['addition-only', 'in-history']
 
 // What DSH's agent loop logs for one request (dsh-agent-loop buildRequest): a header when the
@@ -49,8 +46,8 @@ function request(session, tools, { reason = 'change', turn, startsSeries = reaso
   session.append('turn/end', { turn, reason: { kind: 'completed' } })
 }
 
-function liveSession(id = 'stuck', baseline = BASELINE) {
-  const session = Session.create(id)
+async function liveSession(id = 'stuck', baseline = BASELINE) {
+  const session = await createSession(id)
   request(session, baseline, { reason: 'initial', turn: 1 })
   request(session, baseline, { reason: 'resume', turn: 2 })
   request(session, FIRST, { turn: 3 })
@@ -72,13 +69,13 @@ function callable(projected) {
   return [...direct]
 }
 
-test('a Session whose one first-request tool was removed is refused, and a new series brings every tool back', () => {
-  const session = liveSession()
+test('a Session whose one first-request tool was removed is refused, and a new series brings every tool back', async () => {
+  const session = await liveSession()
   const before = sent(session)
   assert.deepEqual(before.tools.filter(each => each.deferLoading !== true).map(each => each.name), BASELINE)
   assert.equal(before.tools.filter(each => each.deferLoading === true).length, FIRST.length + LATER.length)
   assert.deepEqual(callable(before), [], 'in-history: host_lookup stays declared but removed, and every other tool is deferred')
-  assert.deepEqual(sorted(callable(sent(session, ALL, 'addition-only'))), ADDITION_ONLY_REBUILDS ? sorted(FIRST) : [], `addition-only on dsh-llm ${DSH_LLM}`)
+  assert.deepEqual(sorted(callable(sent(session, ALL, 'addition-only'))), sorted(FIRST), 'addition-only')
   assert.equal(strandedSeries(session, ALL), true)
   // The pre-step decision starts a series: the next request declares today's tools in full.
   request(session, ALL, { reason: 'series', turn: 5 })
@@ -94,12 +91,12 @@ test('a Session whose one first-request tool was removed is refused, and a new s
 
 // The fix reaches a live host after an update and a restart: the stuck Session's next request
 // is the first one its new agent logs (reason resume), or one whose tools changed too.
-test('the new series also holds when it starts on the first request after a restart, or on a request whose tools change', () => {
-  const restarted = liveSession('restarted')
+test('the new series also holds when it starts on the first request after a restart, or on a request whose tools change', async () => {
+  const restarted = await liveSession('restarted')
   request(restarted, ALL, { reason: 'resume', startsSeries: true, turn: 5 })
   for (const route of ROUTES) assert.deepEqual(sorted(callable(sent(restarted, ALL, route))), sorted(ALL), route)
   assert.equal(strandedSeries(restarted, ALL), false)
-  const changed = liveSession('changed')
+  const changed = await liveSession('changed')
   const next = [...ALL.slice(1), 'tool_99']
   request(changed, next, { startsSeries: true, turn: 5 })
   assert.equal(changed.deriveMessages().filter(message => message.role === 'developer').length, 3, 'the change still logs what joined and what left')
@@ -107,38 +104,39 @@ test('the new series also holds when it starts on the first request after a rest
   assert.equal(strandedSeries(changed, next), false)
 })
 
-test('a Session whose first request declared no tool is refused, and a new series brings every tool back', () => {
-  const session = liveSession('empty', [])
+test('a Session whose first request declared no tool is refused, and a new series brings every tool back', async () => {
+  const session = await liveSession('empty', [])
   assert.deepEqual(sent(session).tools.filter(each => each.deferLoading !== true), [])
   assert.deepEqual(callable(sent(session)), [])
-  assert.deepEqual(sorted(callable(sent(session, ALL, 'addition-only'))), ADDITION_ONLY_REBUILDS ? sorted(FIRST) : [], `addition-only on dsh-llm ${DSH_LLM}`)
+  assert.deepEqual(sorted(callable(sent(session, ALL, 'addition-only'))), sorted(FIRST), 'addition-only')
   assert.equal(strandedSeries(session, ALL), true)
   request(session, ALL, { reason: 'series', turn: 5 })
   for (const route of ROUTES) assert.deepEqual(sorted(callable(sent(session, ALL, route))), sorted(ALL), route)
   assert.equal(strandedSeries(session, ALL), false)
 })
 
-test('a healthy Session keeps its series: a first-request tool is still offered, or no request was made yet', () => {
-  const session = Session.create('healthy')
+test('a healthy Session keeps its series: a first-request tool is still offered, or no request was made yet', async () => {
+  const session = await createSession('healthy')
   request(session, ['omni_call', 'bash'], { reason: 'initial', turn: 1 })
   request(session, ['omni_call', ...FIRST], { turn: 2 })
   assert.deepEqual(callable(sent(session, ['omni_call', ...FIRST])), ['omni_call'])
   assert.equal(strandedSeries(session, ['omni_call', ...FIRST]), false)
   // The tool goes in this step: the check sees it before the request, not after a refusal.
   assert.equal(strandedSeries(session, FIRST), true)
-  assert.equal(strandedSeries(Session.create('new'), FIRST), false)
+  assert.equal(strandedSeries(await createSession('new'), FIRST), false)
   // A request that declared no tool deferred nothing: no new series, so none at every step.
-  const bare = Session.create('bare')
+  const bare = await createSession('bare')
   request(bare, ['omni_call'], { reason: 'initial', turn: 1 })
   request(bare, [], { reason: 'series', startsSeries: true, turn: 2 })
   assert.equal(strandedSeries(bare, FIRST), false)
   request(bare, [], { reason: 'series', turn: 3 })
   assert.equal(strandedSeries(bare, FIRST), false)
-  // Code mode declares only run_code, which no plugin registers: that is no reason to restart.
-  const code = Session.create('code')
+  // The PTC root offers only run_code. Switching to a native root starts a fresh series.
+  const code = await createSession('code')
   request(code, ['run_code'], { reason: 'initial', turn: 1 })
   request(code, ['run_code'], { reason: 'resume', turn: 2 })
-  assert.equal(strandedSeries(code, FIRST), false)
+  assert.equal(strandedSeries(code, ['run_code']), false)
+  assert.equal(strandedSeries(code, FIRST), true)
 })
 
 // The pre-step listeners as DSH runs them, outermost first; what this plugin decides.
@@ -158,12 +156,12 @@ test('the channel bot\'s stuck Session starts a new series at its next step, and
   const before = JSON.stringify(saved(run.home))
   const warnings = []
   run.team.warn = (...args) => warnings.push(args)
-  run.ctx.tools.schemas = () => [...FIRST, ...LATER].map(name => ({ name }))
-  const stuck = { id: ANSWER_MASTER, session: liveSession(ANSWER_MASTER) }
+  run.ctx.tools.getAll = () => [...FIRST, ...LATER].map(name => ({ name }))
+  const stuck = { id: ANSWER_MASTER, session: await liveSession(ANSWER_MASTER) }
   assert.deepEqual(await preStep(run.ctx, stuck), NEW_SERIES)
   assert.match(warnings.at(-1)[0], /starts a new tool series/)
   // A healthy Session of the same bot is left alone until staff ask; then once.
-  const healthy = { id: ANSWER_MASTER, session: Session.create(ANSWER_MASTER) }
+  const healthy = { id: ANSWER_MASTER, session: await createSession(ANSWER_MASTER) }
   request(healthy.session, FIRST, { reason: 'initial', turn: 1 })
   assert.deepEqual(await preStep(run.ctx, healthy), ENTER)
   assert.deepEqual(await run.call('repair_tool_series', { botId: ANSWER_MASTER }), { botId: ANSWER_MASTER, next: 'fresh-tools' })
@@ -171,7 +169,7 @@ test('the channel bot\'s stuck Session starts a new series at its next step, and
   assert.deepEqual(await preStep(run.ctx, healthy), ENTER)
   // A rejected step, another Bot's Session and the answer child's Session are never touched.
   assert.deepEqual(await preStep(run.ctx, stuck, { kind: 'reject' }), { kind: 'reject', newSeries: false })
-  for (const id of ['someone-else', child.sessionId]) assert.deepEqual(await preStep(run.ctx, { id, session: liveSession(id) }), ENTER, id)
+  for (const id of ['someone-else', child.sessionId]) assert.deepEqual(await preStep(run.ctx, { id, session: await liveSession(id) }), ENTER, id)
   // The default bot is repaired the same way: it can be a channel bot on its own Session too.
   assert.deepEqual(await run.call('repair_tool_series', { botId: run.channels.eventsBotId() }), { botId: run.channels.eventsBotId(), next: 'fresh-tools' })
   await assert.rejects(run.call('repair_tool_series', { botId: 'someone-else' }), /operates Omni/)

@@ -1,6 +1,6 @@
 // Reading a chat's history (src/host/reading.js) on the real plugin framework: a real cordis
 // Context with DSH's own session store, projections, agent registry, LLM runtime, Session
-// titles, system prompt, tool runtime and native tool executor, the real Bot team and this
+// titles, system prompt, tool runtime and native tool registry, the real Bot team and this
 // plugin loaded through root.plugin with their own inject lists, and each tool run through
 // tools.execute as DSH runs a model's call. Only the host services that need a live server,
 // a filesystem workspace or a browser (the connection, the Session controller, the workspace
@@ -14,15 +14,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, afterEach, test } from 'node:test'
 import { z } from 'zod'
-import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { LlmRuntime, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SessionTitleService } from '@deepseek-ai/dsh-session-title'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { sessionContext } from './session-context.js'
 import * as team from '@automagik/bots-dsh'
 import * as channels from '../index.js'
 import { LINK_FILE } from '../src/host/omni-link.js'
@@ -156,10 +154,10 @@ function homeWith(t, state = teamState()) {
 
 // One DSH start on `home`; `stop` disposes it before the home goes.
 async function start(t, home) {
-  const root = new Context()
+  const root = await sessionContext()
   // Session titles as DSH's base bundle configures them.
   const titles = { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80 }
-  for (const [plugin, config] of [[SessionStore], [SessionProjectionRegistry], [AgentRegistry], [LlmRuntime], [SessionTitleService, titles], [SystemPrompt, {}], [ToolRuntime, {}], [NativeToolExecutor]]) await root.plugin(plugin, config)
+  for (const [plugin, config] of [[AgentRegistry], [LlmRuntime], [SessionTitleService, titles], [SystemPrompt, {}], [ToolRuntime, {}], [NativeToolRegistry]]) await root.plugin(plugin, config)
   await root.plugin(Object.assign((ctx) => {
     ctx.provide('connection', { fetch: { register: () => () => {} } })
     ctx.provide('sessionController', { create: async () => ({ sessionId: 'unused' }), resolveAgent: async () => ({}), selectModel: async () => ({}) })
@@ -195,7 +193,7 @@ test('read_history reads a chat over several pages with equal timestamps: each m
   const omni = omniO1()
   const dsh = await start(t, homeWith(t))
   // Registered globally, so an agent's restrictions can name them (#1728).
-  const restrictable = dsh.root.tools.view(undefined).restrictableNames
+  const restrictable = new Set(dsh.root.tools.getAll().map(tool => tool.name))
   for (const name of ['read_history', 'save_reading_note']) assert.ok(restrictable.has(name), name)
 
   const pages = []
