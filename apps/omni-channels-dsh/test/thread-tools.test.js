@@ -21,6 +21,7 @@ import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import * as toolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 import { defineTool, ToolRegistryUnavailableError, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { sessionContext } from './session-context.js'
 import { START_TASK_REFUSAL } from '../src/host/grants.js'
 import { MEDIA_FILE_BYTES } from '../src/host/omni.js'
@@ -1354,12 +1355,49 @@ test('an answer child gains included preset tools on remount while independent d
   assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
   const lift = preset.ctx.tools.restrict({ deny: ['grep'] })
   const check = name => preExecute({ ...b, agentOf: () => agent }, name, child.sessionId, { pattern: 'returns' })
+  let changes = 0
+  real.ctx.on('tools/change', () => { changes++ })
   assert.equal((await check('grep')).kind, 'deny')
+  assert.equal((await check('read')).kind, 'allow')
+  assert.equal(changes, 0)
   assert.equal(real.ctx.tools.get('grep', agent), undefined)
   assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read'].sort())
   lift()
   assert.equal((await check('grep')).kind, 'allow')
   assert.deepEqual(warned, [])
+})
+
+test('an initial deny and deferred agent tools stay hidden only until their provider permits them', async t => {
+  const b = await answerBench(t, { allowedTools: ['read', 'grep', 'glob'] })
+  const child = await b.child()
+  const { ctx, stub } = await realTools(t, 'native')
+  for (const name of ANSWER_CHAT_TOOLS) ctx.tools.register(b.ctx.registeredTools.get(name))
+  const parent = {}
+  const preset = createScope(ctx, parent)
+  preset.ctx.tools.register(stub('grep'))
+  const files = new AgentToolRegistry()
+  files.register(stub('read'))
+  preset.ctx.tools.include(files)
+  const lift = preset.ctx.tools.restrict({ deny: ['grep'] })
+  const agent = { id: child.sessionId, session: { id: child.sessionId } }
+  agent.ctx = createScope(ctx, agent, { parent }).ctx
+  const warned = []
+  b.channels.warn = (...args) => { warned.push(args.at(-1)) }
+  b.channels.resolveAgent = () => agent
+  await b.channels.prepareAnswerThread(child)
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.equal(ctx.tools.get(name, agent), undefined)
+    assert.match(b.channels.answerToolRefusal({ agent, name }), /Answer children/)
+  }
+  lift()
+  files.set(agent, ['read'])
+  assert.deepEqual(ctx.tools.getAll(agent).map(tool => tool.name).sort(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
+  assert.deepEqual(warned, ['glob'])
+  preset.ctx.tools.register(stub('glob'))
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.equal((await preExecute({ ...b, agentOf: () => agent }, name, agent.id)).kind, 'allow')
+    assert.equal(ctx.tools.get(name, agent).name, name)
+  }
 })
 
 test('SC5 isolated and collective visibility never widen send keys and narrow live children immediately', async t => {
@@ -1510,8 +1548,19 @@ test('#1689 a knowledge folder adds the read tools the host serves, scopes every
   }
   // read_image was not switched on by staff, and the folder does not add it.
   assert.match(forged('read_image', { file_path: join(kb, 'faq.md') }), /Answer children/)
-  // A host that does not serve glob: the child is contained with what it serves.
+  // A provider can withdraw glob without changing the installed mask. Neither
+  // the registry nor a forged call may reach it until it returns.
   served(b, ['read', 'grep'])
+  const agent = b.agentOf(id)
+  const glob = { pattern: '*', path: kb }
+  assert.equal((await preExecute(b, 'glob', id, glob)).kind, 'deny')
+  assert.equal(agent.ctx.tools.get('glob', agent), undefined)
+  assert.match(forged('glob', glob), /Answer children/)
+  served(b)
+  assert.equal((await preExecute(b, 'glob', id, glob)).kind, 'allow')
+  // A fresh agent on a host without glob omits it from the mask altogether.
+  served(b, ['read', 'grep'])
+  b.freshAgent(id)
   await preExecute(b, 'read', id, { file_path: join(kb, 'faq.md') })
   assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'])
   served(b)

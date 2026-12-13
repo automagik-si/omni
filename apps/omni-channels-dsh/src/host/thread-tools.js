@@ -327,38 +327,36 @@ export function install(rt) {
     // A knowledge folder adds its read tools silently. Only warn about staff selections.
     const extras = new Set(answer.allowedTools)
     if (answer.knowledgeFolder) for (const name of KNOWLEDGE_TOOLS) extras.add(name)
-    const allow = [...ANSWER_CHAT_TOOLS]
-    for (const name of extras) {
-      if (served.has(name)) {
-        allow.push(name)
-        continue
-      }
-      // getAll sees our previous restriction. Test whether a hidden name is inherited
-      // with an intersecting restriction, keeping the existing one in force throughout.
-      if (entry.release) {
-        let lift
-        try { lift = tools.restrict({ allow: [name] }) } catch { /* unavailable on this host */ }
-        if (lift) {
-          lift()
-          allow.push(name)
-          continue
-        }
+    // getAll hides denied and deferred tools even on first mount. The RC validates
+    // allow against inherited names, without lifting any existing restriction.
+    function isInherited(name) {
+      if (served.has(name)) return true
+      let lift
+      try { lift = tools.restrict({ allow: [name] }) } catch { /* unavailable on this host */ }
+      if (lift) {
+        lift()
+        return true
       }
       const warning = `${thread.ownerBotId}:${name}`
       if (answer.allowedTools.includes(name) && !warnedUnserved.has(warning)) {
         warnedUnserved.add(warning)
         rt.warn('omni-channels: answer bot %s allowed tool %s is not served; leaving it out', thread.ownerBotId, name)
       }
+      return false
     }
-    const signature = JSON.stringify(allow)
-    if (entry.signature !== signature) {
+    // Probing emits tools/change. Retry missing names, but only revalidate previously
+    // inherited ones when replacing the mask (their provider may have unloaded).
+    const known = entry.inherited ?? []
+    const candidates = [...extras].filter(name => known.includes(name) || isInherited(name))
+    if (!entry.release || known.length !== candidates.length || candidates.some(name => !known.includes(name))) {
+      const names = candidates.filter(name => !known.includes(name) || isInherited(name))
       const previous = entry.release
-      entry.release = tools.restrict({ allow })
-      entry.signature = signature
+      entry.release = tools.restrict({ allow: [...ANSWER_CHAT_TOOLS, ...names] })
+      entry.inherited = names
       previous?.()
     }
     // Another scope may still deny an inherited tool. Keep the guard as narrow as the registry.
-    const visible = allow.filter(name => served.has(name) || tools.get(name, agent) !== undefined)
+    const visible = [...ANSWER_CHAT_TOOLS, ...entry.inherited.filter(name => served.has(name) || tools.get(name, agent) !== undefined)]
     entry.allow = visible
     answerAgents.set(thread.sessionId, agent)
     allowedBySession.set(thread.sessionId, visible)
