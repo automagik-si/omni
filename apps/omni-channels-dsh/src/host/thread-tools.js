@@ -1001,11 +1001,11 @@ export function install(rt) {
     void Promise.resolve(rt.load()).then(async () => {
       for (const thread of rt.threads.list().filter(isAnswerChild)) await rt.prepareAnswerThread(thread)
     }).catch(error => rt.warn('omni-channels: answer children are held: %s', error.message))
+    return () => {
+      unloaded = true
+      for (const entry of restrictions.values()) entry.dispose()
+    }
   }, 'omni-channels: restore answer ceilings')
-  ctx.effect(() => () => {
-    unloaded = true
-    for (const entry of restrictions.values()) entry.dispose()
-  }, 'omni-channels: release answer registries')
   // A thread put on Auto review whose DSH has it no more (the plugin switched off): DSH refuses
   // to restore that Session ("cannot restore preset auto without its active integration") in
   // its own agent/created listener. This one runs before it (both are prepended, this one
