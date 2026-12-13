@@ -68,7 +68,7 @@ export const ALLOWLIST: AllowEntry[] = [
     'apps/omni-channels-dsh/src/host/standing-runs.js': 1,
     'apps/omni-channels-dsh/src/host/thread-tools.js': 1,
     'apps/omni-channels-dsh/test/dshbot-migration.test.js': 1,
-    'apps/omni-channels-dsh/test/omni-api.test.js': 2,
+    'apps/omni-channels-dsh/test/omni-api.test.js': 1,
     'apps/omni-channels-dsh/test/omni-link.test.js': 1,
     'apps/omni-channels-dsh/test/team-view.test.js': 1,
     'apps/omni-channels-dsh/test/thread-fixture.js': 1,
