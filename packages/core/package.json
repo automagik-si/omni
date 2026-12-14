@@ -1,6 +1,6 @@
 {
   "name": "@omni/core",
-  "version": "2.261214.2",
+  "version": "2.261214.3",
   "type": "module",
   "exports": {
     ".": {
