@@ -47,12 +47,13 @@
  * registered there cannot be fictional.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { Database } from '@omni/db';
 import { Hono } from 'hono';
 import { tenancyMiddleware } from '../../middleware/tenancy';
 import type { AppVariables } from '../../types';
 import { type TenantAuthContext, freezeContext } from '../auth-context';
+import { MULTITENANCY_FLAG_ENV } from '../feature-flag';
 import {
   ROUTE_OWNERSHIP,
   type RouteOwnershipClass,
@@ -68,7 +69,15 @@ const TENANT_A = '11111111-1111-4111-8111-111111111111';
  * the flag off `tenancyMiddleware` returns before the lookup, by design, so
  * every test here would pass vacuously.
  */
-process.env.OMNI_MULTITENANCY_ENABLED = 'true';
+let previousFlag: string | undefined;
+beforeAll(() => {
+  previousFlag = process.env[MULTITENANCY_FLAG_ENV];
+  process.env[MULTITENANCY_FLAG_ENV] = 'true';
+});
+afterAll(() => {
+  if (previousFlag === undefined) delete process.env[MULTITENANCY_FLAG_ENV];
+  else process.env[MULTITENANCY_FLAG_ENV] = previousFlag;
+});
 
 /** Opens a transaction that executes nothing. The gate must refuse before this. */
 function fakeDb(): { db: Database; opened: () => number } {
