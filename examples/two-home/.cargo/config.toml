@@ -1,0 +1,3 @@
+# Keep Cargo's generated JSON in the repository's build output directory.
+[build]
+target-dir = "dist/target"
