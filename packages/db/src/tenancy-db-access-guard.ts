@@ -1362,6 +1362,14 @@ export const REGISTERED_DB_ACCESS: readonly RegisteredDbAccess[] = [
       'ADR-0003 isolated auth plane. Runs BEFORE a tenant context exists — it is what establishes one. Under enforcement it connects as the auth-plane role, which is the only identity granted SELECT on the credential index.',
   },
   {
+    file: 'packages/api/src/instance-connection/store.ts',
+    table: 'instances',
+    class: 'control-plane',
+    justification:
+      'RFC-0008 operator-authorized credential bootstrap and binding verification. Disabled in tenant scope, ' +
+      'with multitenancy or enforced DB roles. All reads require an explicit host allowlist and NULL tenant_id.',
+  },
+  {
     file: 'packages/api/src/services/automations.ts',
     table: 'automation_logs',
     class: 'pending-G5-conversion',

@@ -13,7 +13,12 @@ import type { CustomEventType, GenericEventPayload, OmniEvent } from '../events/
 import { generateId } from '../ids';
 import { createLogger } from '../logger';
 import type { AgentUsage } from '../schemas/agent-usage';
-import { type TemplateContext, substituteTemplate, substituteTemplateObject } from './templates';
+import {
+  type TemplateContext,
+  type TemplateEventContext,
+  substituteTemplate,
+  substituteTemplateObject,
+} from './templates';
 import type {
   ActionExecutionResult,
   AutomationAction,
@@ -312,6 +317,17 @@ function buildWebhookHeaders(
   return headers;
 }
 
+/** Wire order shared by ordinary actions and host-managed subscriptions. */
+export function serializeWebhookEnvelope(event: TemplateEventContext, payload: unknown): string {
+  return JSON.stringify({
+    id: event.id,
+    type: event.type,
+    payload,
+    metadata: event.metadata,
+    timestamp: event.timestamp,
+  });
+}
+
 /**
  * Default webhook body (#960): the FULL OmniEvent envelope when one was
  * threaded and `includeEnvelope` is not explicitly false; the bare payload
@@ -320,13 +336,7 @@ function buildWebhookHeaders(
  */
 function buildDefaultWebhookBody(config: WebhookActionConfig, context: TemplateContext): string {
   if (context.event && config.includeEnvelope !== false) {
-    return JSON.stringify({
-      id: context.event.id,
-      type: context.event.type,
-      payload: context.payload,
-      metadata: context.event.metadata,
-      timestamp: context.event.timestamp,
-    });
+    return serializeWebhookEnvelope(context.event, context.payload);
   }
   return JSON.stringify(context.payload);
 }

@@ -34,6 +34,9 @@ import {
   automations,
 } from '@omni/db';
 import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { hostConnection } from '../instance-connection/config';
+import { connectionDelivery } from '../instance-connection/delivery';
+import { currentConnection } from '../instance-connection/store';
 import { runOutsideProducerScope } from '../lib/producer-scope';
 import { currentTenantScope, scopedHandle } from '../tenancy/tenant-scope';
 
@@ -146,8 +149,15 @@ export class AutomationService {
     // Load enabled automations
     const enabledAutomations = await this.list({ enabled: true });
 
-    // Create engine
+    // Match managed subscriptions against live rows on each delivery. No
+    // mutable automation definition, local reload or per-replica cache.
+    const host = hostConnection();
+    const onReceived =
+      host && deps?.claimExecution
+        ? connectionDelivery(host, (instanceId) => currentConnection(this.pool, host, instanceId), deps.claimExecution)
+        : undefined;
     this.engine = createAutomationEngine({
+      onReceived,
       defaultConcurrency: 5,
     });
 
@@ -170,6 +180,10 @@ export class AutomationService {
     const engine = this.engine;
     const eventBus = this.eventBus;
     await runOutsideProducerScope(() => engine.start(eventBus, enabledAutomations as CoreAutomation[], deps ?? {}));
+  }
+
+  connectionReady(): boolean {
+    return !!this.eventBus?.isConnected() && !!this.engine?.hasMessageSubscription();
   }
 
   /**

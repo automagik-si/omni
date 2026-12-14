@@ -61,6 +61,7 @@ export const CORE_EVENT_TYPES = [
   'access.device_authorized',
   // The owner asked for a connect link in their self chat (texting "connect")
   'access.connect_link_issued',
+  'access.instance_connected',
   // Chat keys: a child key minted from a parent for one chat, revoked, or clamped to its parent
   'access.key_minted',
   'access.key_revoked',
@@ -1398,6 +1399,13 @@ export interface EventPayloadMap {
   'access.device_code_approved': AccessDeviceCodeApprovedPayload;
   'access.device_authorized': AccessDeviceAuthorizedPayload;
   'access.connect_link_issued': AccessConnectLinkIssuedPayload;
+  'access.instance_connected': {
+    instanceId: string;
+    subscriptionId: string;
+    keyId: string;
+    expiresAt: string;
+    replacedSubscriptionId: string | null;
+  };
   'access.key_minted': AccessKeyMintedPayload;
   'access.key_revoked': AccessKeyRevokedPayload;
   'access.key_updated': AccessKeyUpdatedPayload;

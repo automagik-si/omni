@@ -20,6 +20,7 @@ export const CHANGE_JOURNAL_POLICY = {
   'access.device_code_approved': 'full-access',
   'access.device_authorized': 'full-access',
   'access.connect_link_issued': 'full-access',
+  'access.instance_connected': 'full-access',
   'access.key_minted': 'full-access',
   'access.key_revoked': 'full-access',
   'access.key_updated': 'full-access',

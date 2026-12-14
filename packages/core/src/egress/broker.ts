@@ -130,6 +130,7 @@ export interface TenantEgressBrokerOptions {
 }
 
 export interface BrokeredRequest {
+  readonly rejectRedirects?: boolean;
   readonly url: string;
   readonly method?: string;
   /** Only these headers are forwarded. The broker adds none of its own. */
@@ -321,6 +322,11 @@ export class TenantEgressBroker {
           return response;
         }
 
+        if (request.rejectRedirects) {
+          this.record(context, { ...lastDecision, allowed: false, reason: 'redirect forbidden' }, 'blocked', hop);
+          void response.body?.cancel().catch(() => {});
+          throw new EgressLimitError('redirect forbidden');
+        }
         const location = response.headers.get('location');
         if (!location) {
           this.enforceBodyLimit(response);
@@ -483,6 +489,7 @@ export async function brokeredFetch(
   return broker.send(
     {
       url: input,
+      rejectRedirects: rest.redirect === 'error',
       method: typeof rest.method === 'string' ? rest.method : undefined,
       headers: rest.headers,
       body: rest.body ?? null,

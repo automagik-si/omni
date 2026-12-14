@@ -64,7 +64,7 @@ export const authMiddleware = createMiddleware<{ Variables: AppVariables }>(asyn
   const startTime = Date.now();
 
   // Validate the API key against database
-  const validatedKey = await services.apiKeys.validate(apiKey, ip);
+  const validatedKey = await services.apiKeys.validate(apiKey, ip, `${c.req.method} ${new URL(c.req.url).pathname}`);
 
   if (!validatedKey) {
     return c.json(
