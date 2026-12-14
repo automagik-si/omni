@@ -16,17 +16,19 @@ import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import * as toolFs from '@deepseek-ai/dsh-tool-fs'
 import * as toolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
-import { defineTool, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolRegistryUnavailableError, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import { sessionContext } from './session-context.js'
 import { START_TASK_REFUSAL } from '../src/host/grants.js'
 import { MEDIA_FILE_BYTES } from '../src/host/omni.js'
 import { NEEDS_NEWER_TEAM } from '../src/host/resume-hook.js'
 import { NOT_LINKED } from '../src/host/thread-keys.js'
 import { RUNS_KEPT, isAskRun } from '../src/host/subscriptions.js'
-import { AUTO_PRESET, FREE_REACTIONS_DEFAULT, isFreeReaction, knowledgeRefusalOf, NOT_A_THREAD, permissionsOf, restrictableToolNamesOf, withoutThreadTools } from '../src/host/thread-tools.js'
+import { AUTO_PRESET, FREE_REACTIONS_DEFAULT, isFreeReaction, knowledgeRefusalOf, NOT_A_THREAD, permissionsOf, withoutThreadTools } from '../src/host/thread-tools.js'
 import { ANSWER_CHAT_TOOLS, ANSWER_EXTRA_TOOLS, KNOWLEDGE_FOLDER_REFUSAL, THREAD_DEFAULTS, threadDefaultsOf, threadInstructions, THREAD_TOOLS } from '../src/host/threads.js'
 import { matches } from '../src/host/omni-events.js'
 import { PRESET_TOOLS } from './team.js'
@@ -100,13 +102,15 @@ const asked = (omni, from) => askedOf(omni).slice(from)
 const CARDED = new Set(['thread_say', 'thread_react'])
 
 // DSH's real tool registry (dsh-tools), with a stand-in for each tool of a DSH profile, and
-// the deployment's executor: native, or PTC as a preset's ptc row selects it.
-async function realTools(mode) {
-  const root = new Context()
+// the deployment's registry: native, or PTC as a preset's ptc row selects it.
+async function realTools(t, mode) {
+  const root = await sessionContext()
   root.plugin(SystemPrompt, {})
   root.plugin(ToolRuntime, {})
   const ctx = await new Promise((resolve) => { root.plugin({ inject: ['tools', 'systemPrompt'], apply: resolve }) })
-  ctx.tools.setExecutor(mode === 'ptc' ? new PtcExecutor(ctx) : new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(mode === 'ptc' ? new PtcToolRegistry(ctx, { name: 'run_code' }) : new NativeToolRegistry())
+  assert.equal(ctx[Context.root], root)
+  t.after(() => root.fiber.dispose())
   const stub = name => defineTool({ name, description: name, parameters: {}, output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }, execute: async () => name })
   return { ctx, stub }
 }
@@ -130,7 +134,7 @@ test('a thread keeps DSH\'s whole tool list: nothing is restricted or refused; e
   const next = run.freshAgent(thread.sessionId)
   run.ctx.emit('agent/created', { agent: next })
   await flush()
-  assert.deepEqual(run.executors.map(entry => [entry.agent, entry.executor instanceof NativeToolExecutor]), [[first, true], [next, true]])
+  assert.deepEqual(run.registries.map(entry => [entry.agent, entry.registry instanceof NativeToolRegistry]), [[first, true], [next, true]])
   assert.deepEqual(presets.sets, [[thread.sessionId, AUTO_PRESET]])
   assert.deepEqual(run.restricts, [])
   // No guard refuses a tool in the thread: DSH's, the team's and Omni's all run there.
@@ -150,10 +154,10 @@ test('a DeepSeek Harness without Auto review keeps the thread on its default pre
   assert.equal(run.channels.threads.byId(thread.id).autoReview, true)
 })
 
-test('probe 2: on DSH\'s real tool registry a thread sees every global tool and its own scope\'s; a ptc executor is turned back to native (:197)', async (t) => {
+test('probe 2: on DSH\'s real tool registry a thread sees every global tool and its own scope\'s; a ptc registry is turned back to native (:197)', async (t) => {
   for (const mode of ['native', 'ptc']) {
     const { run, thread } = await bench(t)
-    const real = await realTools(mode)
+    const real = await realTools(t, mode)
     const globals = ['bash', 'read', 'write', 'web_search', 'omni_call', 'omni_send', 'start_task']
     for (const name of globals) real.ctx.tools.register(real.stub(name))
     // The plugin's own definitions, as DSH registers them: their output schemas pass DSH's checks.
@@ -162,19 +166,41 @@ test('probe 2: on DSH\'s real tool registry a thread sees every global tool and 
     const agent = { id: thread.sessionId, session: { id: thread.sessionId } }
     agent.ctx = createScope(real.ctx, agent).ctx
     for (const name of ['subagent', 'list_subagent_models']) agent.ctx.tools.register(real.stub(name))
-    const visible = () => [...real.ctx.tools.view(agent).visible.keys()].sort()
-    const executor = scope => real.ctx.tools.selectExecutor(scope)
+    const visible = () => real.ctx.tools.getAll(agent).map(tool => tool.name).sort()
+    const deployment = real.ctx.tools.getAll().map(tool => tool.name).sort()
     const all = [...globals, ...THREAD_TOOLS, 'list_subagent_models', 'subagent'].sort()
-    assert.ok(executor(agent) instanceof (mode === 'ptc' ? PtcExecutor : NativeToolExecutor), mode)
+    assert.deepEqual(visible(), mode === 'ptc' ? ['run_code'] : all, mode)
     // The plugin runs its tools natively from the agent's own scope on agent/created; nothing
-    // is hidden, and the deployment's executor stays.
+    // is hidden, and the deployment's registry stays.
     run.ctx.emit('agent/created', { agent })
     await flush()
     assert.deepEqual(visible(), all, mode)
-    assert.ok(executor(agent) instanceof NativeToolExecutor, mode)
-    assert.deepEqual(executor(agent).describe(real.ctx.tools.definitions(agent)).schemas.map(schema => schema.name).sort(), all, mode)
-    assert.ok(executor() instanceof (mode === 'ptc' ? PtcExecutor : NativeToolExecutor), mode)
+    assert.equal(real.ctx.tools.get('thread_say', agent)?.name, 'thread_say')
+    assert.deepEqual(real.ctx.tools.getAll().map(tool => tool.name).sort(), deployment, mode)
   }
+})
+
+test('the Omni Bot denies late inherited tools and guards a local tool even when the registry lists it', async t => {
+  const { run } = await bench(t)
+  const { ctx, stub } = await realTools(t, 'native')
+  const agent = { id: 'm1', session: { id: 'm1' } }
+  agent.ctx = createScope(ctx, agent).ctx
+  for (const guard of run.ctx.guards) ctx.tools.guard(guard)
+  for (const listener of run.ctx.listeners.get('agent/created') ?? []) await listener({ agent })
+  const late = new NativeToolRegistry()
+  ctx.tools.include(late)
+  for (const name of ['bash', 'thread_say', 'start_task', 'web_search']) late.register(stub(name))
+  assert.deepEqual(ctx.tools.getAll(agent).map(tool => tool.name), ['web_search'])
+  assert.equal(ctx.tools.get('bash', agent), undefined)
+  assert.equal(ctx.tools.get('bash')?.name, 'bash')
+  agent.ctx.tools.register(stub('bash'))
+  assert.equal(ctx.tools.get('bash', agent)?.name, 'bash')
+  const { results } = await ctx.tools.execute({
+    agent, signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: 'local', name: 'bash', arguments: '{}' }],
+  })
+  assert.equal(results[0].result.isError, true)
+  assert.match(results[0].result.error.message, /Omni has no computer/)
 })
 
 test('each thread tool called from another Session refuses, asks Omni nothing and starts no ask (:197)', async (t) => {
@@ -319,7 +345,7 @@ test('probe 1: a chat\'s picture goes through DSH\'s real attachment store into 
   const { result } = await dsh(run, 'thread_picture', thread.sessionId, { messageId: MESSAGE_IDS.picture })
   assert.match(result.image.attachmentId, /^sha256:[0-9a-f]{64}$/)
   assert.deepEqual({ ...result.image, attachmentId: 'id' }, { attachmentId: 'id', mediaType: 'image/png', bytes: PNG.length, width: 1, height: 1, name: `${MESSAGE_IDS.picture}.png` })
-  const real = await realTools('native')
+  const real = await realTools(t, 'native')
   real.ctx.tools.register(run.ctx.registeredTools.get('thread_picture'))
   const definition = real.ctx.tools.get('thread_picture')
   assert.deepEqual(validateJsonSchemaValue(definition.output.schema, result, 'value'), [])
@@ -548,7 +574,7 @@ test("a thread kept on DSH's default permissions notes no stop, whether Auto rev
   const { run, thread } = await bench(t, { presets, stops: 'record' })
   const restore = () => agentCreated(run, run.freshAgent(thread.sessionId))
   // The thread's agent was set up: its tools run natively, and it stayed on DSH's default.
-  assert.ok(run.executors.some(entry => entry.sessionId === thread.sessionId))
+  assert.ok(run.registries.some(entry => entry.sessionId === thread.sessionId))
   assert.deepEqual(presets.sets, [])
   await restore()
   presets.auto = true
@@ -568,7 +594,7 @@ test("a thread kept on DSH's default permissions notes no stop, whether Auto rev
   const failed = await bench(t, { presets: broken, stops: 'record' })
   const on = await bench(t, { presets: presetsFake(), stops: 'record' })
   for (const other of [missing, failed, on]) {
-    assert.ok(other.run.executors.some(entry => entry.sessionId === other.thread.sessionId))
+    assert.ok(other.run.registries.some(entry => entry.sessionId === other.thread.sessionId))
     assert.deepEqual(other.run.stops.notes, [])
   }
   assert.equal(failed.run.channels.threads.byId(failed.thread.id).autoReview, undefined)
@@ -1231,7 +1257,7 @@ test('an answer child omits an extra neither its Session nor the global registry
 
 test('an answer child gets the allowed file tools its Session preset offers though the global registry has none of them, with no warning', async t => {
   const b = await answerBench(t, { allowedTools: ['read', 'read_image', 'glob', 'grep'] })
-  const global = new Set(b.ctx.tools.schemas().map(schema => schema.name))
+  const global = new Set(b.ctx.tools.getAll().map(schema => schema.name))
   assert.deepEqual(PRESET_TOOLS.filter(name => global.has(name)), [])
   const warned = []
   b.channels.warn = (...args) => { warned.push(args) }
@@ -1243,15 +1269,15 @@ test('an answer child gets the allowed file tools its Session preset offers thou
 
 test('an answer child fails closed when a chat tool is not globally served', async t => {
   const b = await answerBench(t)
-  const globallyServed = b.ctx.tools.schemas()
-  b.ctx.tools.schemas = () => globallyServed.filter(schema => schema.name !== 'thread_say')
+  const globallyServed = b.ctx.tools.getAll()
+  b.ctx.tools.getAll = () => globallyServed.filter(schema => schema.name !== 'thread_say')
   await assert.rejects(b.child(), /does not serve answer chat tool "thread_say"/)
   assert.equal(b.channels.threads.list().length, 0)
 })
 
 test('answer save takes vetted file tools and a knowledge folder on a host whose global registry has none of them, and still refuses an unknown tool and a bad path', async t => {
   const b = await answerBench(t)
-  const global = new Set(b.ctx.tools.schemas().map(schema => schema.name))
+  const global = new Set(b.ctx.tools.getAll().map(schema => schema.name))
   assert.deepEqual(PRESET_TOOLS.filter(name => global.has(name)), [])
   const { kb } = knowledgeFiles(t)
   assert.equal((await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'], knowledgeFolder: kb })).knowledgeFolder, kb)
@@ -1267,35 +1293,111 @@ test('an answer Session its earlier restriction narrowed gets grep once settings
   const agent = b.agentOf(child.sessionId)
   assert.deepEqual(b.restricts.at(-1).filter.allow, [...ANSWER_CHAT_TOOLS, 'read'])
   // What the Session sees now lacks grep; what it can be restricted to does not.
-  assert.equal(agent.ctx.tools.schemas().some(schema => schema.name === 'grep'), false)
+  assert.equal(agent.ctx.tools.getAll(agent).some(schema => schema.name === 'grep'), false)
   await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
   assert.equal((await preExecute(b, 'grep', child.sessionId, { pattern: 'returns' })).kind, 'allow')
   assert.deepEqual(b.restricts.filter(entry => entry.agent === agent).at(-1).filter.allow, [...ANSWER_CHAT_TOOLS, 'read', 'grep'])
 })
 
+test('unloading leaves a live answer child closed until the next plugin attaches its own ceiling', async t => {
+  const b = await answerBench(t, { allowedTools: ['read'] })
+  const child = await b.child()
+  const { ctx, stub } = await realTools(t, 'ptc')
+  for (const name of ANSWER_CHAT_TOOLS) ctx.tools.register(b.ctx.registeredTools.get(name))
+  for (const name of ['read', 'grep', 'write']) ctx.tools.register(stub(name))
+  const agent = { id: child.sessionId, session: { id: child.sessionId } }
+  const scope = createScope(ctx, agent)
+  agent.ctx = scope.ctx
+  const effects = agent.ctx.fiber.getEffects().length
+  const visible = () => ctx.tools.getAll(agent).map(tool => tool.name).sort()
+  b.channels.resolveAgent = () => agent
+  await b.channels.prepareAnswerThread(child)
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read'].sort())
+  await b.stop()
+  await assert.rejects(b.channels.prepareAnswerThread(child), /no scoped tool registry/)
+  assert.throws(visible, ToolRegistryUnavailableError)
+  assert.equal(agent.ctx.fiber.getEffects().length, effects)
+
+  const next = await boot(t, b.home, { services: { permissionPresets: b.presets } })
+  await next.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
+  next.channels.resolveAgent = () => agent
+  await next.channels.prepareAnswerThread(child)
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
+  assert.equal((await preExecute({ ...next, agentOf: () => agent }, 'grep', agent.id)).kind, 'allow')
+  await scope.dispose()
+  assert.equal(next.channels.answerPresetReady(child), false)
+  await next.stop()
+  assert.throws(visible, ToolRegistryUnavailableError)
+})
+
 // DSH's real registry (dsh-tools, dsh-scope) as a web host composes it: the file tools are
 // registered by the Session's agent preset, a scope its Agent is parented to, never globally.
-test('on DSH\'s real tool registry an answer child is restricted to the file tools its agent preset registers, and a remount adds grep after that restriction', async t => {
+test('an answer child gains included preset tools on remount while independent denials still apply', async t => {
   const b = await answerBench(t, { allowedTools: ['read'] })
-  const real = await realTools('native')
+  const real = await realTools(t, 'native')
   for (const name of ANSWER_CHAT_TOOLS) real.ctx.tools.register(b.ctx.registeredTools.get(name))
   const presetKey = {}
   const preset = createScope(real.ctx, presetKey)
-  for (const name of PRESET_TOOLS) preset.ctx.tools.register(real.stub(name))
+  const files = new NativeToolRegistry()
+  for (const name of PRESET_TOOLS) files.register(real.stub(name))
+  preset.ctx.tools.include(files)
   const child = await b.child()
   const agent = { id: child.sessionId, session: { id: child.sessionId } }
   agent.ctx = createScope(real.ctx, agent, { parent: presetKey }).ctx
   const warned = []
   b.channels.warn = (...args) => { warned.push(args) }
   assert.deepEqual(PRESET_TOOLS.filter(name => real.ctx.tools.get(name) !== undefined), [])
-  assert.deepEqual([...restrictableToolNamesOf(agent)].sort(), [...ANSWER_CHAT_TOOLS, ...PRESET_TOOLS].sort())
-  const visible = () => [...real.ctx.tools.view(agent).visible.keys()].sort()
+  const visible = () => real.ctx.tools.getAll(agent).map(tool => tool.name).sort()
   await Promise.all((b.ctx.listeners.get('agent/created') ?? []).map(listener => listener({ agent })))
   assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read'].sort())
   await b.call('omni-answer-settings', { ...b.settings, allowedTools: ['read', 'grep'] })
   assert.equal((await preExecute({ ...b, agentOf: () => agent }, 'grep', child.sessionId, { pattern: 'returns' })).kind, 'allow')
   assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
+  const lift = preset.ctx.tools.restrict({ deny: ['grep'] })
+  const check = name => preExecute({ ...b, agentOf: () => agent }, name, child.sessionId, { pattern: 'returns' })
+  let changes = 0
+  real.ctx.on('tools/change', () => { changes++ })
+  assert.equal((await check('grep')).kind, 'deny')
+  assert.equal((await check('read')).kind, 'allow')
+  assert.equal(changes, 0)
+  assert.equal(real.ctx.tools.get('grep', agent), undefined)
+  assert.deepEqual(visible(), [...ANSWER_CHAT_TOOLS, 'read'].sort())
+  lift()
+  assert.equal((await check('grep')).kind, 'allow')
   assert.deepEqual(warned, [])
+})
+
+test('an initial deny and deferred agent tools stay hidden only until their provider permits them', async t => {
+  const b = await answerBench(t, { allowedTools: ['read', 'grep', 'glob'] })
+  const child = await b.child()
+  const { ctx, stub } = await realTools(t, 'native')
+  for (const name of ANSWER_CHAT_TOOLS) ctx.tools.register(b.ctx.registeredTools.get(name))
+  const parent = {}
+  const preset = createScope(ctx, parent)
+  preset.ctx.tools.register(stub('grep'))
+  const files = new AgentToolRegistry()
+  files.register(stub('read'))
+  preset.ctx.tools.include(files)
+  const lift = preset.ctx.tools.restrict({ deny: ['grep'] })
+  const agent = { id: child.sessionId, session: { id: child.sessionId } }
+  agent.ctx = createScope(ctx, agent, { parent }).ctx
+  const warned = []
+  b.channels.warn = (...args) => { warned.push(args.at(-1)) }
+  b.channels.resolveAgent = () => agent
+  await b.channels.prepareAnswerThread(child)
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.equal(ctx.tools.get(name, agent), undefined)
+    assert.match(b.channels.answerToolRefusal({ agent, name }), /Answer children/)
+  }
+  lift()
+  files.set(agent, ['read'])
+  assert.deepEqual(ctx.tools.getAll(agent).map(tool => tool.name).sort(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'].sort())
+  assert.deepEqual(warned, ['glob'])
+  preset.ctx.tools.register(stub('glob'))
+  for (const name of ['read', 'grep', 'glob']) {
+    assert.equal((await preExecute({ ...b, agentOf: () => agent }, name, agent.id)).kind, 'allow')
+    assert.equal(ctx.tools.get(name, agent).name, name)
+  }
 })
 
 test('SC5 isolated and collective visibility never widen send keys and narrow live children immediately', async t => {
@@ -1361,10 +1463,11 @@ async function knowledgeBench(t, { allowedTools = [] } = {}) {
 }
 
 // DSH's own read, glob and grep (dsh-tool-fs, dsh-tool-fs-search) on its local filesystem and
-// subprocess runtime, in its real tool registry with its native executor; the Session's working
+// subprocess runtime, with its native tool registry; the Session's working
 // folder is `work`.
-async function realReadTools(work) {
-  const root = new Context()
+async function realReadTools(t, work) {
+  const root = await sessionContext()
+  t.after(() => root.fiber.dispose())
   root.plugin(SystemPrompt, {})
   root.plugin(ToolRuntime, {})
   root.plugin(LocalFileSystem, { cwd: work })
@@ -1377,19 +1480,19 @@ async function realReadTools(work) {
   const ctx = await new Promise((resolve) => { root.plugin({ inject: ['tools', 'systemPrompt', 'fs', 'subprocess', 'workingDirectory'], apply: resolve }) })
   await ctx.plugin(toolFs, {})
   await ctx.plugin(toolFsSearch, { sampleOverCapGlobResults: false })
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   let calls = 0
   const call = async (sessionId, name, args) => {
     const agent = { id: sessionId, session: { id: sessionId } }
-    const { results } = await ctx.tools.selectExecutor(agent).execute({ calls: [{ type: 'tool-call', id: `call-${++calls}`, name, arguments: JSON.stringify(args) }], signal: new AbortController().signal, agent })
+    const { results } = await ctx.tools.execute({ calls: [{ type: 'tool-call', id: `call-${++calls}`, name, arguments: JSON.stringify(args) }], signal: new AbortController().signal, agent })
     return { isError: results[0].result.isError === true, text: results[0].result.content.map(block => block.text ?? '').join('') }
   }
   return { ctx, call }
 }
 
-test('#1689 through DSH\'s real tool executor an answer child reads inside its knowledge folder and is refused everywhere else', async t => {
+test('#1689 through DSH\'s real tool registry an answer child reads inside its knowledge folder and is refused everywhere else', async t => {
   const { b, files: { base, kb, sibling, outside, work }, id } = await knowledgeBench(t)
-  const real = await realReadTools(work)
+  const real = await realReadTools(t, work)
   assert.deepEqual(['glob', 'grep', 'read'].map(name => real.ctx.tools.get(name)?.name), ['glob', 'grep', 'read'])
   // The plugin's own guards, as DSH runs them after every pre-execute listener.
   for (const guard of b.ctx.guards) real.ctx.tools.guard(guard)
@@ -1445,8 +1548,19 @@ test('#1689 a knowledge folder adds the read tools the host serves, scopes every
   }
   // read_image was not switched on by staff, and the folder does not add it.
   assert.match(forged('read_image', { file_path: join(kb, 'faq.md') }), /Answer children/)
-  // A host that does not serve glob: the child is contained with what it serves.
+  // A provider can withdraw glob without changing the installed mask. Neither
+  // the registry nor a forged call may reach it until it returns.
   served(b, ['read', 'grep'])
+  const agent = b.agentOf(id)
+  const glob = { pattern: '*', path: kb }
+  assert.equal((await preExecute(b, 'glob', id, glob)).kind, 'deny')
+  assert.equal(agent.ctx.tools.get('glob', agent), undefined)
+  assert.match(forged('glob', glob), /Answer children/)
+  served(b)
+  assert.equal((await preExecute(b, 'glob', id, glob)).kind, 'allow')
+  // A fresh agent on a host without glob omits it from the mask altogether.
+  served(b, ['read', 'grep'])
+  b.freshAgent(id)
   await preExecute(b, 'read', id, { file_path: join(kb, 'faq.md') })
   assert.deepEqual(allowed(), [...ANSWER_CHAT_TOOLS, 'read', 'grep'])
   served(b)
@@ -1608,5 +1722,5 @@ test('a thread Session\'s agent/created listener warns and sets nothing up when 
   const agent = run.freshAgent(thread.sessionId)
   await setUp({ agent })
   assert.deepEqual(warned, [['omni-channels: a thread\'s Session was not set up: %s', 'state unreadable']])
-  assert.equal(run.executors.some(entry => entry.agent === agent), false)
+  assert.equal(run.registries.some(entry => entry.agent === agent), false)
 })

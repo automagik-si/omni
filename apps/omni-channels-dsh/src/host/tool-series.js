@@ -1,4 +1,4 @@
-// A Session's tool series, as DSH keeps it (dsh-session ToolHistoryProjection, dsh-llm
+// A Session's tool series, as DSH keeps it (dsh-session-store ToolHistoryProjection, dsh-llm
 // toolDeclarations): the tools of the series' first request go to the model in full, every
 // tool that joins later goes deferred (defer_loading), and a tool that leaves stays in the
 // history as removed. Once no tool of that first request is still offered (it had none, or
@@ -12,10 +12,6 @@ import { z } from 'zod'
 import { isThreadSession, operatesOmni } from './grants.js'
 
 const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
-
-// DSH's code-mode (PTC) executor declares this one tool for all the others; no plugin can
-// register it, so it is never among the agent's served tools.
-const RUN_CODE = 'run_code'
 
 const Repair = z.object({ botId: z.string().min(1).max(200) }).strict()
 
@@ -33,9 +29,8 @@ export function strandedSeries(session, offered) {
   const declared = (session?.requestHeader?.()?.tools ?? []).map(tool => tool.name)
   if (declared.length === 0) return false
   const baseline = new Set((session.toolHistory?.()?.tools ?? []).map(tool => tool.name))
-  const next = [...offered, ...declared.filter(name => name === RUN_CODE)]
   const noneKept = names => names.length > 0 && names.every(name => !baseline.has(name))
-  return noneKept(declared) || noneKept(next)
+  return noneKept(declared) || noneKept(offered)
 }
 
 export function install(rt) {
@@ -43,7 +38,7 @@ export function install(rt) {
   // Bots whose next step starts a new series because staff asked (repair_tool_series).
   const asked = new Set()
   const offeredTo = (agent) => {
-    try { return ctx.tools.schemas(agent).map(schema => schema.name) } catch { return [] }
+    try { return ctx.tools.getAll(agent).map(tool => tool.name) } catch { return [] }
   }
   // Only the Sessions of a Bot that operates Omni: this plugin takes tools away from them
   // (omni-api.js), and the one Omni hosts has no fresh Session to move to.

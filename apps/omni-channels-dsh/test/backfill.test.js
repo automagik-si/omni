@@ -17,15 +17,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, afterEach, test } from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { LlmRuntime, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SessionTitleService } from '@deepseek-ai/dsh-session-title'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { sessionContext } from './session-context.js'
 import * as team from '@automagik/bots-dsh'
 import * as channels from '../index.js'
 import { ANSWER_CHILD_REFUSAL, NOT_OPERATOR, NOT_READABLE } from '../src/host/backfill.js'
@@ -172,10 +170,10 @@ function homeWith(state = teamState()) {
 
 // One DSH start on `home`; `stop` disposes it before the home goes.
 async function start(t, home) {
-  const root = new Context()
+  const root = await sessionContext()
   // Session titles as DSH's base bundle configures them.
   const titles = { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80 }
-  for (const [plugin, config] of [[SessionStore], [SessionProjectionRegistry], [AgentRegistry], [LlmRuntime], [SessionTitleService, titles], [SystemPrompt, {}], [ToolRuntime, {}], [NativeToolExecutor]]) await root.plugin(plugin, config)
+  for (const [plugin, config] of [[AgentRegistry], [LlmRuntime], [SessionTitleService, titles], [SystemPrompt, {}], [ToolRuntime, {}], [NativeToolRegistry]]) await root.plugin(plugin, config)
   await root.plugin(Object.assign((ctx) => {
     ctx.provide('connection', { fetch: { register: () => () => {} } })
     ctx.provide('sessionController', { create: async () => ({ sessionId: 'unused' }), resolveAgent: async () => ({}), selectModel: async () => ({}) })
