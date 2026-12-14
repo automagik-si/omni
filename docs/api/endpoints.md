@@ -22,7 +22,7 @@ All v2 routes are defined in `packages/api/src/routes/v2/` and mounted in `index
 | `agents` | `/agents` | First-class agent entities, event manifests, identity links |
 | `agent-state` | `/agent-state` | Ephemeral agent state machine (SSE streams + one-shot get/set) |
 | `agent-tasks` | `/agent-tasks` | Persistent agent task history |
-| `auth` | `/auth` | API key validation |
+| `auth` | `/auth` | API key validation and [instance connection](instance-connection.md) (mounted separately) |
 | `instances` | `/instances` | Instance CRUD, connection, sync, profile, groups |
 | `logs` | `/logs` | System log streaming |
 | `messages` | `/messages` | Message CRUD, send operations, TTS, presence |

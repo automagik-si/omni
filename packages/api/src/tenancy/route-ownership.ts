@@ -258,6 +258,18 @@ const PUBLIC_PRIVACY_CONTRACTS: readonly RouteOwnershipDeclaration[] = [
       'connection state; the outcome is read through the authenticated GET /api/v2/slack/oauth/result/:nonce.',
   },
   {
+    route: 'GET /api/v2/auth/connection-instances',
+    class: 'public-by-contract',
+    justification:
+      'Host-authorized initial passkey bearer only. Returns display fields on the explicit local instance list. No credentials or tenant rows. Disabled with multitenancy.',
+  },
+  {
+    route: 'POST /api/v2/auth/exchange-id-token',
+    class: 'public-by-contract',
+    justification:
+      'Single-use initial passkey bearer for one host-approved legacy instance. Returns the scoped key and derived secret once. No root, tenant grants or callback input. Disabled with multitenancy.',
+  },
+  {
     route: 'ALL /api/auth/*',
     class: 'public-by-contract',
     justification:

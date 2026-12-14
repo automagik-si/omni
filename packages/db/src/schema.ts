@@ -5423,3 +5423,19 @@ export const installPairing = pgTable(
 
 export type InstallPairing = typeof installPairing.$inferSelect;
 export type NewInstallPairing = typeof installPairing.$inferInsert;
+
+// RFC-0008. One current subscription per instance. Detached rows retain
+// the replay fence even after rotation or deletion of the instance or key.
+export const instanceConnections = pgTable('instance_connections', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  replayHash: varchar('replay_hash', { length: 64 }).notNull().unique(),
+  instanceId: uuid('instance_id')
+    .unique()
+    .references(() => instances.id, { onDelete: 'set null' }),
+  keyId: uuid('key_id')
+    .unique()
+    .references(() => apiKeys.id, { onDelete: 'set null' }),
+  bindingHash: varchar('binding_hash', { length: 64 }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+});

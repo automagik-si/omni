@@ -105,6 +105,8 @@ export type ExecutionLogger = (log: NewAutomationLog, trustedTenantId?: string |
  * Configuration for the automation engine
  */
 export interface EngineConfig {
+  /** Host-managed message subscription. Never threaded to action dependencies. */
+  onReceived?: (event: OmniEvent) => Promise<void>;
   defaultConcurrency: number;
   instanceConcurrencyOverrides?: Record<string, number>;
   /** Maximum pending items per queue before applying backpressure (default: 100) */
@@ -273,6 +275,8 @@ export class AutomationEngine {
 
     const expectedTriggers = new Set(this.automations.map((a) => a.triggerEventType));
 
+    if (this.config.onReceived) expectedTriggers.add('message.received');
+
     // Drop subscriptions whose trigger is no longer enabled.
     for (const [eventType, subscription] of this.subscriptions) {
       if (!expectedTriggers.has(eventType)) {
@@ -301,9 +305,12 @@ export class AutomationEngine {
     }
   }
 
-  /**
-   * Create one durable subscription for a trigger event type.
-   */
+  hasMessageSubscription(): boolean {
+    const subscription = this.subscriptions.get('message.received');
+    return !!this.config.onReceived && !!subscription && this.isSubscriptionAlive(subscription);
+  }
+
+  /** Create one durable subscription for a trigger event type. */
   private async subscribeForTrigger(eventType: string): Promise<Subscription> {
     if (!this.eventBus) {
       throw new Error('Event bus not initialized');
@@ -315,6 +322,10 @@ export class AutomationEngine {
     const subscription = await this.eventBus.subscribePattern(
       `${eventType}.>`,
       async (event) => {
+        if (eventType === 'message.received' && this.config.onReceived) {
+          await Promise.all([this.config.onReceived(event), this.handleEvent(event)]);
+          return;
+        }
         await this.handleEvent(event);
       },
       {
@@ -1158,6 +1169,7 @@ export class AutomationEngine {
  */
 export function createAutomationEngine(config?: Partial<EngineConfig>): AutomationEngine {
   return new AutomationEngine({
+    onReceived: config?.onReceived,
     defaultConcurrency: config?.defaultConcurrency ?? 5,
     instanceConcurrencyOverrides: config?.instanceConcurrencyOverrides,
     maxQueueDepth: config?.maxQueueDepth ?? 100,

@@ -33,6 +33,7 @@ import { type SQL, and, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-o
 import { z } from 'zod';
 import { CacheKeys, CacheTTL, type CachedApiKey, apiKeyCache, authCacheTtlMs } from '../cache';
 import { SCOPE_IMPLIED_BY } from '../constants/scopes';
+import { connectionCreator, connectionKeyAllowed } from '../instance-connection/store';
 import { resolveProfile } from '../lib/resolve-profile';
 import { runAfterTenantCommit, scopedHandle } from '../tenancy/tenant-scope';
 
@@ -345,7 +346,7 @@ export class ApiKeyService {
    * Validate an API key and return its data if valid
    * Uses caching to avoid database lookup on every request.
    */
-  async validate(key: string, ip?: string): Promise<ValidatedApiKey | null> {
+  async validate(key: string, ip?: string, route?: string): Promise<ValidatedApiKey | null> {
     // Basic format check
     if (!key.startsWith(API_KEY_PREFIX)) {
       log.debug('Invalid key format');
@@ -358,7 +359,10 @@ export class ApiKeyService {
 
     // Check cache first
     const cached = await apiKeyCache.get<CachedApiKey>(cacheKey);
-    if (cached && (cached.createdBy === undefined || cached.rateLimit === undefined)) {
+    if (
+      cached &&
+      (cached.createdBy === undefined || cached.rateLimit === undefined || cached.createdBy === connectionCreator)
+    ) {
       // Old entries cannot distinguish operator keys from system agent keys or carry rateLimit.
       await apiKeyCache.delete(cacheKey);
     } else if (cached) {
@@ -390,6 +394,9 @@ export class ApiKeyService {
       return null;
     }
 
+    const connection = apiKey.createdBy === connectionCreator;
+    if (connection && !(await connectionKeyAllowed(this.db, apiKey, route))) return null;
+
     // Cache the validated key
     const cachedData: CachedApiKey = {
       id: apiKey.id,
@@ -408,7 +415,7 @@ export class ApiKeyService {
     };
     // G5 (RELEASE_SLOS auth_cache_invalidation_seconds_max): clamped to the
     // revocation ceiling when multitenancy is enabled; legacy TTL flag-off.
-    await apiKeyCache.set(cacheKey, cachedData, authCacheTtlMs(CacheTTL.API_KEY));
+    if (!connection) await apiKeyCache.set(cacheKey, cachedData, authCacheTtlMs(CacheTTL.API_KEY));
 
     // Update usage asynchronously
     this.updateUsageAsync(apiKey.id, ip);

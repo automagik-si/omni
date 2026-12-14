@@ -102,6 +102,7 @@ import { createWebhookAuthMiddleware } from './middleware/webhook-auth';
 import { getHealth, healthRoutes } from './routes/health';
 import { openapiRoutes } from './routes/openapi';
 import { v2Routes } from './routes/v2';
+import { connectionRoutes } from './routes/v2/instance-connection';
 import { landingRoutes, loginApiRoutes, loginAuthRoutes, loginPageRoutes } from './routes/v2/login';
 import { platformTenantRoutes } from './routes/v2/platform-tenants';
 import { slackOAuthCallback } from './routes/v2/slack';
@@ -682,6 +683,7 @@ export function createApp(
   // tenancy/route-ownership.ts. Must be mounted before protectedApp and the UI.
   app.route('/api/auth', loginAuthRoutes(login));
   app.route('/api/v2/login', loginApiRoutes(login));
+  app.route('/api/v2/auth', connectionRoutes());
   app.route('/api/login', loginPageRoutes(login));
   // What a browser sees at this Omni's own address (and /api): what this is and how to get in.
   // Everything else asking there keeps the plain JSON 404 below. Declared `public-by-contract`.
