@@ -127,6 +127,48 @@ function stickerEvent(content: Record<string, unknown>, channelType = 'whatsapp-
 }
 
 describe('media-processor deferred sticker download (issue #1304)', () => {
+  it('retries a transient download failure on redelivery', async () => {
+    let attempts = 0;
+    const h = await makeHarness({
+      download: async () => {
+        if (++attempts === 1) throw new Error('temporary failure');
+        return { buffer: stickerBytes, mimeType: 'image/webp' };
+      },
+    });
+    try {
+      const event = stickerEvent({ mediaId: 'sticker-1' });
+      await expect(handleMessageReceived(h.ctx, event)).rejects.toThrow();
+      await handleMessageReceived(h.ctx, event);
+      expect(attempts).toBe(2);
+      expect(h.dbSets.some((values) => 'mediaLocalPath' in values)).toBe(true);
+    } finally {
+      await rm(h.tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('acks a sticker it has no way to download instead of retrying it', async () => {
+    const h = await makeHarness();
+    try {
+      const event = stickerEvent({ mediaId: 'sticker-no-channel' });
+      (event.metadata as { channelType?: string }).channelType = undefined;
+      await expect(handleMessageReceived(h.ctx, event)).resolves.toBeUndefined();
+      expect(h.pluginCalls).toHaveLength(0);
+    } finally {
+      await rm(h.tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a sticker whose message row is not stored yet', async () => {
+    const h = await makeHarness();
+    h.ctx.services.messages.getByExternalId = (async () => null) as typeof h.ctx.services.messages.getByExternalId;
+    h.ctx.persistedRowWait = { maxWaitMs: 0, initialDelayMs: 0, maxDelayMs: 0 };
+    try {
+      await expect(handleMessageReceived(h.ctx, stickerEvent({ mediaId: 'sticker-late' }))).rejects.toThrow();
+    } finally {
+      await rm(h.tempBase, { recursive: true, force: true });
+    }
+  });
+
   it('downloads a Cloud API sticker via the plugin and stores it, without AI processing', async () => {
     const h = await makeHarness();
     try {
@@ -167,7 +209,9 @@ describe('media-processor deferred sticker download (issue #1304)', () => {
       },
     });
     try {
-      await handleMessageReceived(h.ctx, stickerEvent({ mimeType: 'image/webp', mediaId: 'META_STICKER_3' }));
+      await expect(
+        handleMessageReceived(h.ctx, stickerEvent({ mimeType: 'image/webp', mediaId: 'META_STICKER_3' })),
+      ).rejects.toThrow();
 
       expect(h.pluginCalls).toHaveLength(1);
       expect(h.dbSets).toEqual([]);

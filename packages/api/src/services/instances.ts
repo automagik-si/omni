@@ -211,15 +211,17 @@ export class InstanceService {
     }
 
     if (cursor) {
-      // Cursor is the last ID seen
-      conditions.push(sql`${instances.id} > ${cursor}`);
+      // Resolve the UUID cursor to the same tuple used for ordering.
+      conditions.push(
+        sql`(${instances.createdAt}, ${instances.id}) > (select created_at, id from instances where id = ${cursor})`,
+      );
     }
 
     if (conditions.length) {
       query = query.where(and(...conditions));
     }
 
-    const items = await query.orderBy(instances.createdAt).limit(limit + 1);
+    const items = await query.orderBy(instances.createdAt, instances.id).limit(limit + 1);
 
     const hasMore = items.length > limit;
     if (hasMore) {

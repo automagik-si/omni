@@ -189,20 +189,25 @@ async function processInboundMessage(
     content.text = sanitized.text;
   }
 
-  await plugin.handleMessageReceived({
-    instanceId,
-    externalId,
-    chatId: from,
-    from,
-    content,
-    rawPayload: {
-      ...params,
-      pushName: params.ProfileName,
-      twilioWaId: params.WaId,
-    } as Record<string, unknown>,
-    platformTimestamp: Date.now(),
-    replyTo: params.OriginalRepliedMessageSid,
-  });
+  try {
+    await plugin.handleMessageReceived({
+      instanceId,
+      externalId,
+      chatId: from,
+      from,
+      content,
+      rawPayload: {
+        ...params,
+        pushName: params.ProfileName,
+        twilioWaId: params.WaId,
+      } as Record<string, unknown>,
+      platformTimestamp: Date.now(),
+      replyTo: params.OriginalRepliedMessageSid,
+    });
+  } catch (err) {
+    dedupeCache.release(instanceId, dedupeKey);
+    throw err;
+  }
 }
 
 export async function handleTwilioWhatsAppWebhook(

@@ -483,9 +483,11 @@ test('actual native self send and message.sent consumers produce a readable real
       async findOrCreate() {
         return { chat: { id: OTHER }, created: false };
       },
-      async updateLastMessage() {},
     },
     messages: {
+      async findStoredInInstanceChat() {
+        return null;
+      },
       async findOrCreate(chatId: string, externalId: string, input: Record<string, unknown>) {
         unified = { ...input, chatId, externalId };
         return { message: { id: GEN }, created: false };
@@ -776,9 +778,22 @@ test('actual received consumers join persisted chat/message identity without ori
         return { participant: { displayName: 'Fictional human' } };
       },
       async recordParticipantActivity() {},
-      async updateLastMessage() {},
     },
     messages: {
+      // Same predicate as MessageService.findStoredInInstanceChat, against the fixture rows.
+      async findStoredInInstanceChat(instanceId: string, chatExternalId: string, externalId: string) {
+        return (
+          fixture.sqlite
+            .query(
+              `select m."id" as id, m."media_url" as mediaUrl, m."media_mime_type" as mediaMimeType,
+                      m."media_local_path" as mediaLocalPath
+                 from "messages" m join "chats" c on c."id" = m."chat_id"
+                where c."instance_id" = ? and (c."external_id" = ? or c."canonical_id" = ?) and m."external_id" = ?
+                limit 1`,
+            )
+            .get(instanceId, chatExternalId, chatExternalId, externalId) ?? null
+        );
+      },
       async findOrCreate(chatId: string, externalId: string, values: Record<string, unknown>) {
         unified = { ...values, id: GEN, chatId, externalId, deletedAt: null };
         fixture.insert(messages, unified);

@@ -26,8 +26,12 @@ export interface StreamSender {
   /** Called once when stream completes — render final clean message */
   onFinal(delta: StreamDelta & { phase: 'final' }): Promise<void>;
 
-  /** Called on stream error — clean up placeholder, optionally show error */
-  onError(delta: StreamDelta & { phase: 'error' }): Promise<void>;
+  /**
+   * Called on stream error. Return false when output was removed and fallback is
+   * needed, or true when a reply survives. Void preserves legacy sender behavior.
+   */
+  // biome-ignore lint/suspicious/noConfusingVoidType: senders that predate the result still return Promise<void>.
+  onError(delta: StreamDelta & { phase: 'error' }): Promise<boolean | void>;
 
   /** Abort mid-stream — clean up any sent messages */
   abort(): Promise<void>;

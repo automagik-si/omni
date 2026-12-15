@@ -48,6 +48,8 @@ export class DiscordStreamSender implements StreamSender {
   private thinkingDurationMs: number | undefined;
   private pendingEditTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRenderedText = '';
+  private renderedAnswer = false;
+  private editInFlight: Promise<void> = Promise.resolve();
   private retryDelay = BASE_RETRY_DELAY_MS;
 
   constructor(
@@ -69,7 +71,7 @@ export class DiscordStreamSender implements StreamSender {
     if (elapsed < MIN_THINKING_DISPLAY_MS) return;
 
     const text = this.buildThinkingText(delta.thinking);
-    await this.throttledEdit(text);
+    await this.throttledEdit(text, false);
   }
 
   async onContentDelta(delta: StreamDelta & { phase: 'content' }): Promise<void> {
@@ -93,12 +95,13 @@ export class DiscordStreamSender implements StreamSender {
       displayText = `${contentText}█`;
     }
 
-    await this.throttledEdit(displayText);
+    await this.throttledEdit(displayText, contentText.trim().length > 0);
   }
 
   async onFinal(delta: StreamDelta & { phase: 'final' }): Promise<void> {
     this.phase = 'done';
     this.clearPendingEdit();
+    await this.editInFlight;
 
     const finalContent = delta.content;
     if (!finalContent) {
@@ -118,16 +121,21 @@ export class DiscordStreamSender implements StreamSender {
     }
   }
 
-  async onError(delta: StreamDelta & { phase: 'error' }): Promise<void> {
+  async onError(delta: StreamDelta & { phase: 'error' }): Promise<boolean> {
     this.phase = 'done';
     this.clearPendingEdit();
+    await this.editInFlight;
     log.error('Stream error', { channelId: this.channelId, error: delta.error });
-    await this.deleteIfExists();
+    // Partial answer text that could not be deleted is still shown, so no fallback.
+    // A thinking placeholder is not an answer, whether or not its delete worked.
+    const deleted = await this.deleteIfExists();
+    return this.renderedAnswer && !deleted;
   }
 
   async abort(): Promise<void> {
     this.phase = 'done';
     this.clearPendingEdit();
+    await this.editInFlight;
     await this.deleteIfExists();
   }
 
@@ -159,7 +167,7 @@ export class DiscordStreamSender implements StreamSender {
     return this.channel;
   }
 
-  private async throttledEdit(text: string): Promise<void> {
+  private async throttledEdit(text: string, isAnswer: boolean): Promise<void> {
     if (text === this.lastRenderedText) return;
 
     const now = Date.now();
@@ -167,14 +175,14 @@ export class DiscordStreamSender implements StreamSender {
 
     if (elapsed >= THROTTLE_MS) {
       this.clearPendingEdit();
-      await this.doEdit(text);
+      await this.queueEdit(text, isAnswer);
     } else {
       this.clearPendingEdit();
       const delay = THROTTLE_MS - elapsed;
       this.pendingEditTimer = setTimeout(() => {
         this.pendingEditTimer = null;
         if (this.phase !== 'done') {
-          this.doEdit(text).catch((err) => {
+          this.queueEdit(text, isAnswer).catch((err) => {
             log.error('Pending edit failed', { channelId: this.channelId, error: String(err) });
           });
         }
@@ -182,7 +190,16 @@ export class DiscordStreamSender implements StreamSender {
     }
   }
 
-  private async doEdit(text: string): Promise<void> {
+  // A throttle timer can start a send while the dispatcher is reading the next delta.
+  // Keep renders ordered and let cleanup wait for the last send to settle.
+  private queueEdit(text: string, isAnswer: boolean): Promise<void> {
+    this.editInFlight = this.editInFlight.then(() => {
+      if (this.phase !== 'done') return this.doEdit(text, isAnswer);
+    });
+    return this.editInFlight;
+  }
+
+  private async doEdit(text: string, isAnswer: boolean): Promise<void> {
     try {
       if (!this.message) {
         const ch = await this.getOrFetchChannel();
@@ -200,6 +217,7 @@ export class DiscordStreamSender implements StreamSender {
         await this.message.edit({ content: text, allowedMentions: { parse: [] } });
       }
       this.lastRenderedText = text;
+      this.renderedAnswer = isAnswer;
       this.lastEditAt = Date.now();
       this.retryDelay = BASE_RETRY_DELAY_MS;
     } catch (err: unknown) {
@@ -212,12 +230,13 @@ export class DiscordStreamSender implements StreamSender {
         });
         this.retryDelay = Math.min(this.retryDelay * 2, 10000);
         this.lastEditAt = Date.now();
+        if (this.phase === 'done') return;
         // Retry the same edit after backoff instead of dropping it
         this.clearPendingEdit();
         this.pendingEditTimer = setTimeout(() => {
           this.pendingEditTimer = null;
           if (this.phase !== 'done') {
-            this.doEdit(text).catch((retryErr) => {
+            this.queueEdit(text, isAnswer).catch((retryErr) => {
               log.error('Retry after rate limit failed', { channelId: this.channelId, error: String(retryErr) });
             });
           }
@@ -282,14 +301,18 @@ export class DiscordStreamSender implements StreamSender {
     }
   }
 
-  private async deleteIfExists(): Promise<void> {
-    if (!this.message) return;
+  /** Delete the partial reply. Returns false when it could not be deleted and stays visible. */
+  private async deleteIfExists(): Promise<boolean> {
+    if (!this.message) return true;
+    let deleted = true;
     try {
       await this.message.delete();
     } catch {
       // Best effort — message may already be gone
+      deleted = false;
     }
     this.message = null;
+    return deleted;
   }
 
   private clearPendingEdit(): void {

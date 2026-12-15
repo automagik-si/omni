@@ -10,9 +10,9 @@ import { MessageService } from '../messages';
 function fixture() {
   const sqlite = new SQLite(':memory:');
   sqlite.exec(
-    'create table chats (id text, last_message_at text, last_message_preview text, message_count integer, updated_at text)',
+    'create table chats (id text, last_message_at text, last_message_preview text, last_message_from_me integer, message_count integer, updated_at text)',
   );
-  sqlite.exec("insert into chats values ('chat', null, null, 0, null)");
+  sqlite.exec("insert into chats values ('chat', null, null, null, 0, null)");
   const db = {
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
     insert: () => ({ values: (row: unknown) => ({ returning: async () => [row] }) }),
@@ -52,7 +52,7 @@ function fixture() {
 }
 
 describe('history message chat summaries', () => {
-  test('backward history preserves the newer summary and increments every message count; live behavior stays unchanged', async () => {
+  test('a late message, history or live, preserves the newer summary and increments every message count', async () => {
     const f = fixture();
     try {
       await f.create('realtime', '2026-02-01', 'newest');
@@ -61,8 +61,9 @@ describe('history message chat summaries', () => {
       expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', count: 3 });
       await f.create('sync', '2026-02-01', 'equal timestamp');
       expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', count: 4 });
-      await f.create('realtime', '2026-01-20', 'live arrival');
-      expect(f.summary()).toEqual({ at: '2026-01-20T00:00:00.000Z', preview: 'live arrival', count: 5 });
+      // A live message stored late (backlog, redelivery) does not roll the summary back either.
+      await f.create('realtime', '2026-01-20', 'late live arrival');
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', count: 5 });
     } finally {
       f.sqlite.close();
     }

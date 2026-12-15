@@ -60,6 +60,7 @@ import { and, eq, gte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { sentryEnabled } from '../../lib/sentry-scrub';
+import { enforceInstanceAllowlist, isLockActive } from '../../middleware/scope-enforcer';
 import { selectSlackDownloadToken } from '../../plugins/media-processor';
 import { optionalDateParam } from '../../schemas/date-query';
 import { SendSelfSchema } from '../../schemas/openapi/instances';
@@ -447,6 +448,40 @@ function checkInstanceAccess(apiKey: ApiKeyData | undefined, instanceId: string)
       recoverable: false,
     });
   }
+}
+
+/** Whether a key is restricted to some instances, through its legacy list or an active instance lock. */
+function isInstanceRestricted(apiKey: ApiKeyData | undefined): apiKey is ApiKeyData {
+  if (!apiKey) return false;
+  return (
+    apiKey.instanceIds != null ||
+    isLockActive(apiKey.profile ?? null, 'instanceAllowlist', apiKey.instanceAllowlist ?? [])
+  );
+}
+
+async function checkMessageChatAccess(
+  services: Services,
+  apiKey: ApiKeyData | undefined,
+  chatId: string,
+): Promise<void> {
+  if (!isInstanceRestricted(apiKey)) return;
+  const chat = await services.chats.getById(chatId);
+  // The chat's instance, not one the request names, decides access: both restrictions apply to it.
+  if (!chat.instanceId || !enforceInstanceAllowlist(apiKey, chat.instanceId).allowed) {
+    throw new OmniError({
+      code: ERROR_CODES.FORBIDDEN,
+      message: 'API key does not have access to this instance',
+      context: {},
+      recoverable: false,
+    });
+  }
+  checkInstanceAccess(apiKey, chat.instanceId);
+}
+
+async function checkMessageAccess(services: Services, apiKey: ApiKeyData | undefined, id: string): Promise<void> {
+  if (!isInstanceRestricted(apiKey)) return;
+  const message = await services.messages.getById(id);
+  await checkMessageChatAccess(services, apiKey, message.chatId);
 }
 
 /**
@@ -1164,6 +1199,7 @@ messagesRoutes.get('/by-external', async (c) => {
     return c.json({ data: null });
   }
 
+  await checkMessageChatAccess(services, c.get('apiKey'), message.chatId);
   return c.json({ data: message });
 });
 
@@ -1371,6 +1407,7 @@ messagesRoutes.post('/', zValidator('json', createMessageSchema), async (c) => {
   const body = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageChatAccess(services, c.get('apiKey'), body.chatId);
   const message = await services.messages.create({
     ...body,
     platformTimestamp: new Date(body.platformTimestamp),
@@ -1387,6 +1424,7 @@ messagesRoutes.get('/:id', async (c) => {
   const services = c.get('services');
 
   const message = await services.messages.getById(id);
+  await checkMessageChatAccess(services, c.get('apiKey'), message.chatId);
 
   return c.json({ data: message });
 });
@@ -1399,6 +1437,7 @@ messagesRoutes.patch('/:id', zValidator('json', updateMessageSchema), async (c) 
   const body = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.update(id, body);
 
   return c.json({ data: message });
@@ -1412,6 +1451,7 @@ messagesRoutes.delete('/:id', async (c) => {
   const latestEventId = c.req.query('latestEventId');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   await services.messages.markDeleted(id, latestEventId ?? undefined);
 
   return c.json({ success: true });
@@ -1429,6 +1469,7 @@ messagesRoutes.post('/:id/edit', zValidator('json', recordEditSchema), async (c)
   const { newText, editedAt, editedBy, latestEventId } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.recordEdit(id, newText, new Date(editedAt), editedBy, latestEventId);
 
   return c.json({ data: message });
@@ -1442,6 +1483,7 @@ messagesRoutes.post('/:id/reactions', zValidator('json', addReactionSchema), asy
   const { latestEventId, ...reaction } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.addReaction(id, reaction, latestEventId);
 
   return c.json({ data: message });
@@ -1455,6 +1497,7 @@ messagesRoutes.delete('/:id/reactions', zValidator('json', removeReactionSchema)
   const { platformUserId, emoji, latestEventId } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.removeReaction(id, platformUserId, emoji, latestEventId);
 
   return c.json({ data: message });
@@ -1468,6 +1511,7 @@ messagesRoutes.patch('/:id/delivery-status', zValidator('json', updateDeliverySt
   const { status, latestEventId } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.updateDeliveryStatus(id, status, latestEventId);
 
   return c.json({ data: message });
@@ -1481,6 +1525,7 @@ messagesRoutes.patch('/:id/transcription', zValidator('json', z.object({ transcr
   const { transcription } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.updateTranscription(id, transcription);
 
   return c.json({ data: message });
@@ -1494,6 +1539,7 @@ messagesRoutes.patch('/:id/image-description', zValidator('json', z.object({ des
   const { description } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.updateImageDescription(id, description);
 
   return c.json({ data: message });
@@ -1507,6 +1553,7 @@ messagesRoutes.patch('/:id/video-description', zValidator('json', z.object({ des
   const { description } = c.req.valid('json');
   const services = c.get('services');
 
+  await checkMessageAccess(services, c.get('apiKey'), id);
   const message = await services.messages.updateVideoDescription(id, description);
 
   return c.json({ data: message });
@@ -1523,6 +1570,7 @@ messagesRoutes.patch(
     const { extraction } = c.req.valid('json');
     const services = c.get('services');
 
+    await checkMessageAccess(services, c.get('apiKey'), id);
     const message = await services.messages.updateDocumentExtraction(id, extraction);
 
     return c.json({ data: message });

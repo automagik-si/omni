@@ -53,11 +53,17 @@ const INDEX_PLAN = [
   ...allIndexStatements(),
   ...pairedAgentIndexStatements.map((statement) => ({ statement, volume: statement.volume })),
 ];
-const COLUMN_PLAN = [...addColumnStatements(), ...pairedAgentColumnStatements];
+const COLUMN_PLAN = [
+  ...addColumnStatements(),
+  ...pairedAgentColumnStatements,
+  'ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "thread_external_id" varchar(255);',
+  'ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "thread_root_message_id" uuid;',
+  'ALTER TABLE "omni_events" ADD COLUMN IF NOT EXISTS "causation_id" uuid;',
+];
 
 const HIGH_VOLUME_INDEXES = INDEX_PLAN.filter((s) => s.volume === 'high').map((s) => s.statement);
 
-const ALL_INDEX_NAMES = INDEX_PLAN.map((s) => s.statement.name);
+const ALL_INDEX_NAMES = onlineIndexStatements().map((s) => s.name);
 
 /** Answers the preflight's two catalog queries. */
 function preflightHandler(options: {
@@ -121,6 +127,39 @@ describe('applyOnlineTenantDdl', () => {
 });
 
 describe('boot-path preflight', () => {
+  test('blocks large tables when older migration indexes are missing and prepares them online', async () => {
+    const indexes = [
+      { name: 'messages_thread_external_idx', table: 'messages' },
+      { name: 'messages_thread_root_idx', table: 'messages' },
+      { name: 'omni_events_causation_idx', table: 'omni_events' },
+    ];
+    const { db } = stubDb(
+      preflightHandler({
+        usableIndexes: ALL_INDEX_NAMES.filter((name) => !indexes.some((index) => index.name === name)),
+        estimates: { messages: 2_000_000, omni_events: 2_000_000 },
+      }),
+    );
+    const preflight = await checkOnlineDdlPreflight(db);
+    for (const index of indexes) {
+      expect(preflight.blockers.find((blocker) => blocker.table === index.table)?.missingIndexes).toContain(index.name);
+      expect(onlineIndexStatements().find((statement) => statement.name === index.name)?.statement).toContain(
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS',
+      );
+    }
+    const online = stubDb();
+    await applyOnlineTenantDdl(online.db);
+    expect(online.executed).toContain(
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "messages_thread_external_idx" ON "messages" ("chat_id", "thread_external_id", "platform_timestamp");',
+    );
+    expect(online.executed).toContain(
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "messages_thread_root_idx" ON "messages" ("thread_root_message_id");',
+    );
+    expect(online.executed).toContain(
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS "omni_events_causation_idx" ON "omni_events" ("causation_id");',
+    );
+    for (const column of COLUMN_PLAN.slice(-3)) expect(online.executed).toContain(column);
+  });
+
   test('an already-migrated database is not blocked and costs one catalog query', async () => {
     const { db, executed } = stubDb(preflightHandler({ usableIndexes: ALL_INDEX_NAMES, estimates: {} }));
     const preflight = await checkOnlineDdlPreflight(db);

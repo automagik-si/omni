@@ -96,6 +96,34 @@ postgresDescribe('FollowUpLifecycleService (integration)', () => {
     await db.delete(chatFollowUpState).where(eq(chatFollowUpState.chatId, testChatId));
   });
 
+  test.each([-1000, 0])('keeps a newer reply armed when inbound delivery is delayed by %i ms', async (offset) => {
+    const outboundAt = new Date();
+    const inboundAt = new Date(outboundAt.getTime() + offset);
+    await service.armForOutbound({
+      chatId: testChatId,
+      instanceId: testInstanceId,
+      agentId: null,
+      lastAgentMessageAt: outboundAt,
+      config: config(),
+    });
+    publishedEvents.length = 0;
+
+    // Match the received hook after the independent sent hook has already armed.
+    await service.touchInboundTimestamp({ chatId: testChatId, instanceId: testInstanceId, at: inboundAt });
+    await service.disarm({
+      chatId: testChatId,
+      instanceId: testInstanceId,
+      reason: 'customer_replied',
+      lastInboundCustomerMessageAt: inboundAt,
+    });
+
+    const [row] = await db.select().from(chatFollowUpState).where(eq(chatFollowUpState.chatId, testChatId));
+    expect(row?.disarmReason).toBeNull();
+    expect(row?.nextFireAt?.getTime()).toBe(outboundAt.getTime() + 3 * MS_PER_MINUTE);
+    expect(row?.lastInboundCustomerMessageAt?.getTime()).toBe(inboundAt.getTime());
+    expect(publishedEvents.map((event) => event.type)).not.toContain('follow_up.disarmed');
+  });
+
   test('armForOutbound creates row with sequenceIndex=0 and emits follow_up.armed', async () => {
     const now = new Date();
     await service.armForOutbound({

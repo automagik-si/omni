@@ -251,6 +251,23 @@ async function resolveAccessDecisionColumns(
   }
 }
 
+/**
+ * A journal write the database refused for good: the row-level security check
+ * (SQLSTATE 42501 with a row-level security message) rejects an envelope whose
+ * tenant does not own its instance. Every retry would fail the same way, so the
+ * event is acked. Any other failure is rethrown so the lane retries it, including
+ * a 42501 for a missing table privilege, which a grant fixes.
+ */
+function isPermanentJournalRejection(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 3; depth++) {
+    if (typeof current !== 'object') return false;
+    const { code, message } = current as { code?: unknown; message?: unknown };
+    if (code === '42501' && typeof message === 'string' && message.includes('row-level security')) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** Shared consumer options for event persistence */
 const CONSUMER_OPTIONS = {
   queue: 'event-persistence',
@@ -349,6 +366,7 @@ export async function setupEventPersistence(eventBus: EventBus, db: Database): P
             externalId: payload.externalId,
             error: String(error),
           });
+          if (!isPermanentJournalRejection(error)) throw error;
         }
       },
       { ...CONSUMER_OPTIONS, durable: 'event-persistence-received' },
@@ -415,6 +433,7 @@ export async function setupEventPersistence(eventBus: EventBus, db: Database): P
             externalId: payload.externalId,
             error: String(error),
           });
+          if (!isPermanentJournalRejection(error)) throw error;
         }
       },
       { ...CONSUMER_OPTIONS, durable: 'event-persistence-sent' },

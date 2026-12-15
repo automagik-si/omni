@@ -1,6 +1,6 @@
 import { describe, expect, it, mock } from 'bun:test';
 import { DEFAULT_MEDIA_TIMEOUTS } from '@omni/media-processing';
-import { MEDIA_PROCESSOR_ACK_WAIT_MS, setupMediaProcessor } from '../media-processor';
+import { MEDIA_PROCESSOR_ACK_WAIT_MS, __test__, setupMediaProcessor } from '../media-processor';
 
 const ATTEMPTS_PER_CALL = 4;
 
@@ -36,5 +36,13 @@ describe('media-processor message.received consumer', () => {
     const { imageTimeoutMs } = DEFAULT_MEDIA_TIMEOUTS;
     const geminiThenExtendedThenOpenAiMs = ATTEMPTS_PER_CALL * (imageTimeoutMs + 2 * imageTimeoutMs + imageTimeoutMs);
     expect(MEDIA_PROCESSOR_ACK_WAIT_MS).toBeGreaterThan(geminiThenExtendedThenOpenAiMs);
+  });
+});
+
+describe('media-processor consumer ack wait vs. persisted-row wait', () => {
+  it('outlasts the wait for the persisted row of one delivery', () => {
+    // One delivery can wait up to PERSISTED_ROW_WAIT for its message row before any
+    // download or transcription starts, so its ack wait has to be longer than that.
+    expect(MEDIA_PROCESSOR_ACK_WAIT_MS).toBeGreaterThan(__test__.persistedRowWait.maxWaitMs);
   });
 });

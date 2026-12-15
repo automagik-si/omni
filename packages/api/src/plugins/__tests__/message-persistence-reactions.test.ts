@@ -68,7 +68,9 @@ describe('handleReactionState', () => {
 function storedState(channel: ChannelType) {
   const row = { id: 'msg-1', reactions: null, reactionCounts: null, latestEventId: null } as unknown as Message;
   const select = () => ({
-    from: () => ({ where: () => ({ limit: async () => [row] }) }),
+    from: () => ({
+      where: () => ({ limit: () => Object.assign(Promise.resolve([row]), { for: async () => [row] }) }),
+    }),
   });
   const update = () => ({
     set: (values: Partial<Message>) => ({
@@ -80,7 +82,11 @@ function storedState(channel: ChannelType) {
       }),
     }),
   });
-  const db = { select, update } as unknown as Database;
+  const db = {
+    select,
+    update,
+    transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
+  } as unknown as Database;
   const services = {
     db,
     chats: { findByExternalIdSmart: async () => ({ id: 'chat-1', channel }) },

@@ -20,7 +20,7 @@ const ACTION_MS = 500;
 function fakeMsg(event: OmniEvent, onAck: () => void): JsMsg {
   return {
     data: new TextEncoder().encode(JSON.stringify(event)),
-    info: { streamSequence: 1, redeliveryCount: 0 },
+    info: { streamSequence: 1, deliveryCount: 1, redeliveryCount: 1 },
     headers: undefined,
     ack: onAck,
     nak: () => {},
