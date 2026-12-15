@@ -12,11 +12,11 @@ A generic MCP client alone cannot complete this handoff. The mounted card shows 
 
 ## Standalone HTTP contract
 
-Run `bun packages/api/src/cloud/index.ts` with `OMNI_PUBLIC_URL` set to the exact registered HTTPS origin `https://omni.automagik.si` (no trailing slash). This is a separate Bun entry point. It imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
+Run `bun packages/api/src/cloud/index.ts` with only `OMNI_PUBLIC_URL` set, for example `https://cloud.example`. This separate preview entry point imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
 
 | Request | Standalone preview | With a compatible MCP app injected |
 | --- | --- | --- |
-| `GET /` with an explicit acceptable `text/html` | Indexable card with preview questions | Card with unverified client examples and discovery links |
+| `GET /` with an explicit acceptable `text/html` | Indexable card with prerequisites | Card with unverified client examples and discovery links |
 | Other `GET /` requests | JSON 404, with `Vary: Accept` on both representations | Same |
 | `GET /assets/…` | Local styles, script, lockups, fonts and notices | Same |
 | `GET /llms.txt` | Preview notes | Resource, scope and discovery links |
@@ -28,9 +28,12 @@ The bare-origin pilot is separate. This app never serves `/.well-known/oauth-pro
 
 ## Integration boundary
 
-`createCloudApp({ publicUrl, mcp? })` in `packages/api/src/cloud/app.ts` mounts the supplied Hono app at `/mcp`. Its root must handle `POST /`. Omit it to return to preview. Only inject it after the handler and ID registration are ready. The factory checks route presence, without contacting ID or proving readiness.
+Keep the approved host pair in deployment settings. Pass `OMNI_PUBLIC_URL` as `publicUrl` and, when enabling MCP, `OMNI_CLOUD_ISSUER` as `issuer`. The public URL must be an exact canonical HTTPS origin. The issuer must be an exact canonical HTTPS origin followed by `/api/auth`, for example `https://id.example/api/auth`. Both settings reject credentials, extra paths, trailing slashes, queries, fragments and spellings that require normalization, including an explicit `:443`.
 
-- Use `https://omni.automagik.si/mcp` as the exact OAuth resource and sole scalar audience. The issuer is `https://id.automagik.si/api/auth`.
+Once the handler and ID registration are ready, call `createCloudApp({ publicUrl, issuer, mcp: createMcpApp })`. The factory receives the same validated `CloudIdentity` (`publicUrl` and `issuer`) as discovery. It must return a Hono app with a root `POST /` handler, which Cloud mounts at `/mcp`. Cloud checks route presence without contacting ID. Omit the factory for preview.
+
+- Use `publicUrl + '/mcp'` as the exact OAuth resource and sole scalar audience, for example `https://cloud.example/mcp`.
+- Use `issuer + '/jwks'` for the key set and `new URL(issuer).origin + '/sign_in_method'` for the sign-in method.
 - Request only the necessary subset of `omni:attachments:read` for status and `omni:attachments:write` for starting, joining or cancelling a request.
 - ID handles S256 PKCE, consent and Client ID Metadata Documents. The injected handler owns token validation and the Bearer challenge pointing to the path-specific metadata.
 - The handler owns MCP 2026-07-28 and legacy 2025 protocol negotiation. The preview implements neither and advertises no tested client.
