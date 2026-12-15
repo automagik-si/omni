@@ -28,7 +28,7 @@ export async function bearer(changes = {}, headers = {}, key = privateKey) {
 }
 
 export const version = '2026-07-28';
-export const meta = {
+const meta = {
   'io.modelcontextprotocol/protocolVersion': version,
   'io.modelcontextprotocol/clientCapabilities': {},
 };
