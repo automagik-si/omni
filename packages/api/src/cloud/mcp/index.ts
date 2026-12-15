@@ -1,7 +1,9 @@
 import { type Context, Hono } from 'hono';
 import type { FetchImplementation } from 'jose';
 import { z } from 'zod/v4';
-import { type Principal, boundedJson, challenge, origin, verifier } from './auth';
+import type { CloudIdentity } from '../app';
+import { paths } from '../discovery';
+import { type Principal, boundedJson, verifier } from './auth';
 import { type Rpc, complete, discovery, failure, invalid, protocol, rpc } from './protocol';
 import { type Transition, catalog, rendezvous, requiredScope, toolName } from './rendezvous';
 
@@ -9,7 +11,7 @@ const call = z.strictObject({ name: toolName, arguments: z.unknown(), _meta: z.o
 const list = z.strictObject({ _meta: z.object({}).optional() });
 const cancelled = z.object({ requestId: z.union([z.int(), z.string()]) });
 
-function unauthorized() {
+function unauthorized(challenge: string) {
   return new Response(null, { status: 401, headers: { 'WWW-Authenticate': challenge } });
 }
 
@@ -34,7 +36,7 @@ async function parse(req: Request) {
   }
 }
 
-function dispatch(msg: Rpc, modern: boolean, caller: Principal, run: ReturnType<typeof rendezvous>) {
+function dispatch(msg: Rpc, modern: boolean, caller: Principal, run: ReturnType<typeof rendezvous>, challenge: string) {
   const { id, method, params } = msg;
   if (id === undefined) {
     if (method === 'notifications/cancelled' && cancelled.safeParse(params).success)
@@ -69,24 +71,29 @@ interface Options {
   onTransition?: (event: Transition) => void;
 }
 
-// Mounted with app.route('/mcp', createMcpApp()). No listener or ordinary API imports.
-export function createMcpApp({ now = Date.now, requestKeys, onTransition = () => {} }: Options = {}) {
+// Cloud validates this identity once for both discovery and the mounted handler.
+export function createMcpApp(
+  { publicUrl, issuer }: CloudIdentity,
+  { now = Date.now, requestKeys, onTransition = () => {} }: Options = {},
+) {
   const app = new Hono();
-  const authorize = verifier(now, requestKeys);
+  const resource = `${publicUrl}/mcp`;
+  const challenge = `Bearer resource_metadata="${publicUrl + paths.protectedResource}"`;
+  const authorize = verifier(issuer, resource, now, requestKeys);
   const transport = protocol(now);
-  const run = rendezvous(now, onTransition);
+  const run = rendezvous(resource, now, onTransition);
   async function handle(req: Request) {
     const supplied = req.headers.get('origin');
-    if (supplied !== null && supplied !== origin) return new Response(null, { status: 403 });
+    if (supplied !== null && supplied !== publicUrl) return new Response(null, { status: 403 });
     const caller = await authorize(req.headers.get('authorization'));
-    if (!caller) return unauthorized();
+    if (!caller) return unauthorized(challenge);
     if (req.method !== 'POST') return transport.other(req.method, req.headers, caller);
     const msg = await parse(req);
     if (msg instanceof Response) return msg;
-    if (caller.expires <= now()) return unauthorized();
+    if (caller.expires <= now()) return unauthorized(challenge);
     const modern = transport.validate(req.headers, msg, caller);
     if (modern instanceof Response) return modern;
-    return dispatch(msg, modern, caller, run);
+    return dispatch(msg, modern, caller, run, challenge);
   }
   async function endpoint(c: Context) {
     const response = await handle(c.req.raw).catch(() => new Response(null, { status: 500 }));

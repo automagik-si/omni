@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { createCloudAppFromEnv } from '../startup';
 
-const origin = 'https://omni.automagik.si';
+const origin = 'https://cloud.example';
+const issuer = 'https://id.example/api/auth';
 const metadata = '/.well-known/oauth-protected-resource/mcp';
 const card = '/.well-known/mcp.json';
 
@@ -14,27 +15,33 @@ test('unset and false keep Cloud in preview without MCP or discovery', async () 
   }
 });
 
-test('Cloud rejects invalid flags and requires the exact registered origin', async () => {
+test('Cloud rejects invalid flags and requires canonical settings when enabled', async () => {
   for (const flag of ['', '1', 'TRUE', 'true ', 'yes']) {
     await expect(createCloudAppFromEnv({ OMNI_PUBLIC_URL: origin, OMNI_CLOUD_MCP_ENABLED: flag })).rejects.toThrow(
       'OMNI_CLOUD_MCP_ENABLED',
     );
   }
-  for (const url of [undefined, `${origin}/`, 'https://other.invalid']) {
-    await expect(createCloudAppFromEnv({ OMNI_PUBLIC_URL: url, OMNI_CLOUD_MCP_ENABLED: 'true' })).rejects.toThrow(
-      'OMNI_PUBLIC_URL',
-    );
+  const enabled = { OMNI_PUBLIC_URL: origin, OMNI_CLOUD_ISSUER: issuer, OMNI_CLOUD_MCP_ENABLED: 'true' };
+  for (const url of [undefined, `${origin}/`, 'https://CLOUD.example', 'https://cloud.example:443']) {
+    await expect(createCloudAppFromEnv({ ...enabled, OMNI_PUBLIC_URL: url })).rejects.toThrow('OMNI_PUBLIC_URL');
+  }
+  for (const url of [undefined, '', `${issuer}/`, 'https://id.example', 'https://ID.example/api/auth']) {
+    await expect(createCloudAppFromEnv({ ...enabled, OMNI_CLOUD_ISSUER: url })).rejects.toThrow('OMNI_CLOUD_ISSUER');
   }
 });
 
 test('true mounts the real MCP challenge and matching discovery without ordinary API routes', async () => {
-  const app = await createCloudAppFromEnv({ OMNI_PUBLIC_URL: origin, OMNI_CLOUD_MCP_ENABLED: 'true' });
+  const app = await createCloudAppFromEnv({
+    OMNI_PUBLIC_URL: origin,
+    OMNI_CLOUD_ISSUER: issuer,
+    OMNI_CLOUD_MCP_ENABLED: 'true',
+  });
   const response = await app.request('/mcp', { method: 'POST', headers: { origin } });
   expect(response.status).toBe(401);
   expect(response.headers.get('www-authenticate')).toBe(`Bearer resource_metadata="${origin + metadata}"`);
   expect(await (await app.request(metadata)).json()).toMatchObject({
     resource: `${origin}/mcp`,
-    authorization_servers: ['https://id.automagik.si/api/auth'],
+    authorization_servers: [issuer],
   });
   expect(await (await app.request(card)).json()).toMatchObject({
     url: `${origin}/mcp`,

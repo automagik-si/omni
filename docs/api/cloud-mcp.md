@@ -2,34 +2,40 @@
 
 Refs #1959. This is a standalone Hono sub-app for a single Cloud process.
 The [Cloud entry point](cloud.md#enable-or-revert-mcp) defaults to preview.
-Only `OMNI_CLOUD_MCP_ENABLED=true` mounts `createMcpApp()` at `/mcp` and
-publishes discovery. The factory starts no listener. Client compatibility
+Only `OMNI_CLOUD_MCP_ENABLED=true` mounts MCP at `/mcp` and publishes discovery.
+Cloud validates `OMNI_PUBLIC_URL` and `OMNI_CLOUD_ISSUER` together and supplies
+the same identity to discovery and `createMcpApp(identity)`.
+The factory starts no listener. Client compatibility
 remains unverified.
 
 ## Authorization
 
-The exact resource is `https://omni.automagik.si/mcp`. The separate bare-origin
+These examples use `https://cloud.example` and `https://id.example/api/auth`.
+Use the approved pair from deployment settings. Append `/mcp` to the public
+origin for both the scalar audience and the resource in every signed proof.
+The example resource is `https://cloud.example/mcp`. The separate bare-origin
 pilot keeps its own policy. ID owns authorization code flow, S256 PKCE, consent,
 passkeys, client registration and CIMD. Cloud never dereferences client IDs.
 
 Each request needs an EdDSA `at+jwt` bearer with a key ID. Verification uses
-only `https://id.automagik.si/api/auth/jwks` (Ed25519, no redirects, four-second
-timeout, 64 KiB limit, 60-second cache). The issuer is
-`https://id.automagik.si/api/auth`. Require the exact scalar resource audience,
+only the configured issuer plus `/jwks`, here `https://id.example/api/auth/jwks`
+(Ed25519, no redirects, four-second timeout, 64 KiB limit, 60-second cache).
+Require the exact configured issuer, the exact scalar resource audience,
 a subject, a client ID, matching `azp` if supplied, current integer timestamps
-with `exp - iat = 300`, `amr = ["webauthn"]` and the signed
-`https://id.automagik.si/sign_in_method` claim equal to `passkey`.
+with `exp - iat = 300` and `amr = ["webauthn"]`. The signed claim named by the
+issuer **origin** plus `/sign_in_method` must equal `passkey`. Here the claim
+name is `https://id.example/sign_in_method`.
 The scope string must contain one or both attachment scopes exactly once.
 Additional scopes including `openid` and `offline_access` invalidate the token.
 
 Missing or invalid credentials return 401 with this challenge.
 
 ```http
-WWW-Authenticate: Bearer resource_metadata="https://omni.automagik.si/.well-known/oauth-protected-resource/mcp"
+WWW-Authenticate: Bearer resource_metadata="https://cloud.example/.well-known/oauth-protected-resource/mcp"
 ```
 
 A missing operation scope returns 403 with `insufficient_scope`. A supplied
-Origin must exactly equal `https://omni.automagik.si` or the server returns
+Origin must exactly equal the configured public origin (`https://cloud.example` here) or the server returns
 403. Native clients may omit Origin. No identity comes from Host or forwarded headers.
 
 ## Transport

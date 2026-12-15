@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { generateKeyPair, importJWK, jwtVerify } from 'jose';
-import { origin, read, resource, write } from '../auth';
-import { bearer, epoch, fixture, headers, jwk, message, methodClaim, version } from './fixtures';
+import { read, write } from '../auth';
+import { bearer, epoch, fixture, headers, jwk, message, methodClaim, origin, resource, version } from './fixtures';
 
 const auth = await bearer();
 const discover = 'server/discover';
@@ -13,7 +13,7 @@ test('path-only challenge, strict supplied Origin on every verb and no standalon
     const response = await send(undefined, {}, method);
     expect(response.status).toBe(401);
     expect(response.headers.get('WWW-Authenticate')).toBe(
-      'Bearer resource_metadata="https://omni.automagik.si/.well-known/oauth-protected-resource/mcp"',
+      'Bearer resource_metadata="https://cloud.example/.well-known/oauth-protected-resource/mcp"',
     );
     for (const value of ['', 'null', `${origin}/`, `${origin}:443`, `${origin}.invalid`, `${origin}, ${origin}`]) {
       expect((await send(undefined, { origin: value, authorization: auth }, method)).status).toBe(403);
@@ -72,7 +72,7 @@ test('synthetic ID boundary rejects the bare pilot in both directions and reject
   ).rejects.toThrow('aud');
   expect(cloud.outbound).toHaveLength(1);
   expect(JSON.parse(cloud.outbound[0] ?? '')).toEqual([
-    'https://id.automagik.si/api/auth/jwks',
+    'https://id.example/api/auth/jwks',
     'GET',
     'manual',
     expect.any(Object),

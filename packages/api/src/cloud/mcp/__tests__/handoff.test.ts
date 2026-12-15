@@ -1,8 +1,7 @@
 import { expect, spyOn, test } from 'bun:test';
 import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { z } from 'zod/v4';
-import { resource } from '../auth';
-import { bearer, epoch, fixture } from './fixtures';
+import { bearer, epoch, fixture, issuer, methodClaim, origin, resource } from './fixtures';
 
 function peer() {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
@@ -21,9 +20,9 @@ const remote = await bearer({ client_id: 'workspace' });
 const owner = peer();
 const workspace = peer();
 
-function transcript(name: string, binding: string, control: object) {
+function transcript(name: string, binding: string, control: object, audience = resource) {
   const ordered = Object.fromEntries(Object.entries(control).sort(([a], [b]) => (a < b ? -1 : 1)));
-  return Buffer.from(JSON.stringify([resource, name, binding, ordered]));
+  return Buffer.from(JSON.stringify([audience, name, binding, ordered]));
 }
 
 const result = z.object({
@@ -46,13 +45,12 @@ const receipt = z.object({
 });
 type Receipt = z.infer<typeof receipt>;
 
-function setup() {
-  const cloud = fixture();
+function setup(cloud = fixture(), audience = resource) {
   const invite = { invitation: crypto.randomUUID(), expiresAt: epoch * 1000 + 120000 };
-  function signed(name: string, who: Peer, token: string, fields = {}) {
+  function signed(name: string, who: Peer, token: string, fields = {}, target = audience) {
     const control = { ...invite, nonce: crypto.randomUUID(), peer: who.key, ...fields };
     const binding = createHash('sha256').update(token.slice(7)).digest('hex');
-    return { control, proof: who.prove(transcript(name, binding, control)) };
+    return { control, proof: who.prove(transcript(name, binding, control, target)) };
   }
   async function send(name: string, token: string, args: unknown) {
     const response = await cloud.tool(token, name, args);
@@ -67,16 +65,59 @@ function setup() {
   function call(name: string, who: Peer, token: string, fields = {}) {
     return send(name, token, signed(name, who, token, fields));
   }
-  async function begin() {
-    expect(await call('start', owner, local, { action: 'open' })).toMatchObject({ state: 'pending' });
-    const joined = await call('join', workspace, remote, { owner: owner.key });
+  async function begin(ownerToken = local, workspaceToken = remote) {
+    expect(await call('start', owner, ownerToken, { action: 'open' })).toMatchObject({ state: 'pending' });
+    const joined = await call('join', workspace, workspaceToken, { owner: owner.key });
     const { requestId } = z.strictObject({ requestId: z.uuid() }).parse(joined);
-    const pending = await call('status', owner, local);
+    const pending = await call('status', owner, ownerToken);
     expect(pending).toEqual({ state: 'requested', workspace: workspace.key, requestId });
     return { action: 'approve', requestId, workspace: workspace.key, ip: '192.0.2.1', port: 443 };
   }
   return { cloud, invite, call, send, signed, begin };
 }
+
+test('a second Cloud identity binds discovery, Origin, verification and signed handoff to the same resource', async () => {
+  const publicUrl = 'https://second.cloud.example:8443';
+  const iss = 'https://second.id.example:9443/api/auth';
+  const aud = `${publicUrl}/mcp`;
+  const claim = 'https://second.id.example:9443/sign_in_method';
+  const claims = { iss, aud, [methodClaim]: undefined, [claim]: 'passkey' };
+  const ownerToken = await bearer(claims);
+  const workspaceToken = await bearer({ ...claims, client_id: 'workspace' });
+  const cloud = fixture(undefined, { publicUrl, issuer: iss });
+  const path = '/.well-known/oauth-protected-resource/mcp';
+  const challenge = `Bearer resource_metadata="${publicUrl + path}"`;
+  const response = await cloud.send(undefined, { host: 'cloud.example', 'x-forwarded-host': 'cloud.example' });
+  expect(response.status).toBe(401);
+  expect(response.headers.get('WWW-Authenticate')).toBe(challenge);
+  expect(await (await cloud.send(undefined, {}, 'GET', path)).json()).toMatchObject({
+    resource: aud,
+    authorization_servers: [iss],
+  });
+  expect(await (await cloud.send(undefined, {}, 'GET', '/.well-known/mcp.json')).json()).toMatchObject({
+    url: aud,
+    authentication: { resource_metadata: publicUrl + path },
+  });
+  expect((await cloud.modern(ownerToken, 'ping', {}, { origin })).status).toBe(403);
+  expect((await cloud.modern(ownerToken, 'ping', {}, { origin: publicUrl })).status).toBe(200);
+  expect(JSON.parse(cloud.outbound[0] ?? '')).toEqual([`${iss}/jwks`, 'GET', 'manual', expect.any(Object)]);
+  const denied = await cloud.tool(await bearer({ ...claims, scope: 'omni:attachments:read' }), 'start', {});
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get('WWW-Authenticate')).toBe(
+    `${challenge}, error="insufficient_scope", scope="omni:attachments:write"`,
+  );
+  for (const change of [{ iss: issuer }, { aud: resource }, { [claim]: undefined, [methodClaim]: 'passkey' }]) {
+    expect((await cloud.modern(await bearer({ ...claims, ...change }), 'ping')).status).toBe(401);
+  }
+  const { begin, call, send, signed } = setup(cloud, aud);
+  const approval = await begin(ownerToken, workspaceToken);
+  expect(await send('start', ownerToken, signed('start', owner, ownerToken, approval, resource))).toBeNull();
+  expect(await call('start', owner, ownerToken, approval)).toEqual({ state: 'approved' });
+  const packet = receipt.parse((await call('status', workspace, workspaceToken))?.receipt);
+  expect(packet.binding).toBe(createHash('sha256').update(ownerToken.slice(7)).digest('hex'));
+  expect(owner.check(transcript('start', packet.binding, packet.control, aud), packet.proof)).toBeTrue();
+  expect(owner.check(transcript('start', packet.binding, packet.control, resource), packet.proof)).toBeFalse();
+});
 
 test('only a local approval can publish signed coordinates, one collection, then direct traffic without Cloud', async () => {
   const { cloud, invite, call, begin } = setup();

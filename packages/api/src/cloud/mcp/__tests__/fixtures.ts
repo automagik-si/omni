@@ -1,11 +1,14 @@
-import { Hono } from 'hono';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { createMcpApp } from '..';
-import { issuer, read, resource, write } from '../auth';
+import { type CloudIdentity, createCloudApp } from '../../app';
+import { read, write } from '../auth';
 
+export const origin = 'https://cloud.example';
+export const resource = `${origin}/mcp`;
+export const issuer = 'https://id.example/api/auth';
 export const epoch = 1800000000;
 const kid = crypto.randomUUID();
-export const methodClaim = 'https://id.automagik.si/sign_in_method';
+export const methodClaim = 'https://id.example/sign_in_method';
 const { privateKey, publicKey } = await generateKeyPair('EdDSA');
 export const jwk = { ...(await exportJWK(publicKey)), kid };
 export async function bearer(changes = {}, headers = {}, key = privateKey) {
@@ -45,23 +48,27 @@ export function headers(method: string, authorization: string) {
   };
 }
 
-export function fixture(keys = () => Response.json({ keys: [jwk] })) {
+export function fixture(
+  keys = () => Response.json({ keys: [jwk] }),
+  identity: CloudIdentity = { publicUrl: origin, issuer },
+) {
   const events: string[] = [];
   const traffic: string[] = [];
   const outbound: string[] = [];
   let time = epoch * 1000;
   const create = () =>
-    new Hono().route(
-      '/mcp',
-      createMcpApp({
-        now: () => time,
-        onTransition: (event) => events.push(event),
-        requestKeys: async (url, init) => {
-          outbound.push(JSON.stringify([url, init.method, init.redirect, Object.fromEntries(init.headers)]));
-          return keys();
-        },
-      }),
-    );
+    createCloudApp({
+      ...identity,
+      mcp: (validated) =>
+        createMcpApp(validated, {
+          now: () => time,
+          onTransition: (event) => events.push(event),
+          requestKeys: async (url, init) => {
+            outbound.push(JSON.stringify([url, init.method, init.redirect, Object.fromEntries(init.headers)]));
+            return keys();
+          },
+        }),
+    });
   let app: ReturnType<typeof create> | undefined = create();
   async function send(body: unknown, headers: Record<string, string>, method = 'POST', path = '/mcp') {
     if (!app) throw new Error('Cloud removed');

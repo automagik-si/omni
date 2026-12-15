@@ -1,6 +1,6 @@
 import { createPublicKey, verify } from 'node:crypto';
 import { z } from 'zod/v4';
-import { type Principal, read, resource, write } from './auth';
+import { type Principal, read, write } from './auth';
 
 const key = z.string().regex(/^[0-9a-f]{128}$/);
 const ref = z.uuidv4().lowercase();
@@ -57,7 +57,7 @@ export type Transition = 'opened' | 'joined' | 'approved' | 'consumed' | 'cancel
 type Control = z.infer<typeof poll>['control'];
 
 // Flat, ASCII-only controls. No caller-defined objects or serialization order.
-function authentic(name: Tool, control: Control, proof: string, binding: string) {
+function authentic(resource: string, name: Tool, control: Control, proof: string, binding: string) {
   try {
     const point = Buffer.from(control.peer, 'hex');
     const publicKey = createPublicKey({
@@ -84,7 +84,7 @@ function matches(peer: Peer | undefined, caller: Principal, key: string) {
 export const ttl = 300_000;
 
 // All ownership checks and transitions are synchronous, including one-shot collection.
-export function rendezvous(now: () => number, emit: (event: Transition) => void) {
+export function rendezvous(resource: string, now: () => number, emit: (event: Transition) => void) {
   const active = new Map<string, Pair>();
   // After removal retain only the invitation ID and deadline to reject re-opening.
   const used = new Map<string, number>();
@@ -164,7 +164,7 @@ export function rendezvous(now: () => number, emit: (event: Transition) => void)
   function transition(name: Tool, { control: c, proof }: Command, caller: Principal) {
     expire();
     const remaining = c.expiresAt - now();
-    if (remaining <= 0 || remaining > ttl || !authentic(name, c, proof, caller.binding)) return null;
+    if (remaining <= 0 || remaining > ttl || !authentic(resource, name, c, proof, caller.binding)) return null;
     if (caller.expires <= now() || c.expiresAt <= now()) return null;
     if ('action' in c && c.action === 'open') return begin(caller, c);
     const pair = active.get(c.invitation);

@@ -2,29 +2,28 @@ import { createHash } from 'node:crypto';
 import { type FetchImplementation, createRemoteJWKSet, customFetch, decodeProtectedHeader, jwtVerify } from 'jose';
 import { z } from 'zod/v4';
 
-export const origin = 'https://omni.automagik.si';
-export const resource = `${origin}/mcp`;
-export const issuer = 'https://id.automagik.si/api/auth';
-export const challenge = `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`;
 export const read = 'omni:attachments:read';
 export const write = 'omni:attachments:write';
 
 const identifier = z.string().regex(/^[!-~]{1,2048}$/);
 const header = z.strictObject({ alg: z.literal('EdDSA'), typ: z.literal('at+jwt'), kid: identifier.max(128) });
-const claims = z
-  .object({
-    iss: z.literal(issuer),
-    aud: z.literal(resource),
-    sub: identifier,
-    client_id: identifier,
-    azp: identifier.optional(),
-    amr: z.tuple([z.literal('webauthn')]),
-    'https://id.automagik.si/sign_in_method': z.literal('passkey'),
-    iat: z.int().nonnegative(),
-    exp: z.int().positive(),
-    scope: z.enum([read, write, `${read} ${write}`, `${write} ${read}`]),
-  })
-  .refine((p) => p.exp - p.iat === 300 && (p.azp === undefined || p.azp === p.client_id));
+function tokenClaims(issuer: string, resource: string) {
+  const methodClaim = `${new URL(issuer).origin}/sign_in_method` as const;
+  return z
+    .object({
+      iss: z.literal(issuer),
+      aud: z.literal(resource),
+      sub: identifier,
+      client_id: identifier,
+      azp: identifier.optional(),
+      amr: z.tuple([z.literal('webauthn')]),
+      [methodClaim]: z.literal('passkey'),
+      iat: z.int().nonnegative(),
+      exp: z.int().positive(),
+      scope: z.enum([read, write, `${read} ${write}`, `${write} ${read}`]),
+    })
+    .refine((p) => p.exp - p.iat === 300 && (p.azp === undefined || p.azp === p.client_id));
+}
 
 export type Principal = { subject: string; client: string; binding: string; expires: number; scopes: string[] };
 
@@ -66,7 +65,8 @@ const signingKey = z.object({
   d: z.never().optional(),
 });
 
-export function verifier(now: () => number, request: FetchImplementation = fetch) {
+export function verifier(issuer: string, resource: string, now: () => number, request: FetchImplementation = fetch) {
+  const claims = tokenClaims(issuer, resource);
   const jwks = createRemoteJWKSet(new URL(`${issuer}/jwks`), {
     cacheMaxAge: 60000,
     timeoutDuration: 4000,

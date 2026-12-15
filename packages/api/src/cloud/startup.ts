@@ -11,5 +11,5 @@ export async function createCloudAppFromEnv(env: Record<string, string | undefin
   if (enabled.data === 'false') return createCloudApp({ publicUrl });
 
   const { createMcpApp } = await import('./mcp');
-  return createCloudApp({ publicUrl, mcp: createMcpApp() });
+  return createCloudApp({ publicUrl, issuer: env.OMNI_CLOUD_ISSUER, mcp: createMcpApp });
 }

@@ -12,13 +12,13 @@ A generic MCP client alone cannot complete this handoff. The mounted card shows 
 
 ## Standalone HTTP contract
 
-Run `bun packages/api/src/cloud/index.ts` with `OMNI_PUBLIC_URL` set to the exact registered HTTPS origin `https://omni.automagik.si` (no trailing slash). This is a separate Bun entry point. It imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
+Run `bun packages/api/src/cloud/index.ts` with `OMNI_PUBLIC_URL` set to the exact canonical HTTPS origin, such as `https://cloud.example`. Omit credentials, path, trailing slash, query and fragment. This is a separate Bun entry point. It imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
 
 ### Enable or revert MCP
 
 Leave `OMNI_CLOUD_MCP_ENABLED` unset or set it to `false` for preview. Only the exact string `true` enables MCP. Any other value, including an empty string, stops startup.
 
-Once ID registration is ready, set `OMNI_CLOUD_MCP_ENABLED=true` and restart the standalone Cloud process. Keep `OMNI_PUBLIC_URL` unchanged. The [MCP handler](cloud-mcp.md) and both discovery documents become available together. An unauthenticated `POST /mcp` should return 401 with a Bearer challenge pointing to the path-specific metadata.
+Once ID registration is ready, set `OMNI_CLOUD_ISSUER` to the canonical HTTPS issuer origin followed by exactly `/api/auth`, set `OMNI_CLOUD_MCP_ENABLED=true` and restart the standalone Cloud process. Keep the approved public URL and issuer together in deployment settings outside the repository. Startup rejects missing or noncanonical values. The [MCP handler](cloud-mcp.md) and both discovery documents become available together. An unauthenticated `POST /mcp` should return 401 with a Bearer challenge pointing to the path-specific metadata.
 
 To revert, unset the flag or set it to `false` and restart Cloud. The endpoint and both discovery documents return 404 again. Restarting discards pending invitations and legacy sessions. Revoke established connections at the peers.
 
@@ -36,9 +36,9 @@ The bare-origin pilot is separate. This app never serves `/.well-known/oauth-pro
 
 ## Integration boundary
 
-The standalone entry point loads `createMcpApp()` only when enabled. `createCloudApp({ publicUrl, mcp? })` in `packages/api/src/cloud/app.ts` checks for a root `POST /` handler before mounting it at `/mcp`. Startup does not contact ID or verify registration.
+The standalone entry point loads the MCP factory only when enabled. `createCloudApp({ publicUrl, issuer, mcp: createMcpApp })` in `packages/api/src/cloud/app.ts` passes the same validated identity to discovery and the factory. It checks for a root `POST /` handler before mounting it at `/mcp`. Preview requires only `publicUrl`. Startup does not contact ID or verify registration.
 
-- Use `https://omni.automagik.si/mcp` as the exact OAuth resource and sole scalar audience. The issuer is `https://id.automagik.si/api/auth`.
+- Append `/mcp` to the public origin for the exact OAuth resource and sole scalar audience. For example, `https://cloud.example/mcp` pairs with the example issuer `https://id.example/api/auth`.
 - Request only the necessary subset of `omni:attachments:read` for status and `omni:attachments:write` for starting, joining or cancelling a request.
 - ID handles S256 PKCE, consent and Client ID Metadata Documents. The injected handler owns token validation and the Bearer challenge pointing to the path-specific metadata.
 - The handler owns MCP 2026-07-28 and legacy 2025 protocol negotiation. The preview implements neither and advertises no tested client.
