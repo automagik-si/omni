@@ -208,8 +208,12 @@ test('an Omni without login, an unclaimed one, and a bad address say so', async 
   const off = await rt.omniLinkEndpoint('omni-pair-start', { url: 'omni.example.com' })
   assert.deepEqual({ status: off.status, reason: off.reason, url: off.url, origin: off.origin }, { status: 'unavailable', reason: 'off', url: 'https://omni.example.com', origin: 'omni.example.com' })
   assert.equal(off.message, 'Pairing is off on omni.example.com. Its owner can turn it on, or you can paste an API key.')
-  fakeOmni({ claimed: false })
-  await assert.rejects(rt.omniLinkEndpoint('omni-pair-start', { url: 'omni.example.com' }), /has no owner yet/)
+  // No owner yet: the page hears why (to claim it first), and no code is asked for.
+  const omni = fakeOmni({ claimed: false })
+  const unclaimed = await rt.omniLinkEndpoint('omni-pair-start', { url: 'omni.example.com' })
+  assert.deepEqual({ status: unclaimed.status, reason: unclaimed.reason, url: unclaimed.url, origin: unclaimed.origin, pairing: unclaimed.pairing }, { status: 'unavailable', reason: 'unclaimed', url: 'https://omni.example.com', origin: 'omni.example.com', pairing: undefined })
+  assert.match(unclaimed.message, /has no owner yet\. Run "omni claim"/)
+  assert.equal(omni.asked.some(ask => ask.path === '/api/auth/device/code'), false)
 })
 
 test('an Omni from before device sign-in (its login status is behind a key) answers with its version, not an error', async (t) => {
