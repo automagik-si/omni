@@ -83,6 +83,7 @@ import { createWhereCommand } from './commands/where.js';
 import { type CommandCategory, loadConfig, loadServers, setRuntimeFormat, setRuntimeServer } from './config.js';
 import { type CommandInfo, formatCommandGroups, formatExamples } from './help.js';
 import { areColorsEnabled, disableColors, error as exitWithError, flushStdout } from './output.js';
+import { refuseOnNativeWindows } from './platform-guard.js';
 
 // Handle --json flag early (before Commander) so it works anywhere in argv
 if (process.argv.includes('--json')) {
@@ -589,6 +590,8 @@ const showAll = hasAllFlag();
 
 for (const def of COMMANDS) {
   const cmd = def.create();
+  // install and start launch the local server, which has no native Windows build (#1846).
+  if (cmd.name() === 'install' || cmd.name() === 'start') refuseOnNativeWindows(cmd);
 
   // Hide ALL commands from default help - we show our own grouped list
   // Unless --all is specified, then show the standard Commander list
