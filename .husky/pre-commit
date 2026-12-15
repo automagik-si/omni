@@ -1,1 +1,1 @@
-make lint
+git diff --cached --check

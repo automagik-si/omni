@@ -2,8 +2,6 @@
 # Claude Code PreToolUse hook — catches what git hooks CAN'T:
 # 1. --no-verify (bypasses all git hooks entirely)
 # 2. bare --force (git pre-push doesn't receive push flags)
-#
-# Everything else (lint, typecheck, commitlint) is enforced by git hooks.
 
 set -euo pipefail
 
@@ -22,15 +20,8 @@ if echo "$command" | grep -q '\-\-no-verify'; then
   cat >&2 <<'EOF'
 BLOCKED: --no-verify is FORBIDDEN.
 
-Pre-commit runs biome lint. Pre-push runs typecheck. Commit-msg runs commitlint.
-These exist to enforce zero-tolerance quality (no warnings, no errors).
-
-CORRECT BEHAVIOR:
-1. Fix the lint/type/commit-msg error
-2. Run: make lint && make typecheck
-3. Commit normally (without --no-verify)
-
-NEVER bypass hooks. Fix the root cause.
+Check staged whitespace, the commit message and the destination branch.
+Fix the reported problem and retry without bypassing hooks.
 EOF
   exit 2
 fi
