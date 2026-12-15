@@ -1,1 +1,6 @@
-bunx commitlint --edit "$1"
+if [ ! -x node_modules/.bin/commitlint ]; then
+  echo "Local commitlint is missing. Run bun install." >&2
+  exit 1
+fi
+
+commitlint --edit "$1"
