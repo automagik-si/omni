@@ -21,7 +21,7 @@ Use Bun and TypeScript. Read nearby patterns and `.claude/CLAUDE.md` before edit
 - Use the shared gate wrapper where available. Orchestrators export `OMNI_GATE_WRAPPER` or name it in each brief.
   Never bypass hooks or required CI gates.
 
-## Ownership
+## Working across residences
 
 Coordinate only on GitHub. Issue creation, assignments and PR comments for coordination on `automagik-si/omni` are approved.
 
