@@ -23,7 +23,7 @@ Use Bun and TypeScript. Read nearby patterns and `.claude/CLAUDE.md` before edit
 
 ## Ownership
 
-Coordinate only on GitHub. Issue creation, assignments and PR comments for coordination on `automagik-dev/omni` are approved.
+Coordinate only on GitHub. Issue creation, assignments and PR comments for coordination on `automagik-si/omni` are approved.
 
 1. Orchestrators check open PRs and assigned issues each cycle. Before branching, self-assign an issue
    (open one if needed). If already claimed, ask on the issue and wait.
