@@ -1,6 +1,6 @@
 # Connect an Omni to a workspace or agent
 
-**Preview.** The standalone page explains the proposed connection. It cannot pair an Omni, sign you in or install a connector. The client tabs let you copy a question to check your client's capabilities.
+**Preview.** The standalone page explains the proposed connection. It cannot pair an Omni, sign you in or install a connector. The preview lists what you would need before pairing.
 
 ## How a connection would work
 
@@ -8,7 +8,7 @@
 2. Your workspace or agent would request access. Check the requesting workspace and approve it on that Omni. Signing in with Automagik ID alone would not grant access.
 3. The workspace would connect directly to the chosen Omni. If the peers cannot reach each other, setup stops. Disconnect at the Omni to revoke access.
 
-A generic MCP client alone cannot complete this handoff. Client configuration, sign-in, local approval and a direct connection each need separate verification. Never paste tokens into a prompt.
+A generic MCP client alone cannot complete this handoff. The mounted card shows examples for Claude Code, Codex, Cursor and Alex. The [Alex command](https://github.com/automagik-si/alex/blob/1f1279f81b013bf5d367052ecacc1e6e216b1bea/plugins/mcp/src/main.rs#L70) illustrates transport only. Its OAuth support is unverified. Client configuration, sign-in, local approval and a direct connection each need separate verification. Never paste tokens into a prompt.
 
 ## Standalone HTTP contract
 

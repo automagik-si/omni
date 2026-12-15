@@ -46,10 +46,8 @@ describe('standalone Cloud preview', () => {
     expect(page).toContain(`rel="canonical" href="${publicUrl}/"`);
     expect(page).toContain('https://github.com/automagik-si/omni/blob/dev/docs/api/cloud.md');
     expect(page).toContain('Pairing is unavailable');
-    expect(page).toContain('role="tablist"');
-    expect(page.match(/role="tab"/g)).toHaveLength(3);
-    expect(page.match(/role="tabpanel"/g)).toHaveLength(3);
-    expect(page.match(/class="copy"/g)).toHaveLength(3);
+    expect(page).toContain('A compatible local connector');
+    expect(page).not.toMatch(/<button|tabs.js|ask your agent|alex-mcp/i);
     expect(page).not.toMatch(/noindex|\.invalid|\/mcp|mcp add|mcpServers|oauth-protected-resource|omni:\/\/|sign in/i);
   });
 
@@ -159,6 +157,13 @@ describe('MCP integration contract', () => {
     expect(page).toContain(`claude mcp add --transport http omni ${resource}`);
     expect(page).toContain(`codex mcp add omni --url ${resource}`);
     expect(page).toContain('mcpServers');
+    expect(page).toContain(`alex-mcp pair omni --url ${resource} --transport streamable-http`);
+    expect(page).toContain('Transport example only. OAuth support is unverified.');
+    expect(page).toContain('Messages are designed to travel directly between your workspace and your Omni.');
+    expect(page).toContain('role="tablist"');
+    expect(page.match(/role="tab"/g)).toHaveLength(4);
+    expect(page.match(/role="tabpanel"/g)).toHaveLength(4);
+    expect(page.match(/class="copy"/g)).toHaveLength(4);
     expect(page).toContain('Client support is unverified');
   });
 });

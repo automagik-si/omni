@@ -7,11 +7,22 @@ const clients = [
   { id: 'claude', name: 'Claude Code', example: (url: string) => `claude mcp add --transport http omni ${url}` },
   { id: 'codex', name: 'Codex', example: (url: string) => `codex mcp add omni --url ${url}` },
   { id: 'cursor', name: 'Cursor', example: (url: string) => JSON.stringify({ mcpServers: { omni: { url } } }) },
+  { id: 'alex', name: 'Alex', example: (url: string) => `alex-mcp pair omni --url ${url} --transport streamable-http` },
 ];
 
-function clientTabs(endpoint?: string) {
+const prerequisites = html`<section class="connect" aria-labelledby="requirements">
+  <h2 id="requirements" class="connect-label">What you’ll need</h2>
+  <ul class="requirements">
+    <li>An Automagik ID and an Omni you control</li>
+    <li>A compatible local connector for your workspace or agent</li>
+    <li>A direct network path between your workspace and your Omni</li>
+  </ul>
+  <p class="connect-hint">Pairing is unavailable in this preview.</p>
+</section>`;
+
+function clientTabs(endpoint: string) {
   return html`<section class="connect" aria-labelledby="connect-heading">
-    <h2 id="connect-heading" class="connect-label">${endpoint ? 'MCP configuration examples' : 'Check your client'}</h2>
+    <h2 id="connect-heading" class="connect-label">MCP configuration examples</h2>
     <div class="connect-bar" role="tablist" aria-label="Agent client">
       ${clients.map(
         ({ id, name }, i) => html`
@@ -22,16 +33,15 @@ function clientTabs(endpoint?: string) {
     ${clients.map(
       ({ id, name, example }, i) => html`
       <div role="tabpanel" id="panel-${id}" aria-labelledby="tab-${id}" tabindex="0" ${i ? 'hidden' : ''}>
-        <pre class="connect-code"><code>${endpoint ? example(endpoint) : `How do I check if ${name} supports MCP over Streamable HTTP with OAuth?`}</code></pre>
-        <button type="button" class="copy" aria-label="Copy ${name} ${endpoint ? 'example' : 'question'}" hidden>Copy</button>
+        ${id === 'alex' ? html`<p class="connect-hint">Transport example only. OAuth support is unverified.</p>` : ''}
+        <div class="snippet">
+        <pre class="connect-code"><code>${example(endpoint)}</code></pre>
+        <button type="button" class="copy" aria-label="Copy ${name} example" hidden>Copy</button>
+        </div>
       </div>`,
     )}
     <p class="connect-hint" role="status"></p>
-    <p class="connect-hint">${
-      endpoint
-        ? 'Examples only. Client support is unverified. Pairing also needs a compatible local connector.'
-        : 'Copy this question for your agent. Pairing is unavailable in this preview.'
-    }</p>
+    <p class="connect-hint">Client support is unverified. Pairing requires a compatible local connector.</p>
   </section>`;
 }
 
@@ -45,7 +55,7 @@ export function renderCard(base: string, metadata?: Discovery) {
   <meta name="description" content="Explore how to connect your Omni to a workspace or agent with your approval.">
   <link rel="canonical" href="${base}/">
   <link rel="stylesheet" href="/assets/card.css">
-  <script defer src="/assets/tabs.js"></script>
+  ${metadata ? html`<script defer src="/assets/tabs.js"></script>` : ''}
 </head>
 <body>
   <div class="stage" aria-hidden="true">
@@ -79,7 +89,7 @@ export function renderCard(base: string, metadata?: Discovery) {
           <header class="hero-header">
             <p class="hero-eyebrow">Omni &middot; Open source &middot; Preview</p>
             <h1 id="page-title"><span class="product">Omni Cloud</span> Connect your Omni to a workspace or agent.</h1>
-            <p class="hero-lead">In v1, your agent would ask to connect directly to an Omni you control. You’d approve the request on that Omni and could disconnect there at any time.</p>
+            <p class="hero-lead">${metadata ? 'Cloud helps set up the connection.' : 'In v1, Cloud would help set up the connection.'} Messages are designed to travel directly between your workspace and your Omni. That’s where you’d approve your agent’s request or disconnect it.</p>
             <ul class="hero-badges" aria-label="Planned connection model">
               <li>Your Omni</li><li>One workspace</li><li>Direct connection</li>
             </ul>
@@ -88,7 +98,7 @@ export function renderCard(base: string, metadata?: Discovery) {
             <a class="button primary" href="${guide}">Read the connection guide</a>
             <a class="button secondary" href="${repository}">GitHub</a>
           </nav>
-          ${clientTabs(metadata?.resource.resource)}
+          ${metadata ? clientTabs(metadata.resource.resource) : prerequisites}
           <footer class="hero-footer">
             <nav class="hero-agents" aria-label="For agents">
               <span class="hero-agents-label">For LLMs &amp; agents</span>
