@@ -7,10 +7,12 @@ export const paths = {
 export const repository = 'https://github.com/automagik-si/omni';
 export const guide = `${repository}/blob/dev/docs/api/cloud.md`;
 
-export function discovery(base: string) {
+export type CloudIdentity = { publicUrl: string; issuer: string };
+
+export function discovery({ publicUrl, issuer }: CloudIdentity) {
   const resource = {
-    resource: `${base}/mcp`,
-    authorization_servers: ['https://id.automagik.si/api/auth'],
+    resource: `${publicUrl}/mcp`,
+    authorization_servers: [issuer],
     scopes_supported: ['omni:attachments:read', 'omni:attachments:write'],
     bearer_methods_supported: ['header'],
   };
@@ -20,7 +22,7 @@ export function discovery(base: string) {
       'Request a direct connection to an Omni. A compatible local connector and owner approval are required.',
     url: resource.resource,
     transport: 'streamable-http',
-    authentication: { type: 'oauth2', resource_metadata: base + paths.protectedResource },
+    authentication: { type: 'oauth2', resource_metadata: publicUrl + paths.protectedResource },
     documentationUrl: guide,
   };
   return { resource, card };

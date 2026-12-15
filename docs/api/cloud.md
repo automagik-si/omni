@@ -12,7 +12,7 @@ A generic MCP client alone cannot complete this handoff. The mounted card shows 
 
 ## Standalone HTTP contract
 
-Run `bun packages/api/src/cloud/index.ts` with `OMNI_PUBLIC_URL` set to the exact canonical HTTPS origin, such as `https://cloud.example`. Omit credentials, path, trailing slash, query and fragment. This is a separate Bun entry point. It imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
+Run `bun packages/api/src/cloud/index.ts` for preview with only `OMNI_PUBLIC_URL` set, for example `https://cloud.example`. This separate preview entry point imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
 
 ### Enable or revert MCP
 
@@ -24,7 +24,7 @@ To revert, unset the flag or set it to `false` and restart Cloud. The endpoint a
 
 | Request | Standalone preview | MCP enabled |
 | --- | --- | --- |
-| `GET /` with an explicit acceptable `text/html` | Indexable card with preview questions | Card with unverified client examples and discovery links |
+| `GET /` with an explicit acceptable `text/html` | Indexable card with prerequisites | Card with unverified client examples and discovery links |
 | Other `GET /` requests | JSON 404, with `Vary: Accept` on both representations | Same |
 | `GET /assets/…` | Local styles, script, lockups, fonts and notices | Same |
 | `GET /llms.txt` | Preview notes | Resource, scope and discovery links |
@@ -36,9 +36,12 @@ The bare-origin pilot is separate. This app never serves `/.well-known/oauth-pro
 
 ## Integration boundary
 
-The standalone entry point loads the MCP factory only when enabled. `createCloudApp({ publicUrl, issuer, mcp: createMcpApp })` in `packages/api/src/cloud/app.ts` passes the same validated identity to discovery and the factory. It checks for a root `POST /` handler before mounting it at `/mcp`. Preview requires only `publicUrl`. Startup does not contact ID or verify registration.
+Pass `OMNI_PUBLIC_URL` as `publicUrl` and, when enabling MCP, `OMNI_CLOUD_ISSUER` as `issuer`. The public URL must be an exact canonical HTTPS origin. The issuer must be an exact canonical HTTPS origin followed by `/api/auth`, for example `https://id.example/api/auth`. Both settings reject credentials, extra paths, trailing slashes, queries, fragments and spellings that require normalization, including an explicit `:443`.
 
-- Append `/mcp` to the public origin for the exact OAuth resource and sole scalar audience. For example, `https://cloud.example/mcp` pairs with the example issuer `https://id.example/api/auth`.
+The standalone entry point loads the MCP factory only when enabled and calls `createCloudApp({ publicUrl, issuer, mcp: createMcpApp })`. The factory receives the same validated `CloudIdentity` (`publicUrl` and `issuer`) as discovery. It must return a Hono app with a root `POST /` handler, which Cloud mounts at `/mcp`. Cloud checks route presence without contacting ID. Omit the factory for preview.
+
+- Use `publicUrl + '/mcp'` as the exact OAuth resource and sole scalar audience, for example `https://cloud.example/mcp`.
+- Use `issuer + '/jwks'` for the key set and `new URL(issuer).origin + '/sign_in_method'` for the sign-in method.
 - Request only the necessary subset of `omni:attachments:read` for status and `omni:attachments:write` for starting, joining or cancelling a request.
 - ID handles S256 PKCE, consent and Client ID Metadata Documents. The injected handler owns token validation and the Bearer challenge pointing to the path-specific metadata.
 - The handler owns MCP 2026-07-28 and legacy 2025 protocol negotiation. The preview implements neither and advertises no tested client.

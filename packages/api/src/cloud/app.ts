@@ -2,10 +2,27 @@ import { Hono } from 'hono';
 import { parseAccept } from 'hono/utils/accept';
 import { z } from 'zod';
 import { renderCard } from './card';
-import { discovery, llms, paths } from './discovery';
+import { type CloudIdentity, type Discovery, discovery, llms, paths } from './discovery';
 
-// The registered resource is exact. Never normalize a different origin into this identity.
-const origin = z.literal('https://omni.automagik.si');
+export type { CloudIdentity };
+
+type CloudOptions = {
+  publicUrl: string;
+  issuer?: string;
+  mcp?: (identity: CloudIdentity) => Hono;
+};
+
+function canonicalHttps(path: string) {
+  return z.string().refine((value) => {
+    if (!URL.canParse(value)) return false;
+    const url = new URL(value);
+    // Compare the original input so credentials and normalized spellings are rejected.
+    return url.protocol === 'https:' && value === url.origin + path;
+  });
+}
+
+const origin = canonicalHttps('');
+const authIssuer = canonicalHttps('/api/auth');
 const assets = [
   'card.css',
   'tabs.js',
@@ -18,9 +35,9 @@ const assets = [
   'NOTICE',
 ];
 
-export function createCloudApp({ publicUrl, mcp }: { publicUrl: string; mcp?: Hono }) {
+export function createCloudApp({ publicUrl, issuer, mcp }: CloudOptions) {
   const parsed = origin.safeParse(publicUrl);
-  if (!parsed.success) throw new Error('OMNI_PUBLIC_URL must match the registered HTTPS origin exactly');
+  if (!parsed.success) throw new Error('OMNI_PUBLIC_URL must be an exact canonical HTTPS origin');
   const base = parsed.data;
   const app = new Hono();
   // Do not let a cached card or discovery document outlive an opt-out.
@@ -30,15 +47,20 @@ export function createCloudApp({ publicUrl, mcp }: { publicUrl: string; mcp?: Ho
       await next();
     });
   }
-  const metadata = mcp ? discovery(base) : undefined;
-
-  if (mcp && metadata) {
-    if (!mcp.routes.some(({ method, path }) => method === 'POST' && path === '/')) {
+  let metadata: Discovery | undefined;
+  if (mcp) {
+    const auth = authIssuer.safeParse(issuer);
+    if (!auth.success) throw new Error('OMNI_CLOUD_ISSUER must be a canonical HTTPS origin followed by /api/auth');
+    const identity = Object.freeze({ publicUrl: base, issuer: auth.data });
+    const handler = mcp(identity);
+    if (!handler.routes.some(({ method, path }) => method === 'POST' && path === '/')) {
       throw new Error('Cloud MCP requires a POST / handler');
     }
-    app.route('/mcp', mcp);
-    app.get(paths.protectedResource, (c) => c.json(metadata.resource));
-    app.get(paths.card, (c) => c.json(metadata.card));
+    metadata = discovery(identity);
+    const { resource, card } = metadata;
+    app.route('/mcp', handler);
+    app.get(paths.protectedResource, (c) => c.json(resource));
+    app.get(paths.card, (c) => c.json(card));
   }
 
   for (const name of assets) {

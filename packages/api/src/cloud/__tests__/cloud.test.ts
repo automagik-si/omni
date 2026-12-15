@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { Hono } from 'hono';
-import { createCloudApp } from '../app';
+import { type CloudIdentity, createCloudApp } from '../app';
 
-const publicUrl = 'https://omni.automagik.si';
-const issuer = 'https://id.automagik.si/api/auth';
+const publicUrl = 'https://cloud.example';
+const issuer = 'https://id.example/api/auth';
 const resource = `${publicUrl}/mcp`;
 const protectedPath = '/.well-known/oauth-protected-resource/mcp';
 const cardPath = '/.well-known/mcp.json';
@@ -18,18 +18,21 @@ const headers = {
 describe('standalone Cloud preview', () => {
   const app = createCloudApp({ publicUrl });
 
-  test('refuses missing, mismatched or normalized identities', () => {
+  test('requires an exact canonical HTTPS origin', () => {
     for (const value of [
       '',
-      'http://omni.automagik.si',
-      'https://other.invalid',
+      'invalid',
+      'http://cloud.example',
+      'https://Cloud.example',
+      'https://cloud.example:08443',
       resource,
       `${publicUrl}/`,
       `${publicUrl}:443`,
       `${publicUrl}?q`,
       `${publicUrl}#frag`,
       ` ${publicUrl}`,
-      'https://user@omni.automagik.si',
+      'https://user@cloud.example',
+      'https://@cloud.example',
     ]) {
       expect(() => createCloudApp({ publicUrl: value })).toThrow('OMNI_PUBLIC_URL');
     }
@@ -102,12 +105,61 @@ describe('standalone Cloud preview', () => {
 });
 
 describe('MCP integration contract', () => {
-  const mcp = new Hono();
-  mcp.post('/', (c) => {
-    c.header('WWW-Authenticate', `Bearer resource_metadata="${publicUrl + protectedPath}"`);
-    return c.text('Injected handler', 401);
+  const mcp = (identity: CloudIdentity) =>
+    new Hono().post('/', (c) => {
+      c.header('WWW-Authenticate', `Bearer resource_metadata="${identity.publicUrl + protectedPath}"`);
+      return c.text('Injected handler', 401);
+    });
+  const app = createCloudApp({ publicUrl, issuer, mcp });
+
+  test('rejects invalid settings before constructing the handler', () => {
+    let calls = 0;
+    const factory = (identity: CloudIdentity) => {
+      calls++;
+      return mcp(identity);
+    };
+    expect(() => createCloudApp({ publicUrl: `${publicUrl}/`, issuer, mcp: factory })).toThrow('OMNI_PUBLIC_URL');
+    expect(() => createCloudApp({ publicUrl, mcp: factory })).toThrow('OMNI_CLOUD_ISSUER');
+    for (const value of [
+      '',
+      'invalid',
+      'https://id.example',
+      'http://id.example/api/auth',
+      'https://user@id.example/api/auth',
+      'https://ID.example/api/auth',
+      'https://id.example:443/api/auth',
+      'https://id.example/other/../api/auth',
+      'https://id.example/api/Auth',
+      `${issuer}/`,
+      `${issuer}?`,
+      `${issuer}#`,
+      `${issuer} `,
+    ]) {
+      expect(() => createCloudApp({ publicUrl, issuer: value, mcp: factory })).toThrow('OMNI_CLOUD_ISSUER');
+    }
+    expect(calls).toBe(0);
   });
-  const app = createCloudApp({ publicUrl, mcp });
+
+  test('shares a second deployment identity between the factory and discovery', async () => {
+    const pair = { publicUrl: 'https://second.cloud.example:8443', issuer: 'https://second.id.example:9443/api/auth' };
+    const received: CloudIdentity[] = [];
+    const second = createCloudApp({
+      ...pair,
+      mcp(identity) {
+        received.push(identity);
+        return mcp(identity);
+      },
+    });
+    expect(received).toEqual([pair]);
+    expect(await (await second.request(protectedPath, { headers })).json()).toMatchObject({
+      resource: `${pair.publicUrl}/mcp`,
+      authorization_servers: [pair.issuer],
+    });
+    const response = await second.request('/mcp', { method: 'POST', headers });
+    expect(response.headers.get('www-authenticate')).toBe(
+      `Bearer resource_metadata="${pair.publicUrl + protectedPath}"`,
+    );
+  });
 
   test('requires a real root POST handler to publish discovery', () => {
     for (const stub of [
@@ -115,7 +167,7 @@ describe('MCP integration contract', () => {
       new Hono().get('/', (c) => c.text('get')),
       new Hono().post('/mcp', (c) => c.text('nested')),
     ]) {
-      expect(() => createCloudApp({ publicUrl, mcp: stub })).toThrow('POST /');
+      expect(() => createCloudApp({ publicUrl, issuer, mcp: () => stub })).toThrow('POST /');
     }
   });
 
