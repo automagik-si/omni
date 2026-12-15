@@ -366,7 +366,7 @@ jobs:
         # via the synthetic `topo` task, and the declared env vars) instead of
         # re-executing, so an incremental PR pays only for what it changed.
         # Coverage is identical to the sweep: every workspace with test files
-        # has a `test` script, and the pre-push hook runs this same command.
+        # has a `test` script.
         #
         # Env: per-package runs have no --env-file, so .env is sourced into the
         # environment here. NODE_ENV=test is re-exported AFTER sourcing (the
