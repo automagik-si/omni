@@ -7,8 +7,9 @@ export const write = 'omni:attachments:write';
 
 const identifier = z.string().regex(/^[!-~]{1,2048}$/);
 const header = z.strictObject({ alg: z.literal('EdDSA'), typ: z.literal('at+jwt'), kid: identifier.max(128) });
+const signInMethod = z.literal('passkey');
+
 function tokenClaims(issuer: string, resource: string) {
-  const methodClaim = `${new URL(issuer).origin}/sign_in_method` as const;
   return z
     .object({
       iss: z.literal(issuer),
@@ -17,7 +18,6 @@ function tokenClaims(issuer: string, resource: string) {
       client_id: identifier,
       azp: identifier.optional(),
       amr: z.tuple([z.literal('webauthn')]),
-      [methodClaim]: z.literal('passkey'),
       iat: z.int().nonnegative(),
       exp: z.int().positive(),
       scope: z.enum([read, write, `${read} ${write}`, `${write} ${read}`]),
@@ -67,6 +67,7 @@ const signingKey = z.object({
 
 export function verifier(issuer: string, resource: string, now: () => number, request: FetchImplementation = fetch) {
   const claims = tokenClaims(issuer, resource);
+  const methodClaim = `${new URL(issuer).origin}/sign_in_method`;
   const jwks = createRemoteJWKSet(new URL(`${issuer}/jwks`), {
     cacheMaxAge: 60000,
     timeoutDuration: 4000,
@@ -90,6 +91,7 @@ export function verifier(issuer: string, resource: string, now: () => number, re
         audience: resource,
         currentDate: new Date(now()),
       });
+      signInMethod.parse(payload[methodClaim]);
       const p = claims.parse(payload);
       if (p.iat * 1000 > now() || p.exp * 1000 <= now()) return null;
       return {
