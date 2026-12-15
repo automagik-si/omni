@@ -1,4 +1,3 @@
-import { createCloudApp } from './app';
+import { createCloudAppFromEnv } from './startup';
 
-// Bun serves the default export. This entry point deliberately starts in preview.
-export default createCloudApp({ publicUrl: process.env.OMNI_PUBLIC_URL ?? '' });
+export default await createCloudAppFromEnv(process.env);

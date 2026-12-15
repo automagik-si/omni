@@ -1,6 +1,6 @@
 # Connect an Omni to a workspace or agent
 
-**Preview.** The standalone page explains the proposed connection. It cannot pair an Omni, sign you in or install a connector. The preview lists what you would need before pairing.
+**Preview by default.** The standalone page explains the proposed connection. It cannot pair an Omni, sign you in or install a connector. The preview lists what you would need before pairing.
 
 ## How a connection would work
 
@@ -14,7 +14,15 @@ A generic MCP client alone cannot complete this handoff. The mounted card shows 
 
 Run `bun packages/api/src/cloud/index.ts` with `OMNI_PUBLIC_URL` set to the exact registered HTTPS origin `https://omni.automagik.si` (no trailing slash). This is a separate Bun entry point. It imports no ordinary API, login, database, messaging or channel startup code. Request headers never set its public identity.
 
-| Request | Standalone preview | With a compatible MCP app injected |
+### Enable or revert MCP
+
+Leave `OMNI_CLOUD_MCP_ENABLED` unset or set it to `false` for preview. Only the exact string `true` enables MCP. Any other value, including an empty string, stops startup.
+
+Once ID registration is ready, set `OMNI_CLOUD_MCP_ENABLED=true` and restart the standalone Cloud process. Keep `OMNI_PUBLIC_URL` unchanged. The [MCP handler](cloud-mcp.md) and both discovery documents become available together. An unauthenticated `POST /mcp` should return 401 with a Bearer challenge pointing to the path-specific metadata.
+
+To revert, unset the flag or set it to `false` and restart Cloud. The endpoint and both discovery documents return 404 again. Restarting discards pending invitations and legacy sessions. Revoke established connections at the peers.
+
+| Request | Standalone preview | MCP enabled |
 | --- | --- | --- |
 | `GET /` with an explicit acceptable `text/html` | Indexable card with preview questions | Card with unverified client examples and discovery links |
 | Other `GET /` requests | JSON 404, with `Vary: Accept` on both representations | Same |
@@ -22,20 +30,20 @@ Run `bun packages/api/src/cloud/index.ts` with `OMNI_PUBLIC_URL` set to the exac
 | `GET /llms.txt` | Preview notes | Resource, scope and discovery links |
 | `GET /.well-known/mcp.json` | JSON 404 | Server card for Streamable HTTP |
 | `GET /.well-known/oauth-protected-resource/mcp` | JSON 404 | Protected resource metadata |
-| `POST /mcp` | JSON 404 | Passed to the supplied Hono handler |
+| `POST /mcp` | JSON 404 | Handled by the Cloud MCP app |
 
 The bare-origin pilot is separate. This app never serves `/.well-known/oauth-protected-resource` or accepts a bare-origin identity for MCP. Existing self-hosted routes remain in the ordinary API.
 
 ## Integration boundary
 
-`createCloudApp({ publicUrl, mcp? })` in `packages/api/src/cloud/app.ts` mounts the supplied Hono app at `/mcp`. Its root must handle `POST /`. Omit it to return to preview. Only inject it after the handler and ID registration are ready. The factory checks route presence, without contacting ID or proving readiness.
+The standalone entry point loads `createMcpApp()` only when enabled. `createCloudApp({ publicUrl, mcp? })` in `packages/api/src/cloud/app.ts` checks for a root `POST /` handler before mounting it at `/mcp`. Startup does not contact ID or verify registration.
 
 - Use `https://omni.automagik.si/mcp` as the exact OAuth resource and sole scalar audience. The issuer is `https://id.automagik.si/api/auth`.
 - Request only the necessary subset of `omni:attachments:read` for status and `omni:attachments:write` for starting, joining or cancelling a request.
 - ID handles S256 PKCE, consent and Client ID Metadata Documents. The injected handler owns token validation and the Bearer challenge pointing to the path-specific metadata.
 - The handler owns MCP 2026-07-28 and legacy 2025 protocol negotiation. The preview implements neither and advertises no tested client.
 
-Run `make test-file F=packages/api/src/cloud/__tests__/cloud.test.ts` for in-process HTTP contracts with an injected stub.
+Run `make test-file F=./packages/api/src/cloud/` for the preview, configured mount, discovery and synthetic MCP tests together in process.
 
 ## Attribution
 

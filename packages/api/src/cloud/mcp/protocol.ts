@@ -31,7 +31,7 @@ export function failure(id: Rpc['id'], code: number, message: string, status = 4
 export function invalid(id: Rpc['id']) {
   return failure(id, -32602, 'Invalid params');
 }
-export function complete(id: Rpc['id'], modern: boolean, result: object, headers?: HeadersInit) {
+export function complete(id: Rpc['id'], modern: boolean, result: object, headers?: ResponseInit['headers']) {
   return Response.json(
     { jsonrpc: '2.0', id, result: modern ? { resultType: 'complete', ...result } : result },
     { headers },

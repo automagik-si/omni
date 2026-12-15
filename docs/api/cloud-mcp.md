@@ -1,10 +1,10 @@
 # Temporary workspace attachment over MCP
 
-Refs #1959. This is a standalone Hono sub-app for a single Cloud process. Mount
-`createMcpApp()` from `packages/api/src/cloud/mcp/index.ts` with
-`app.route('/mcp', mcp)` only when ID and the discovery documents are ready.
-The factory starts no listener. The preview can omit the sub-app entirely.
-This change does not enable the endpoint or certify a client.
+Refs #1959. This is a standalone Hono sub-app for a single Cloud process.
+The [Cloud entry point](cloud.md#enable-or-revert-mcp) defaults to preview.
+Only `OMNI_CLOUD_MCP_ENABLED=true` mounts `createMcpApp()` at `/mcp` and
+publishes discovery. The factory starts no listener. Client compatibility
+remains unverified.
 
 ## Authorization
 
