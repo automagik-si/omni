@@ -11,7 +11,7 @@ import { afterEach, test } from 'node:test'
 import { NEEDS_NEWER_TEAM, TEAM_CONTRACT } from '../src/host/resume-hook.js'
 import { NOT_LINKED } from '../src/host/thread-keys.js'
 import { CUT_WINDOW_MS, matchesChat, THREAD_TOOLS } from '../src/host/threads.js'
-import { answerBench, ANSWER_MASTER, use, OMNI, INSTANCE, CHAT, GROUP, ELSEWHERE, OWNER, CHATS, CONTACT_NAMES, scopedChats, askedOf, boot, fakeOmni, flush, guarded, homeFor, keysOf, record, resetFetch, restart, saved, teamState, until } from './thread-fixture.js'
+import { answerBench, answerState, readOnlyPresets, ANSWER_MASTER, use, OMNI, INSTANCE, OTHER_INSTANCE, CHAT, GROUP, ELSEWHERE, OWNER, CHATS, CONTACT_NAMES, scopedChats, askedOf, boot, fakeOmni, flush, guarded, homeFor, keysOf, record, resetFetch, restart, saved, teamState, until } from './thread-fixture.js'
 
 afterEach(resetFetch)
 
@@ -34,6 +34,49 @@ test("with a Bot team that names Session owners, a thread's Session is named as 
   assert.equal(await pending, 'rejected')
   await run.stop()
   assert.deepEqual(run.stops.owners, [])
+})
+
+test('sessionOwner exposes only the live omni-thread instructions of each owned Session', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = answerState()
+  state.bots[ANSWER_MASTER].answer = { enabled: true, visibility: 'isolated', sharedNotes: 'hidden shared notes' }
+  state.omniThreads = {
+    regular: record('regular', 'set-session', { chatId: ELSEWHERE, channelId: OTHER_INSTANCE, notes: 'set notes' }),
+  }
+  const run = await boot(t, homeFor(t, fakeOmni(), state), { stops: 'record', services: { permissionPresets: readOnlyPresets() } })
+  const { sessionId, id: threadId } = await run.channels.threads.answerFor({ ownerBotId: ANSWER_MASTER, channelId: INSTANCE, chatId: CHAT })
+  run.channels.threads.byId(threadId).notes = 'private child notes'
+  const text = id => run.ctx.sections.get('omni-thread').text({ agent: { id } })
+  const regular = run.stops.ownerOf('set-session')
+  const child = run.stops.ownerOf(sessionId)
+  assert.equal(typeof Object.getOwnPropertyDescriptor(child, 'instructions')?.get, 'function')
+  assert.deepEqual(Object.keys(child), ['botId', 'label'])
+  assert.equal(child.botId, ANSWER_MASTER)
+  assert.equal(regular.botId, 'm1')
+  assert.equal(regular.instructions, text('set-session'))
+  assert.match(regular.instructions, /operate Omni for the user[\s\S]*set notes/)
+  assert.doesNotMatch(regular.instructions, /MASTER:|private child notes/)
+  assert.equal(child.instructions, text(sessionId))
+  assert.match(child.instructions, /MASTER:[\s\S]*thread_say[\s\S]*private child notes/)
+  assert.doesNotMatch(child.instructions, /hidden shared notes|operate Omni for the user|set notes/)
+  for (const id of ['unknown', `${sessionId}-extra`, ANSWER_MASTER, 'm1']) assert.equal(run.stops.ownerOf(id), undefined)
+
+  run.team.state.bots[ANSWER_MASTER].instructions = 'Updated master'
+  assert.equal(child.instructions, text(sessionId))
+  assert.match(child.instructions, /Updated master/)
+  const threads = run.team.state.omniThreads
+  threads.duplicate = record('duplicate', sessionId)
+  assert.equal(child.instructions, undefined)
+  delete threads.duplicate
+  run.team.state.bots[ANSWER_MASTER].answer.enabled = false
+  assert.equal(child.instructions, undefined)
+  run.team.state.omniOwnership.channels[OTHER_INSTANCE] = ANSWER_MASTER
+  assert.equal(regular.instructions, undefined)
+  delete run.team.state.omniOwnership.channels[OTHER_INSTANCE]
+  assert.equal(regular.instructions, text('set-session'))
+  delete threads.regular
+  assert.equal(regular.instructions, undefined)
+  await run.stop()
 })
 
 test('on a Bot team without sessionOwner or noteStop nothing new is registered and a thread works as before', async (t) => {

@@ -417,14 +417,17 @@ export function install(rt) {
     })
   }, { prepend: true })
 
-  // A thread's instructions, keyed by its Session; every other Session gets nothing here.
+  // Native prompts and external Session identities use exactly the same live text.
+  const instructionsOf = thread => isAnswerChild(thread)
+    ? answerInstructions(thread, rt.botOf(thread.ownerBotId), rt.personOf(thread))
+    : [OPERATOR_RULES, threadInstructions(thread)].join('\n\n')
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'omni-thread',
     order: PROMPT_ORDER,
     interpolate: false,
     text: (context) => {
       const thread = bySession(context?.agent?.id)
-      return thread === undefined ? '' : isAnswerChild(thread) ? answerInstructions(thread, rt.botOf(thread.ownerBotId), rt.personOf(thread)) : [OPERATOR_RULES, threadInstructions(thread)].join('\n\n')
+      return thread === undefined ? '' : instructionsOf(thread)
     },
   }), 'omni-channels: thread instructions')
 
@@ -1220,10 +1223,23 @@ export function install(rt) {
   ctx.effect(() => rt.hooks.view(() => rt.threadsView()), 'omni-channels: threads view')
   ctx.effect(() => rt.hooks.live(() => rt.threadsOffer()), 'omni-channels: threads offer')
 
-  // Names a thread's Session for the team's approval and stop notices only.
+  // Approval and stop notices still see only botId and label. Only an explicit read by
+  // the identity consumer renders the prompt, while this Session still has the same owner.
   if (typeof rt.hooks?.sessionOwner === 'function') ctx.effect(() => rt.hooks.sessionOwner((sessionId) => {
     const thread = bySession(sessionId)
-    return thread === undefined ? undefined : { botId: thread.ownerBotId ?? rt.eventsBotId?.(), label: threadLabelOf(thread) }
+    if (thread === undefined) return undefined
+    const botId = thread.ownerBotId ?? rt.eventsBotId?.()
+    return Object.defineProperty({ botId, label: threadLabelOf(thread) }, 'instructions', {
+      get() {
+        if (!botId || thread.ownerBotId !== botId || thread.sessionId !== sessionId || byId(thread.id) !== thread) return undefined
+        if (Object.values(threads()).some(other => other !== thread && valid(other) && other.sessionId === sessionId)) return undefined
+        const ownsChannel = member => rt.canChannel(botId, member.channelId, 'write')
+        const owned = isAnswerChild(thread)
+          ? activeAnswer(thread) && thread.chatIds.length === 1
+          : ownsChannel(thread) && (thread.members ?? []).every(ownsChannel)
+        return owned ? instructionsOf(thread) : undefined
+      },
+    })
   }), 'omni-channels: thread Session owners')
 
   const parse = (schema, value, what) => {
