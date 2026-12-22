@@ -1,7 +1,7 @@
 # channel-whatsapp-business — Patterns
 
 > Package-local conventions for the WhatsApp Cloud (Meta) channel plugin.
-> For the broader Omni architecture see `../../AGENTS.md` and `../../.claude/CLAUDE.md`.
+> For the broader Omni architecture see `../../AGENTS.md`.
 
 ## What this package owns
 

@@ -24,7 +24,7 @@ sign_attest = workflows["sign-attest.yml"]
 ci = workflows["ci.yml"]
 all_workflows = "\n".join(workflows.values())
 deploy_readme = (root / "deploy/README.md").read_text(encoding="utf-8")
-claude_reference = (root / ".claude/CLAUDE.md").read_text(encoding="utf-8")
+agents_reference = (root / "AGENTS.md").read_text(encoding="utf-8")
 upgrade_runbook = (root / "docs/deployment/upgrade-2.260902.5-to-2.260908.20.md").read_text(encoding="utf-8")
 errors: list[str] = []
 
@@ -426,7 +426,7 @@ if (root / "scripts/release/pin-production-image.sh").exists():
 
 for name, document in (
     ("deploy/README.md", deploy_readme),
-    (".claude/CLAUDE.md", claude_reference),
+    ("AGENTS.md", agents_reference),
 ):
     require(document, r"direct `dev` → `main`", f"{name} does not state the direct dev-to-main public topology")
     require(document, r"`main`[^\n]*verification-only", f"{name} does not identify main as verification-only")
@@ -444,7 +444,7 @@ for pattern, message in (
     (r"`main` is production", "documentation still identifies main as production authority"),
     (r"`main` merge triggers release-please", "documentation still says main merge publishes a release"),
 ):
-    forbid(f"{deploy_readme}\n{claude_reference}", pattern, message)
+    forbid(f"{deploy_readme}\n{agents_reference}", pattern, message)
 
 forbid(deploy_readme, r"make -C deploy deploy REALM=homolog", "deployment guide still instructs an HML deployment")
 forbid(deploy_readme, r"helm upgrade --install omni[^`]*values-homolog", "deployment guide still instructs an HML co-tenant deployment")

@@ -355,13 +355,13 @@ db-push:
 		echo "drizzle-kit push and migrateDb() are INCOMPATIBLE. Push creates"; \
 		echo "tables without migration journal entries; the API's auto-migrate"; \
 		echo "then crashes with 'relation already exists' or leaves columns in"; \
-		echo "a drifted state (see CLAUDE.md: 'Database & Migrations')."; \
+		echo "a drifted state (see AGENTS.md: 'Database migrations')."; \
 		echo ""; \
 		echo "For dev-only schema exploration, rerun with I_KNOW_WHAT_IM_DOING=1:"; \
 		echo "  I_KNOW_WHAT_IM_DOING=1 make db-push"; \
 		echo ""; \
 		echo "For any shared / staging / production DB, use migrations instead:"; \
-		echo "  cd packages/db && bunx drizzle-kit generate"; \
+		echo "  write one by hand (see AGENTS.md: 'Database migrations')"; \
 		exit 1; \
 	fi
 	@set -a && . ./.env && set +a && cd packages/db && bunx drizzle-kit push --force

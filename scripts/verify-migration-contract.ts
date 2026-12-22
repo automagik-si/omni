@@ -3,8 +3,8 @@
 /**
  * Migration contract gate (static).
  *
- * Enforces the hand-written-migration contract documented in .claude/CLAUDE.md
- * ("Database & Migrations") against packages/db/drizzle/. All checks are pure
+ * Enforces the hand-written-migration contract documented in AGENTS.md
+ * ("Database migrations") against packages/db/drizzle/. All checks are pure
  * git + filesystem — no database connection. NOT the same tool as
  * scripts/verify-schema-drift.ts, which audits a LIVE database at runtime.
  *
@@ -52,7 +52,7 @@ export const repoRoot = join(import.meta.dir, '..');
 const MIGRATIONS_DIR = 'packages/db/drizzle';
 const JOURNAL_PATH = `${MIGRATIONS_DIR}/meta/_journal.json`;
 const SCHEMA_PATH = 'packages/db/src/schema.ts';
-const CONTRACT_DOC = '.claude/CLAUDE.md ("Database & Migrations (Comprehensive Reference)")';
+const CONTRACT_DOC = 'AGENTS.md ("Database migrations")';
 
 // ---------------------------------------------------------------------------
 // Journal schema (Zod at the boundary — the journal is hand-appended)

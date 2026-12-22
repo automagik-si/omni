@@ -267,7 +267,7 @@ pass `isValidE164Phone` **and not** `isLidFormat` (`packages/api/src/utils/phone
 ## 3. Target data model (Drizzle deltas)
 
 All schema edits land **with** their generated migration in the same commit
-(AGENTS.md; `.claude/CLAUDE.md` §Database). The latest migration is
+(`AGENTS.md`, "Database migrations"). The latest migration is
 `packages/db/drizzle/0051_message_pin_star.sql`; the first new file here is
 `0052_identity_links.sql` (hand-written following the additive/idempotent
 migration precedent — `drizzle-kit generate` is broken in this repo and
