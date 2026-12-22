@@ -1,7 +1,7 @@
 # channel-hermes — Patterns
 
 > Package-local conventions for the Hermes (Mutant, mutant.com.br) WhatsApp gateway plugin.
-> For the broader Omni architecture see `../../AGENTS.md` and `../../.claude/CLAUDE.md`.
+> For the broader Omni architecture see `../../AGENTS.md`.
 
 ## What this package owns
 
