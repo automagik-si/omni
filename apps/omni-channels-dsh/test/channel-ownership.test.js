@@ -191,3 +191,135 @@ test('dedicated bot global raw write stays refused after a hand-over', async t =
   assert.match(await b.tool('omni_call', { method: 'POST', path: '/automations', body: JSON.stringify({ name: 'Global operation' }) }, botId), /cannot be scoped/)
   assert.equal(b.team.state.omniConsents?.[botId]?.length ?? 0, 0)
 })
+
+// #1967: access rules on Omni, by id: one on each channel, one global, and answers no check can read.
+const RULE = '7b1c2d3e-1111-4a5b-8c6d-7e8f9a0b1c11'
+const OWNED_RULE = '7b1c2d3e-2222-4a5b-8c6d-7e8f9a0b1c12'
+const GLOBAL_RULE = '7b1c2d3e-3333-4a5b-8c6d-7e8f9a0b1c13'
+const RULES = {
+  [RULE]: { data: { id: RULE, instanceId: INSTANCE } },
+  [OWNED_RULE]: { data: { id: OWNED_RULE, instanceId: OTHER_INSTANCE } },
+  [GLOBAL_RULE]: { data: { id: GLOBAL_RULE, instanceId: null } },
+}
+// A bench whose OTHER_INSTANCE is handed to `botId`; `writes` holds each rule write Omni gets.
+async function rulesBench(t, rules = RULES) {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  const fetchOmni = globalThis.fetch
+  const writes = []
+  const reads = []
+  globalThis.fetch = (address, init) => {
+    const url = new URL(address)
+    const path = url.pathname.replace(/^\/api\/v2/, '')
+    if (!path.startsWith('/access/rules')) return fetchOmni(address, init)
+    const answer = (status, body) => Promise.resolve(new Response(JSON.stringify(body), { status }))
+    if ((init?.method ?? 'GET') === 'GET') {
+      reads.push({ origin: url.origin, path })
+      const rule = rules[path.split('/')[3]]
+      return rule ? answer(200, rule) : answer(404, { error: { code: 'NOT_FOUND', message: 'AccessRule not found' } })
+    }
+    writes.push({ origin: url.origin, call: `${init.method} ${path}`, body: init.body === undefined ? undefined : JSON.parse(init.body) })
+    return answer(200, { data: { id: OWNED_RULE } })
+  }
+  const rule = (actor, method, id, body) => b.tool('omni_call', { method, path: `/access/rules${id ? `/${id}` : ''}`, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, actor)
+  const pending = actor => (b.team.state.omniConsents?.[actor] ?? []).filter(entry => entry.status === 'pending')
+  const confirm = actor => b.call('omni-consent-answer', { id: pending(actor).at(-1).id, answer: 'once' })
+  return { ...b, botId, writes, reads, rule, pending, confirm }
+}
+
+test('#1967 a dedicated bot creates, changes and deletes the access rules of its own channel, each on a card', async t => {
+  const b = await rulesBench(t)
+  const made = { instanceId: OTHER_INSTANCE, ruleType: 'allow', phonePattern: '+5511900000000' }
+  for (const [method, id, body] of [
+    ['POST', '', made], ['PATCH', OWNED_RULE, { reason: 'customer' }],
+    ['PATCH', OWNED_RULE, { instanceId: OTHER_INSTANCE, enabled: false }], ['DELETE', OWNED_RULE, undefined],
+  ]) {
+    const before = b.writes.length
+    assert.match(await b.rule(b.botId, method, id, body), /confirmation_required/)
+    assert.equal(b.writes.length, before)
+    const { action, call } = b.pending(b.botId).at(-1)
+    assert.equal(action, method === 'DELETE' ? 'delete' : 'change')
+    assert.equal(call.args.method, method)
+    assert.equal((await b.confirm(b.botId)).status, 'confirmed')
+    const { call: sent, body: sentBody } = b.writes.at(-1)
+    assert.deepEqual([b.writes.length, sent, sentBody], [before + 1, `${method} /access/rules${id ? `/${id}` : ''}`, body])
+  }
+})
+
+test('#1967 a dedicated bot cannot touch global rules, another channel\'s rules, or move a rule off its channel', async t => {
+  const b = await rulesBench(t)
+  for (const [method, id, body, why] of [
+    ['POST', '', { ruleType: 'allow', phonePattern: '*' }, /cannot be scoped/],
+    ['POST', '', { instanceId: null, ruleType: 'allow', phonePattern: '*' }, /cannot be scoped/],
+    ['POST', '', { instanceId: [OTHER_INSTANCE], ruleType: 'allow', phonePattern: '*' }, /cannot be scoped/],
+    ['POST', '', { instanceId: '', ruleType: 'allow', phonePattern: '*' }, /another bot/],
+    ['POST', '', { instanceId: INSTANCE, ruleType: 'allow', phonePattern: '*' }, /another bot/],
+    ['PATCH', RULE, { enabled: false }, /another bot/],
+    ['PATCH', RULE, { instanceId: OTHER_INSTANCE }, /another bot/],
+    ['PATCH', GLOBAL_RULE, { enabled: false }, /cannot be scoped/],
+    ['PATCH', GLOBAL_RULE, { instanceId: OTHER_INSTANCE }, /cannot be scoped/],
+    ['PATCH', OWNED_RULE, { instanceId: null }, /cannot be scoped/],
+    ['PATCH', OWNED_RULE, { instanceId: INSTANCE }, /another bot/],
+    ['DELETE', RULE, undefined, /another bot/],
+    ['DELETE', GLOBAL_RULE, undefined, /cannot be scoped/],
+    ['DELETE', GLOBAL_RULE, { instanceId: OTHER_INSTANCE }, /cannot be scoped/],
+  ]) assert.match(await b.rule(b.botId, method, id, body), why, `${method} ${id} ${JSON.stringify(body)}`)
+  // The query never stands in for the body's channel, which is the one Omni reads.
+  assert.match(await b.tool('omni_call', { method: 'POST', path: '/access/rules', query: JSON.stringify({ instanceId: OTHER_INSTANCE }), body: JSON.stringify({ ruleType: 'allow', phonePattern: '*' }) }, b.botId), /cannot be scoped/)
+  // The last of two instanceId fields is the one both checked and sent.
+  assert.match(await b.tool('omni_call', { method: 'POST', path: '/access/rules', body: `{"instanceId":"${OTHER_INSTANCE}","instanceId":null,"ruleType":"allow","phonePattern":"*"}` }, b.botId), /cannot be scoped/)
+  assert.deepEqual([b.writes, b.pending(b.botId)], [[], []])
+})
+
+test('#1967 a rule that cannot be read, answers another shape, or is named by an odd path is refused', async t => {
+  const odd = { noInstance: { data: { id: 'noInstance' } }, number: { data: { id: 'number', instanceId: 7 } }, other: RULES[OWNED_RULE], bare: { id: 'bare', instanceId: OTHER_INSTANCE } }
+  const b = await rulesBench(t, { ...RULES, ...odd })
+  for (const id of ['missing', ...Object.keys(odd)]) {
+    for (const actor of [b.botId, 'm1']) assert.match(await b.rule(actor, 'DELETE', id), /Could not resolve/, `${actor} ${id}`)
+  }
+  const encoded = `%37${OWNED_RULE.slice(1)}`
+  for (const path of [encoded, `${RULE}%2F..%2F${OWNED_RULE}`, `${OWNED_RULE}%3Fx`, `${OWNED_RULE}%23x`, `%2F${OWNED_RULE}`]) assert.match(await b.rule(b.botId, 'DELETE', path), /Could not resolve/, path)
+  assert.match(await b.rule(b.botId, 'DELETE', `${OWNED_RULE}/`), /not an omni API operation/)
+  assert.match(await b.channels.omniRawOwnership(b.botId, 'DELETE', `/access/rules/${OWNED_RULE}/`), /cannot be scoped/)
+  assert.match(await b.channels.omniRawOwnership(b.botId, 'POST', '/access/rules/', { instanceId: OTHER_INSTANCE }), /cannot be scoped/)
+  assert.match(await b.channels.omniRawOwnership(b.botId, 'POST', '/access', { instanceId: OTHER_INSTANCE }), /cannot be scoped/)
+  assert.deepEqual([b.writes, b.pending(b.botId)], [[], []])
+})
+
+test('#1967 the default bot keeps global rules and its own channels\' rules, never a handed-over channel\'s', async t => {
+  const b = await rulesBench(t)
+  for (const [method, id, body] of [
+    ['POST', '', { ruleType: 'deny', phonePattern: '*' }], ['PATCH', GLOBAL_RULE, { enabled: false }],
+    ['PATCH', RULE, { enabled: false }], ['DELETE', GLOBAL_RULE, undefined],
+  ]) {
+    assert.match(await b.rule('m1', method, id, body), /confirmation_required/)
+    await b.confirm('m1')
+  }
+  assert.equal(b.writes.length, 4)
+  for (const [method, id, body] of [
+    ['POST', '', { instanceId: OTHER_INSTANCE, ruleType: 'deny', phonePattern: '*' }], ['PATCH', OWNED_RULE, { enabled: false }],
+    ['PATCH', GLOBAL_RULE, { instanceId: OTHER_INSTANCE }], ['DELETE', OWNED_RULE, undefined],
+  ]) assert.match(await b.rule('m1', method, id, body), /another bot/)
+  assert.equal(b.writes.length, 4)
+})
+
+test('#1967 a confirmed card checks the rule again: a rule moved meanwhile is not changed', async t => {
+  const rules = structuredClone(RULES)
+  const b = await rulesBench(t, rules)
+  assert.match(await b.rule(b.botId, 'DELETE', OWNED_RULE), /confirmation_required/)
+  rules[OWNED_RULE].data.instanceId = null
+  await b.confirm(b.botId)
+  assert.deepEqual(b.writes, [])
+})
+
+test('#1967 the rule is read and changed on the same Omni when the link changes in between', async t => {
+  const b = await rulesBench(t)
+  assert.match(await b.rule(b.botId, 'DELETE', OWNED_RULE), /confirmation_required/)
+  const link = b.channels.omniLink()
+  // Another Omni after every rule read from here on.
+  const before = b.reads.length
+  b.channels.omniLink = () => ({ ...link, url: `https://omni${b.reads.length - before}.example.com` })
+  await b.confirm(b.botId)
+  assert.equal(b.writes.length, 1)
+  assert.equal(b.writes[0].origin, b.reads.at(-1).origin)
+})

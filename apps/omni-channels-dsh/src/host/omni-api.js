@@ -272,6 +272,8 @@ export function install(rt) {
 
   async function call(method, path, body, bot, target) {
     if (bot !== undefined && method !== 'GET') {
+      // The check's reads and the write go to one Omni, even when the link changes in between.
+      target ??= await omniTarget()
       const before = state.omniOwnership
       const ownership = await rawOwnership(bot, method, path, body, undefined, target)
       if (ownership || before !== state.omniOwnership) throw invalid(ownership ?? 'Channel ownership changed while this call waited.')
@@ -382,6 +384,7 @@ export function install(rt) {
   // dedicated bots may write only within their owned channels.
   const ChannelReply = z.object({ data: z.object({ instanceId: z.string().min(1) }).passthrough() })
   const MessageReply = z.object({ data: z.object({ chatId: z.string().min(1) }).passthrough() })
+  const RuleReply = z.object({ data: z.object({ id: z.string(), instanceId: z.string().min(1).nullable() }).passthrough() })
   const canonical = path => {
     let decoded
     try { decoded = decodeURIComponent(path) } catch { throw invalid('Invalid API path encoding.') }
@@ -409,8 +412,22 @@ export function install(rt) {
       if (!reply.ok || !parsed.success) return 'Could not resolve the channel for this call.'
       channels.add(parsed.data.data.instanceId)
     }
+    // An access rule belongs to the channel Omni stores on it, or to all of them (null, a global
+    // rule). It is read by the very id the call sends, so a path that spells it otherwise is
+    // refused, and a change may not take the rule off its channel (#1967).
+    let ruleScoped = method === 'POST' && route === '/access/rules' && nonEmptyText(body?.instanceId)
+    const ruleId = /^\/access\/rules\/([^/]+)/.exec(route)?.[1]
+    if (ruleId) {
+      if (path.split('?')[0] !== route) return 'Could not resolve the channel for this call.'
+      const reply = await call('GET', `/access/rules/${encodeURIComponent(ruleId)}`, undefined, undefined, target)
+      const parsed = RuleReply.safeParse(reply.data)
+      if (!reply.ok || !parsed.success || parsed.data.data.id !== ruleId) return 'Could not resolve the channel for this call.'
+      const { instanceId } = parsed.data.data
+      if (instanceId !== null) channels.add(instanceId)
+      ruleScoped = route === `/access/rules/${ruleId}` && instanceId !== null && (body?.instanceId === undefined || nonEmptyText(body.instanceId))
+    }
     // A caller-supplied instance on a global operation does not make it scoped.
-    const scoped = /^\/(instances\/[^/]+|chats\/[^/]+|messages\/(send(?:\/|$)|delete-channel$|edit-channel$|[^/]+\/))/.test(route)
+    const scoped = ruleScoped || /^\/(instances\/[^/]+|chats\/[^/]+|messages\/(send(?:\/|$)|delete-channel$|edit-channel$|[^/]+\/))/.test(route)
     if (![...channels].every(id => rt.canChannel(botId, id, 'write'))) return 'This channel belongs to another bot; this bot may only read it.'
     if ((!scoped || channels.size === 0) && botId !== rt.eventsBotId()) return 'This call cannot be scoped to an owned channel. Use a channel-scoped operation.'
     return undefined
