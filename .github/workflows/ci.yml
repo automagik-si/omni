@@ -32,7 +32,7 @@ jobs:
     # Run on every PR, including plugins/omni/** and changes to its CLI dependencies.
     # Merge queues must prove the same plugin contract on the combined tree.
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -54,7 +54,7 @@ jobs:
 
   secrets-scan:
     name: Secrets Scan (GitGuardian)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     # PRs are already covered by the GitGuardian GitHub App check. Keep this
     # action for push-time coverage only; running both on PRs can exhaust the
@@ -85,7 +85,7 @@ jobs:
 
   quality-gate:
     name: Quality Gate (typecheck + lint + test)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -398,7 +398,7 @@ jobs:
 
   pg-isolation-gate:
     name: PostgreSQL Isolation Gate (tenancy/RLS)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
 
     # WHY A SEPARATE JOB
@@ -506,7 +506,7 @@ jobs:
 
   remote-media-tests:
     name: Remote Media (S3/MinIO integration)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -582,7 +582,7 @@ jobs:
     # Its tests compose the team's runtime and client.js, from the Automagik release
     # apps/automagik.json pins, with its own.
     name: Omni channels for DSH (plugin tests)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -636,7 +636,7 @@ jobs:
     # Its tests compose all three runtimes and client bundles from this checkout, so the
     # channels plugin's own dependencies (zod) are installed too.
     name: Omni canvases for DSH (plugin tests)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -684,7 +684,7 @@ jobs:
 
   smoke-test:
     name: Smoke Test (Fresh Environment)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -823,7 +823,7 @@ jobs:
 
   promotion-pin-gate:
     name: Promotion Pin Gate (dev → main)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
