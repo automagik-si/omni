@@ -1149,6 +1149,8 @@ describe('runDoctor — pgserve-canonical check', () => {
     expect(state.savedServerConfigs[0]).toMatchObject({
       databaseUrl: 'postgresql://postgres:postgres@localhost:8432/omni',
       useCanonicalPgserve: true,
+      // The canonical URL replaces whatever the operator set (#1897).
+      databaseUrlExplicit: false,
     });
     // pm2 was relaunched (stop, then delete + start) so PGSERVE_EMBEDDED=false takes effect
     const pm2Cmds = state.pm2Calls.map((c) => c.args[0]);

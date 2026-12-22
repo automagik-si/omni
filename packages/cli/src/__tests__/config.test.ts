@@ -188,6 +188,35 @@ describe('Server Config Keys', () => {
   );
 });
 
+describe('server.databaseUrl explicit marker (#1897)', () => {
+  withSandbox();
+
+  const url = 'postgresql://postgres:postgres@localhost:5432/omni';
+
+  test('set marks the URL as explicit', () => {
+    setConfigValue('server.databaseUrl', url);
+    expect(loadServerConfig().databaseUrl).toBe(url);
+    expect(loadServerConfig().databaseUrlExplicit).toBe(true);
+  });
+
+  test('an empty value is not an explicit URL', () => {
+    setConfigValue('server.databaseUrl', url);
+    setConfigValue('server.databaseUrl', ' ');
+    expect(loadServerConfig().databaseUrlExplicit).toBe(false);
+  });
+
+  test('unset clears the marker, so the default URL is not taken for an explicit one', () => {
+    setConfigValue('server.databaseUrl', url);
+    deleteConfigValue('server.databaseUrl');
+    expect(loadServerConfig().databaseUrlExplicit).toBeUndefined();
+  });
+
+  test('setting another server field leaves the marker alone', () => {
+    setConfigValue('server.port', '9000');
+    expect(loadServerConfig().databaseUrlExplicit).toBeUndefined();
+  });
+});
+
 describe('server.natsHost', () => {
   withSandbox();
 

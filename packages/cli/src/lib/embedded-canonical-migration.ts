@@ -729,3 +729,8 @@ export async function migrateUnmountedEmbeddedToCanonical(opts: MigrateOptions =
 
 /** Re-export the constant so callers / tests can probe the same path. */
 export const EMBEDDED_PGSERVE_DATA_DIR = EMBEDDED_DIR;
+
+/** True when the old embedded PostgreSQL left a data directory (one with a `PG_VERSION` file). */
+export function hasEmbeddedPgserveData(dataDir: string = EMBEDDED_PGSERVE_DATA_DIR): boolean {
+  return existsSync(join(dataDir, 'PG_VERSION'));
+}
