@@ -79,6 +79,55 @@ test('sessionOwner exposes only the live omni-thread instructions of each owned 
   await run.stop()
 })
 
+test('an archived Session gets no instructions while its key waits to be cut, nor after that fails; its botId and label stay', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = answerState()
+  state.bots[ANSWER_MASTER].answer = { enabled: true, visibility: 'isolated' }
+  state.omniThreads = {
+    regular: record('regular', 'regular-session', { chatId: ELSEWHERE, channelId: OTHER_INSTANCE, notes: 'regular notes' }),
+    kept: record('kept', 'kept-session', { chatId: GROUP, channelId: OTHER_INSTANCE, notes: 'kept notes' }),
+  }
+  const run = await boot(t, homeFor(t, fakeOmni(), state), { stops: 'record', services: { permissionPresets: readOnlyPresets() } })
+  const child = await run.channels.threads.answerFor({ ownerBotId: ANSWER_MASTER, channelId: INSTANCE, chatId: CHAT })
+  run.channels.threads.byId(child.id).notes = 'child notes'
+  const { ownerOf } = run.stops
+  const kept = ownerOf('kept-session')
+  const { threadKeys } = run.channels
+  const revoke = threadKeys.revoke
+  for (const [threadId, sessionId, botId, notes] of [['regular', 'regular-session', 'm1', /regular notes/], [child.id, child.sessionId, ANSWER_MASTER, /child notes/]]) {
+    const before = ownerOf(sessionId)
+    const { label } = before
+    assert.match(before.instructions, notes)
+    const withheld = (when) => {
+      assert.ok(run.archived.includes(sessionId), when)
+      assert.equal(run.channels.threads.byId(threadId)?.sessionId, sessionId, when)
+      for (const [taken, owner] of [['before', before], ['after', ownerOf(sessionId)]]) {
+        assert.equal(owner.instructions, undefined, `${threadId}, taken ${taken} removal, ${when}`)
+        assert.deepEqual({ ...owner }, { botId, label }, when)
+        assert.equal(typeof Object.getOwnPropertyDescriptor(owner, 'instructions')?.get, 'function', when)
+      }
+      assert.match(kept.instructions, /kept notes/, when)
+      assert.match(ownerOf('kept-session').instructions, /kept notes/, when)
+    }
+
+    let fail
+    threadKeys.revoke = () => new Promise((_, reject) => { fail = reject })
+    const removal = assert.rejects(run.channels.threads.remove(threadId), /chat key could not be cut, so the thread stays: no answer/)
+    await until(() => fail !== undefined)
+    withheld('while the key waits')
+    fail(new Error('no answer'))
+    await removal
+    withheld('after the cut failed')
+
+    threadKeys.revoke = revoke
+    await run.channels.threads.remove(threadId)
+    assert.equal(ownerOf(sessionId), undefined)
+    assert.equal(before.instructions, undefined)
+  }
+  assert.match(kept.instructions, /kept notes/)
+  await run.stop()
+})
+
 test('on a Bot team without sessionOwner or noteStop nothing new is registered and a thread works as before', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const run = await boot(t, homeFor(t, fakeOmni()), { stops: 'none' })

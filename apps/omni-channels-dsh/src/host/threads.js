@@ -1233,6 +1233,8 @@ export function install(rt) {
       get() {
         if (!botId || thread.ownerBotId !== botId || thread.sessionId !== sessionId || byId(thread.id) !== thread) return undefined
         if (Object.values(threads()).some(other => other !== thread && valid(other) && other.sessionId === sessionId)) return undefined
+        // A removal archives the Session first; its record stays until the key is cut.
+        if (archivedIds(ctx).has(sessionId)) return undefined
         const ownsChannel = member => rt.canChannel(botId, member.channelId, 'write')
         const owned = isAnswerChild(thread)
           ? activeAnswer(thread) && thread.chatIds.length === 1
