@@ -5,7 +5,18 @@ language: en-US
 reviews:
   auto_review:
     enabled: false
+    auto_incremental_review: false
   review_status: false
+  review_progress: false
+  commit_status: false
+  slop_detection:
+    enabled: false
 
 chat:
   auto_reply: false
+
+issue_enrichment:
+  planning:
+    enabled: false
+    auto_planning:
+      enabled: false
