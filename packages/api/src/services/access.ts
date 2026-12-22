@@ -70,6 +70,33 @@ export class PairingRequestConsumedError extends Error {
 /** A phone-shaped platform id: 7 to 15 digits, no suffix. */
 const PHONE_SHAPED_ID = /^\d{7,15}$/;
 
+/** The JID suffixes that mark a phone number. `@lid` and `@g.us` ids are not phone numbers. */
+const PHONE_JID_SUFFIX = /@(?:s\.whatsapp\.net|c\.us)$/;
+
+/**
+ * A Brazilian mobile number, bare or as a phone JID: 55, area code, optional
+ * ninth digit, then the 8 digits it had before the ninth digit. Those start
+ * with 6-9; 2-5 is a landline, which has no other form.
+ */
+const BRAZILIAN_MOBILE = /^(\+?55[1-9]{2})(9?)([6-9]\d{7}(?:@s\.whatsapp\.net|@c\.us)?)$/;
+
+/** A wildcard pattern that can only be written without the ninth digit. */
+const PATTERN_WITHOUT_NINTH_DIGIT = /^55[1-9]{2}[6-8]/;
+
+/**
+ * The same Brazilian mobile number with the ninth digit added or removed, or
+ * undefined for any other id. Unlike `computeWaid` (@omni/core), which gives
+ * the one form WhatsApp stores per area code, this goes both ways: a rule and
+ * a sender may each carry either form (#1968).
+ */
+function otherBrazilianMobileForm(id: string): { id: string; hasNinthDigit: boolean } | undefined {
+  const [, prefix, ninthDigit, rest] = id.match(BRAZILIAN_MOBILE) ?? [];
+  if (!prefix || !rest) return undefined;
+  return ninthDigit
+    ? { id: `${prefix}${rest}`, hasNinthDigit: false }
+    : { id: `${prefix}9${rest}`, hasNinthDigit: true };
+}
+
 /** The sender ids the access fallback chain tries, in order. */
 export interface AccessFallbackCandidates {
   /** The event's `from` (`''` when absent). */
@@ -834,7 +861,8 @@ export class AccessService {
   }
 
   /**
-   * Check if a rule matches a platform user ID
+   * Check if a rule matches a platform user ID. The 12- and 13-digit forms of
+   * one Brazilian mobile number match the same rule (#1968).
    */
   private ruleMatches(rule: AccessRule, platformUserId: string): boolean {
     // Exact match on platformUserId (normalize JIDs by stripping @suffix)
@@ -843,19 +871,44 @@ export class AccessService {
       if (normalizeJid(rule.platformUserId) === normalizeJid(platformUserId)) {
         return true;
       }
+      const stripPhoneSuffix = (id: string) => id.replace(PHONE_JID_SUFFIX, '');
+      const otherForm = otherBrazilianMobileForm(stripPhoneSuffix(platformUserId));
+      if (otherForm && stripPhoneSuffix(rule.platformUserId) === otherForm.id) {
+        return true;
+      }
     }
 
     // Phone pattern match (supports wildcards)
-    if (rule.phonePattern) {
-      const normalizedPattern = this.normalizePhone(rule.phonePattern);
-      const normalizedUserId = this.normalizePhone(platformUserId);
-      // Escape regex metacharacters except *, then replace * with .*
-      const escaped = normalizedPattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-      const pattern = escaped.replace(/\*/g, '.*');
-      const regex = new RegExp(`^${pattern}$`);
-      return regex.test(normalizedUserId);
-    }
+    return rule.phonePattern ? this.phonePatternMatches(rule.phonePattern, platformUserId) : false;
+  }
 
-    return false;
+  /**
+   * Match a phone pattern against the id as received, then without its phone
+   * JID suffix, then against the other form of a Brazilian mobile number.
+   */
+  private phonePatternMatches(phonePattern: string, platformUserId: string): boolean {
+    const normalizedPattern = this.normalizePhone(phonePattern);
+    const normalizedUserId = this.normalizePhone(platformUserId);
+    // Escape regex metacharacters except *, then replace * with .*
+    const escaped = normalizedPattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = escaped.replace(/\*/g, '.*');
+    const regex = new RegExp(`^${pattern}$`);
+
+    const matchesId = (id: string) => regex.test(id) || regex.test(id.replace(PHONE_JID_SUFFIX, ''));
+    if (matchesId(normalizedUserId)) return true;
+
+    const otherForm = otherBrazilianMobileForm(normalizedUserId);
+    if (!otherForm) return false;
+    // `55DD96*` means the 13-digit numbers 55 DD 9 6…. Trying the 12-digit form
+    // of 55 DD 9 96… against it would let in numbers the pattern does not name,
+    // so a wildcard sees that form only when it is clearly written without the nine.
+    if (
+      normalizedPattern.includes('*') &&
+      !otherForm.hasNinthDigit &&
+      !PATTERN_WITHOUT_NINTH_DIGIT.test(normalizedPattern)
+    ) {
+      return false;
+    }
+    return matchesId(otherForm.id);
   }
 }
