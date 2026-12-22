@@ -316,6 +316,97 @@ describe('AccessService', () => {
   });
 
   // ============================================================================
+  // Brazilian ninth digit and phone JIDs (#1968)
+  // ============================================================================
+
+  describe('Brazilian ninth digit (#1968)', () => {
+    const WITH_NINE = '5531988887777';
+    const WITHOUT_NINE = '553188887777';
+    type Criteria = Partial<Pick<AccessRule, 'platformUserId' | 'phonePattern'>>;
+
+    /** Whether the rule decides for this user: an allow rule and a deny rule must agree. */
+    async function matches(criteria: Criteria, userId: string): Promise<boolean> {
+      const allow = new AccessService(createMockDb([createRule({ ruleType: 'allow', ...criteria })]), null);
+      const deny = new AccessService(createMockDb([createRule({ ruleType: 'deny', ...criteria })]), null);
+      const allowed = (await allow.checkAccess(createInstance('allowlist'), userId, 'whatsapp')).allowed;
+      const denied = !(await deny.checkAccess(createInstance('blocklist'), userId, 'whatsapp')).allowed;
+      expect(allowed).toBe(denied);
+      expect((await allow.evaluateAccess(createInstance('allowlist'), userId, 'whatsapp')).allowed).toBe(allowed);
+      return allowed;
+    }
+
+    const matching: [string, Criteria, string][] = [
+      ['13-digit id, 12-digit JID', { platformUserId: WITH_NINE }, `${WITHOUT_NINE}@s.whatsapp.net`],
+      ['13-digit JID id, bare 12-digit user', { platformUserId: `${WITH_NINE}@s.whatsapp.net` }, WITHOUT_NINE],
+      ['12-digit id, 13-digit JID', { platformUserId: WITHOUT_NINE }, `${WITH_NINE}@s.whatsapp.net`],
+      ['12-digit @c.us id, bare 13-digit user', { platformUserId: `${WITHOUT_NINE}@c.us` }, WITH_NINE],
+      ['area code below 31', { platformUserId: '5511988887777' }, '551188887777'],
+      ['old number that itself starts with 9', { platformUserId: '5531996667777' }, '553196667777'],
+      ['13-digit pattern, 12-digit JID', { phonePattern: `+${WITH_NINE}` }, `${WITHOUT_NINE}@s.whatsapp.net`],
+      ['12-digit pattern, 13-digit JID', { phonePattern: `+${WITHOUT_NINE}` }, `${WITH_NINE}@s.whatsapp.net`],
+      [
+        'pattern with a suffix, other form',
+        { phonePattern: `${WITH_NINE}@s.whatsapp.net` },
+        `${WITHOUT_NINE}@s.whatsapp.net`,
+      ],
+      ['wildcard with the nine, 12-digit user', { phonePattern: '+5531988*' }, WITHOUT_NINE],
+      ['wildcard without the nine, 13-digit user', { phonePattern: '+553188*' }, WITH_NINE],
+    ];
+    test.each(matching)('matches: %s', async (_name, criteria, userId) => {
+      expect(await matches(criteria, userId)).toBe(true);
+    });
+
+    const notMatching: [string, Criteria, string][] = [
+      ['another subscriber', { platformUserId: WITH_NINE }, '553188887778'],
+      ['another area code', { platformUserId: WITH_NINE }, '553288887777'],
+      ['landline, 13-digit id', { platformUserId: '5531932345678' }, '553132345678'],
+      ['landline, 12-digit id', { platformUserId: '553132345678' }, '5531932345678'],
+      ['landline, 13-digit pattern', { phonePattern: '5531932345678' }, '553132345678'],
+      ['landline, 12-digit wildcard', { phonePattern: '553132*' }, '5531932345678'],
+      ['non-Brazilian number', { platformUserId: '4431988887777' }, '443188887777'],
+      ['non-Brazilian pattern', { phonePattern: '4431988887777' }, '443188887777'],
+      ['invalid area code', { platformUserId: '5501988887777' }, '550188887777'],
+      ['LID user', { platformUserId: WITH_NINE }, `${WITHOUT_NINE}@lid`],
+      ['LID rule', { platformUserId: `${WITH_NINE}@lid` }, WITHOUT_NINE],
+      ['group user', { platformUserId: WITH_NINE }, `${WITHOUT_NINE}@g.us`],
+      ['group rule', { platformUserId: `${WITH_NINE}@g.us` }, WITHOUT_NINE],
+      ['LID user, pattern', { phonePattern: WITH_NINE }, `${WITHOUT_NINE}@lid`],
+      ['group user, wildcard', { phonePattern: '5531988*' }, `${WITHOUT_NINE}@g.us`],
+      // 55 31 9 6… is a 13-digit prefix: it must not take in 55 31 9 96….
+      ['wildcard that starts at the nine', { phonePattern: '553196*' }, '5531996667777'],
+    ];
+    test.each(notMatching)('does not match: %s', async (_name, criteria, userId) => {
+      expect(await matches(criteria, userId)).toBe(false);
+    });
+
+    test('phonePattern reads a phone JID like the bare number', async () => {
+      expect(await matches({ phonePattern: '+14155550123' }, '14155550123@s.whatsapp.net')).toBe(true);
+      expect(await matches({ phonePattern: '+1415*0123' }, '14155550123@c.us')).toBe(true);
+    });
+
+    test('phonePattern does not read a LID or group JID as a number', async () => {
+      expect(await matches({ phonePattern: '54958418317348' }, '54958418317348@lid')).toBe(false);
+      expect(await matches({ phonePattern: '120363025' }, '120363025@g.us')).toBe(false);
+    });
+
+    test('patterns with an @suffix keep their meaning', async () => {
+      expect(await matches({ phonePattern: '+14155550123@s.whatsapp.net' }, '14155550123@s.whatsapp.net')).toBe(true);
+      expect(await matches({ phonePattern: '*@s.whatsapp.net' }, WITH_NINE)).toBe(false);
+      expect(await matches({ phonePattern: '*@s.whatsapp.net' }, `${WITH_NINE}@lid`)).toBe(false);
+    });
+
+    test('rule order still decides: an equivalent rule ahead of the exact one wins', async () => {
+      const rules = [
+        createRule({ id: 'high', ruleType: 'deny', platformUserId: WITH_NINE, priority: 10 }),
+        createRule({ id: 'low', ruleType: 'allow', platformUserId: WITHOUT_NINE, priority: 5 }),
+      ];
+      const service = new AccessService(createMockDb(rules), null);
+      const result = await service.checkAccess(createInstance('allowlist'), WITHOUT_NINE, 'whatsapp');
+      expect(result.rule?.id).toBe('high');
+    });
+  });
+
+  // ============================================================================
   // Priority & Tie-breaking Tests
   // ============================================================================
 
