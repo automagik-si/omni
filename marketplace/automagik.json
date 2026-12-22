@@ -98,6 +98,19 @@
       },
       "versions": [
         {
+          "version": "2.261222.7",
+          "publishTimestamp": 1797980049,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/automagik-dev/omni",
+            "commit": "0ba382fcae7bf5202cee7cdb2ab8099e4ba52730",
+            "path": "apps/omni-channels-dsh"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+          }
+        },
+        {
           "version": "2.261214.1",
           "publishTimestamp": 1797217275,
           "source": {
