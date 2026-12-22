@@ -1220,12 +1220,16 @@ export class AscFlowPlugin extends BaseChannelPlugin {
       }
       // A file with no caption has no bubble of its own: say what happened
       // rather than leave the beneficiary looking at nothing.
-      const texto = turn.bubbles.length > 0 ? turn.bubbles : [OUTBOUND_MEDIA_FALLBACK_TEXT];
+      const texto = turn.lastBubble || OUTBOUND_MEDIA_FALLBACK_TEXT;
+      // Its buttons go down with the file, so their labels join the text.
+      const fallback = textFallbackOf(texto, null, turn.message.content.buttons);
+      const pushedBubbles = [...turn.bubbles.slice(0, -1), fallback];
+      const labelled = fallback !== texto;
       return {
-        delivered: (await this.pushBubbles(state, cod, texto)) > 0,
+        delivered: (await this.pushBubbles(state, cod, pushedBubbles)) > 0,
         interactiveSent: false,
-        bubbles: turn.bubbles,
-        lastBubble: turn.lastBubble,
+        bubbles: labelled ? pushedBubbles : turn.bubbles,
+        lastBubble: labelled ? fallback : turn.lastBubble,
       };
     }
 
