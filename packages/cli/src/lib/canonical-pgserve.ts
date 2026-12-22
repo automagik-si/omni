@@ -33,6 +33,7 @@ import { type ServerConfig, loadServerConfig } from '../config.js';
 import * as output from '../output.js';
 import { buildEmbeddedDatabaseUrl, resolvePgservePort } from '../runtime-env.js';
 import { canonicalPgserveInstallHint, resolvePgserveBinary } from './canonical-pgserve-binary.js';
+import { EMBEDDED_PGSERVE_DATA_DIR, hasEmbeddedPgserveData } from './embedded-canonical-migration.js';
 import { resolvePgserveSocketDir } from './pgserve-transport.js';
 import { ensureOmniScopedRole } from './role-cutover.js';
 
@@ -371,9 +372,12 @@ export interface ResolveCanonicalPgserveOptions {
 export interface ResolveCanonicalPgserveDeps {
   setupCanonicalPgserve?: () => Promise<string | null>;
   loadServerConfig?: () => ServerConfig;
+  hasEmbeddedData?: () => boolean;
 }
 
-export type CanonicalPgserveResolution = { ok: true; useCanonicalPgserve: boolean } | { ok: false; reason: string };
+export type CanonicalPgserveResolution =
+  /** `embeddedDataHint` is set when this run left an embedded install whose data is still in the old directory. */
+  { ok: true; useCanonicalPgserve: boolean; embeddedDataHint?: string } | { ok: false; reason: string };
 
 /**
  * Resolve the PostgreSQL backend for `omni install` and mutate `cfg.databaseUrl`
@@ -401,6 +405,7 @@ export async function resolveCanonicalPgservePreference(
 
   const readServerConfig = deps.loadServerConfig ?? loadServerConfig;
   const runSetup = deps.setupCanonicalPgserve ?? setupCanonicalPgserve;
+  let leavesEmbedded = false;
 
   if (isReinstall) {
     const existing = readServerConfig();
@@ -415,10 +420,11 @@ export async function resolveCanonicalPgservePreference(
       output.raw('');
       return { ok: true, useCanonicalPgserve: false };
     }
+    leavesEmbedded = existing.useCanonicalPgserve !== true;
     output.raw(
-      existing.useCanonicalPgserve === true
-        ? '  Canonical pgserve mode (preserved from previous install)'
-        : '  Canonical pgserve mode (upgrading previous embedded setting)',
+      leavesEmbedded
+        ? '  Canonical pgserve mode (upgrading previous embedded setting)'
+        : '  Canonical pgserve mode (preserved from previous install)',
     );
   } else {
     output.raw('  Canonical pgserve mode (default for new installs)');
@@ -437,6 +443,10 @@ export async function resolveCanonicalPgservePreference(
   output.raw(`    ✓ omni-api will connect to ${url}`);
   output.raw('    ✓ embedded pgserve will be skipped (PGSERVE_EMBEDDED=false)');
   output.raw('');
+  if (leavesEmbedded && (deps.hasEmbeddedData ?? hasEmbeddedPgserveData)()) {
+    const embeddedDataHint = `Data from the old embedded PostgreSQL is still at ${EMBEDDED_PGSERVE_DATA_DIR}.\n  This install did not copy it to the new database. To copy it, run: omni doctor --fix`;
+    return { ok: true, useCanonicalPgserve: true, embeddedDataHint };
+  }
   return { ok: true, useCanonicalPgserve: true };
 }
 

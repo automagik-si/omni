@@ -180,6 +180,100 @@ describe('outbound media', () => {
   });
 });
 
+describe('outbound media with buttons that degrades to text keeps the labels', () => {
+  const refused = () => jsonResponse({ cod_error: 1, msg: 'nao' }, 400);
+  const buttons = [{ text: 'Confirmar' }, { text: 'Cancelar' }];
+  const image = () => ({ type: 'image', localPath: fileWith('b.jpg', Buffer.from('jpg')), mimeType: 'image/jpeg' });
+  const missing = () => ({ type: 'image', localPath: join(dir, 'nao-existe.jpg') });
+  const pushed = () => of('/callbackFlowMsg').map((c) => c.body.msg_usuario);
+
+  it('adds the labels to the last caption bubble when the platform refuses the file', async () => {
+    await boot({ '/mensagem': refused });
+    const result = await send({ ...image(), caption: 'Segue o guia.\n\nPodemos marcar?', buttons });
+
+    expect(result.success).toBe(true);
+    expect(of('/mensagem')).toHaveLength(1);
+    const sent = ['Segue o guia.', 'Podemos marcar?\n\n- Confirmar\n- Cancelar'];
+    expect(pushed()).toEqual(sent);
+    expect(ready('42')).toMatchObject({ resposta: '', bolhas: sent });
+  });
+
+  it('keeps the file notice and adds the labels when a refused file has no caption', async () => {
+    await boot({ '/mensagem': refused });
+    const result = await send({ ...image(), buttons });
+
+    expect(result.success).toBe(true);
+    const sent = ['[não foi possível enviar o arquivo]\n\n- Confirmar\n- Cancelar'];
+    expect(pushed()).toEqual(sent);
+    expect(ready('42')).toMatchObject({ resposta: '', bolhas: sent });
+  });
+
+  it('adds only the labels the caption does not list', async () => {
+    await boot({ '/mensagem': refused });
+    await send({ ...image(), caption: 'Podemos marcar?\n1. Confirmar', buttons });
+
+    expect(pushed()).toEqual(['Podemos marcar?\n1. Confirmar\n\n- Cancelar']);
+  });
+
+  it('leaves a caption that lists every label as it is', async () => {
+    await boot({ '/mensagem': refused });
+    const caption = 'Podemos marcar?\n1. Confirmar\n2. Cancelar';
+    await send({ ...image(), caption, buttons });
+
+    expect(pushed()).toEqual([caption]);
+    expect(ready('42')).toMatchObject({ bolhas: [caption] });
+  });
+
+  it('answers the poll with the labels when the text push is refused too', async () => {
+    await boot({ '/mensagem': refused, '/callbackFlowMsg': refused });
+    const result = await send({ ...image(), caption: 'Podemos marcar?', buttons });
+
+    expect(result.success).toBe(true);
+    const sent = 'Podemos marcar?\n\n- Confirmar\n- Cancelar';
+    expect(ready('42')).toMatchObject({ resposta: sent, bolhas: [sent] });
+  });
+
+  it('leaves a refused file without buttons as it was', async () => {
+    await boot({ '/mensagem': refused });
+    await send({ ...image(), caption: 'Segue o guia.\n\nAté logo.' });
+
+    expect(pushed()).toEqual(['Segue o guia.', 'Até logo.']);
+    expect(ready('42')).toMatchObject({ resposta: '', bolhas: ['Segue o guia.', 'Até logo.'] });
+  });
+
+  it('leaves a refused file without caption or buttons as it was', async () => {
+    await boot({ '/mensagem': refused });
+    await send(image());
+
+    expect(pushed()).toEqual(['[não foi possível enviar o arquivo]']);
+    expect(ready('42')).toMatchObject({ resposta: '', bolhas: [] });
+  });
+
+  it('sends the caption with native buttons when the file cannot be read', async () => {
+    await boot();
+    await send({ ...missing(), caption: 'Podemos marcar?', buttons });
+
+    expect(of('/mensagem')).toHaveLength(0);
+    expect(of('/sendMsgInterativaAvancado')[0]?.body.msg_interativa_parametros).toMatchObject({
+      mensagem: 'Podemos marcar?',
+      button: ['Confirmar', 'Cancelar'],
+    });
+    expect(pushed()).toEqual([]);
+  });
+
+  it.each([
+    ['with a caption', 'Podemos marcar?', 'Podemos marcar?'],
+    ['without a caption', undefined, '[não foi possível enviar o arquivo]'],
+  ])('adds the labels when the file cannot be read and the buttons are refused, %s', async (_case, caption, lead) => {
+    await boot({ '/sendMsgInterativaAvancado': refused });
+    await send({ ...missing(), caption, buttons });
+
+    const sent = [`${lead}\n\n- Confirmar\n- Cancelar`];
+    expect(pushed()).toEqual(sent);
+    expect(ready('42')).toMatchObject({ resposta: '', bolhas: sent });
+  });
+});
+
 describe('outbound location and contact', () => {
   it('maps a location onto localizacao', async () => {
     await boot();

@@ -31,6 +31,7 @@ import {
   saveServerConfig,
   setConfigValue,
 } from '../config.js';
+import * as installHelpers from '../install-helpers.js';
 import {
   buildSystemdNatsUnit,
   natsBindDriftWarning,
@@ -38,6 +39,7 @@ import {
   resolveManagedNatsHost,
 } from '../install-helpers.js';
 import { canonicalPgserveInstallHint } from '../lib/canonical-pgserve-binary.js';
+import * as embeddedMigration from '../lib/embedded-canonical-migration.js';
 import { NATS_BINARY_PATH } from '../nats-install.js';
 import { buildNatsServerArgs } from '../nats-server-args.js';
 import * as output from '../output.js';
@@ -491,6 +493,101 @@ describe('buildAgentHandoffBlock — incomplete install (#1845)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Managed NATS online check (#1896) — stubbed `pm2 jlist` and a fake clock
+// ---------------------------------------------------------------------------
+
+type NatsStatus = { status: string; restart_time?: number; pid?: number };
+
+/**
+ * Deps for `checkManagedNatsOnline` where `pm2 jlist` answers from `at(ms)`,
+ * the milliseconds since the check began. `sleep` only moves the fake clock.
+ */
+function fakeNatsPm2(at: (ms: number) => NatsStatus | null, portOwner: number | null = null) {
+  let clock = 0;
+  return {
+    elapsed: () => clock,
+    deps: {
+      capturePm2: async (...args: string[]) => {
+        expect(args).toEqual(['jlist']);
+        const nats = at(clock);
+        const list = [{ name: 'omni-api', pid: 1, pm2_env: { status: 'online', restart_time: 7 } }] as unknown[];
+        if (nats) list.push({ name: 'omni-nats', pid: nats.pid ?? 4100, pm2_env: nats });
+        return { code: 0, stdout: JSON.stringify(list) };
+      },
+      findPortOwner: async (port: number) => {
+        expect(port).toBe(4222);
+        return portOwner;
+      },
+      sleep: async (ms: number) => {
+        clock += ms;
+      },
+      now: () => clock,
+    },
+  };
+}
+
+describe('checkManagedNatsOnline (#1896)', () => {
+  test('healthy: online for the whole window without a restart', async () => {
+    const pm2 = fakeNatsPm2(() => ({ status: 'online', restart_time: 0 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toBeNull();
+    expect(pm2.elapsed()).toBe(5000);
+  });
+
+  test('launching counts from the first online reading', async () => {
+    const pm2 = fakeNatsPm2((ms) => ({ status: ms < 2000 ? 'launching' : 'online', restart_time: 0 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toBeNull();
+    expect(pm2.elapsed()).toBe(7000);
+  });
+
+  test('crash loop: online for a moment, then waiting restart', async () => {
+    const pm2 = fakeNatsPm2((ms) => ({ status: ms < 500 ? 'online' : 'waiting restart', restart_time: 0 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toContain('waiting restart');
+  });
+
+  test('crash loop: every reading says online, but the restart counter grows', async () => {
+    const pm2 = fakeNatsPm2((ms) => ({ status: 'online', restart_time: ms < 3000 ? 0 : 1 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toContain('restarted');
+  });
+
+  test('an old restart count alone is not a crash loop', async () => {
+    const pm2 = fakeNatsPm2(() => ({ status: 'online', restart_time: 3 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toBeNull();
+  });
+
+  test('errored fails on the first reading', async () => {
+    const pm2 = fakeNatsPm2(() => ({ status: 'errored', restart_time: 0 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toContain('errored');
+    expect(pm2.elapsed()).toBe(0);
+  });
+
+  test('a process that comes online late still gets the whole window', async () => {
+    const pm2 = fakeNatsPm2((ms) => ({ status: ms < 14_000 ? 'launching' : 'online', restart_time: 0 }));
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toBeNull();
+    expect(pm2.elapsed()).toBe(19_000);
+  });
+
+  test('gives up after the time limit when pm2 never lists the process', async () => {
+    const pm2 = fakeNatsPm2(() => null);
+    expect(await installHelpers.checkManagedNatsOnline(pm2.deps)).toContain('not listed');
+    expect(pm2.elapsed()).toBe(15000);
+  });
+
+  test('gives up after the time limit when pm2 jlist cannot be read', async () => {
+    const pm2 = fakeNatsPm2(() => null);
+    const deps = { ...pm2.deps, capturePm2: async () => ({ code: 0, stdout: 'not json' }) };
+    expect(await installHelpers.checkManagedNatsOnline(deps)).toContain('not listed');
+    expect(pm2.elapsed()).toBe(15000);
+  });
+
+  test('names the process that holds port 4222 only when it is not the managed one', async () => {
+    const crashed = () => ({ status: 'waiting restart', restart_time: 0, pid: 4100 });
+    expect(await installHelpers.checkManagedNatsOnline(fakeNatsPm2(crashed, 999).deps)).toContain('pid 999');
+    expect(await installHelpers.checkManagedNatsOnline(fakeNatsPm2(crashed, 4100).deps)).not.toContain('pid');
+    expect(await installHelpers.checkManagedNatsOnline(fakeNatsPm2(crashed, null).deps)).not.toContain('pid');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // runInstall — fail-closed DB prerequisite (#1844) and health checks (#1845)
 // ---------------------------------------------------------------------------
 
@@ -557,6 +654,8 @@ describe('runInstall — fail-closed database prerequisite (#1844) and health ve
       runPm2: async () => 0,
       capturePm2: async () => ({ code: 0, stdout: '' }),
       startManagedNats: async () => 0,
+      checkManagedNats: async () => null,
+      hasEmbeddedData: () => false,
       waitForHealth: async () => true,
       fileExists: () => true,
       ensureLogDir: () => {},
@@ -848,6 +947,96 @@ describe('runInstall — fail-closed database prerequisite (#1844) and health ve
     expect(out).toContain('omni-api');
     expect(out.toLowerCase()).toContain('incomplete');
     expect(out).not.toContain('is installed');
+  });
+
+  test('#1896: a crash-looping omni-nats fails the install even when the API is healthy', async () => {
+    const pm2 = fakeNatsPm2((ms) => ({ status: ms < 500 ? 'online' : 'waiting restart', restart_time: 0 }), 999);
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        checkManagedNats: () => installHelpers.checkManagedNatsOnline(pm2.deps),
+        waitForHealth: async () => true,
+      }),
+    );
+
+    expect(process.exitCode).toBe(1);
+    const out = allOutput();
+    expect(out).toContain('failed components: omni-nats (managed NATS did not start');
+    expect(out).toContain('port 4222 is held by pid 999');
+    expect(out.toLowerCase()).toContain('install is incomplete');
+    expect(out).not.toContain('is installed');
+  });
+
+  test('#1896: the online check is skipped when pm2 start itself failed', async () => {
+    let checked = false;
+    await invokeRunInstall(
+      {},
+      makeDeps({
+        startManagedNats: async () => 1,
+        checkManagedNats: async () => {
+          checked = true;
+          return null;
+        },
+      }),
+    );
+    expect(checked).toBe(false);
+    expect(process.exitCode).toBe(1);
+    expect(allOutput()).toContain('omni-nats (pm2 start failed)');
+  });
+
+  const reinstall = async () => ({ isReinstall: true, hasConfig: true, hasPm2Process: false, hasDataDir: false });
+
+  test('#1886: switching an embedded install to canonical points to omni doctor --fix when embedded data exists', async () => {
+    saveServerConfig({
+      databaseUrl: 'postgresql://postgres:postgres@localhost:8432/omni',
+      useCanonicalPgserve: false,
+    });
+    await invokeRunInstall({}, makeDeps({ detectReinstall: reinstall, hasEmbeddedData: () => true }));
+
+    expect(process.exitCode).toBe(0);
+    expect(warnLines.join('\n')).toContain('omni doctor --fix');
+    expect(allOutput()).toContain('is installed');
+
+    // The config is canonical now: a second run is not a switch, so no hint.
+    warnLines = [];
+    await invokeRunInstall({}, makeDeps({ detectReinstall: reinstall, hasEmbeddedData: () => true }));
+    expect(warnLines.join('\n')).not.toContain('omni doctor --fix');
+  });
+
+  test('#1886: no hint without embedded data, on a fresh install, or with an external database', async () => {
+    saveServerConfig({
+      databaseUrl: 'postgresql://postgres:postgres@localhost:8432/omni',
+      useCanonicalPgserve: false,
+    });
+    await invokeRunInstall({}, makeDeps({ detectReinstall: reinstall, hasEmbeddedData: () => false }));
+    await invokeRunInstall({}, makeDeps({ hasEmbeddedData: () => true }));
+    await invokeRunInstall(
+      { databaseUrl: 'postgresql://omni:secret@db.example.com:5432/omni' },
+      makeDeps({ detectReinstall: reinstall, hasEmbeddedData: () => true }),
+    );
+    expect(warnLines.join('\n')).not.toContain('omni doctor --fix');
+  });
+
+  test('#1886: embedded data means a data directory with PG_VERSION, as in the doctor check', () => {
+    const dir = join(sandboxDir as string, 'pgserve');
+    expect(embeddedMigration.hasEmbeddedPgserveData(dir)).toBe(false);
+    mkdirSync(dir);
+    expect(embeddedMigration.hasEmbeddedPgserveData(dir)).toBe(false);
+    writeFileSync(join(dir, 'PG_VERSION'), '17\n');
+    expect(embeddedMigration.hasEmbeddedPgserveData(dir)).toBe(true);
+  });
+
+  test('#1897: a plain reinstall keeps a legacy-looking URL set with omni config set', async () => {
+    const url = 'postgresql://postgres:postgres@localhost:5432/omni';
+    saveServerConfig({ port: 8882 });
+    setConfigValue('server.databaseUrl', url);
+    await invokeRunInstall({}, makeDeps({ detectReinstall: reinstall, setupCanonicalPgserve: async () => null }));
+
+    expect(process.exitCode).toBe(0);
+    const saved = loadServerConfig();
+    expect(saved.databaseUrl).toBe(url);
+    expect(saved.useCanonicalPgserve).toBe(false);
+    expect(saved.databaseUrlExplicit).toBe(true);
   });
 
   test('#1845: healthy install retains "is installed" handoff and exits 0', async () => {

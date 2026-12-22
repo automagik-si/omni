@@ -31,7 +31,7 @@ export interface ServerConfig {
    * embedded mode continues. Operators migrate via `omni doctor --fix`.
    */
   useCanonicalPgserve?: boolean;
-  /** True when `databaseUrl` was explicitly supplied via `omni install --database-url`. */
+  /** True when the operator chose `databaseUrl`: `omni install --database-url` or `omni config set`. */
   databaseUrlExplicit?: boolean;
   /**
    * Bind address of the CLI-managed nats-server (`-a`), used by `omni start`,
@@ -585,6 +585,10 @@ function setServerField(config: Config, field: keyof ServerConfig, value: string
   } else if (field === 'login') {
     if (value !== 'on' && value !== 'off') throw new Error(`Invalid login value ${JSON.stringify(value)}: on or off.`);
     config.server.login = value;
+  } else if (field === 'databaseUrl') {
+    config.server.databaseUrl = value;
+    // `omni install` keeps an explicit URL even when it equals an old embedded default.
+    config.server.databaseUrlExplicit = value.trim().length > 0;
   } else {
     (config.server as Record<string, unknown>)[field] = value;
   }
@@ -638,6 +642,8 @@ export function deleteConfigValue(key: ConfigKey): void {
     const field = key.slice('server.'.length) as keyof ServerConfig;
     if (config.server) {
       (config.server as Record<string, unknown>)[field] = undefined;
+      // Without a stored URL the default applies, and nobody chose that one.
+      if (field === 'databaseUrl') config.server.databaseUrlExplicit = undefined;
       // Clean up empty server object
       if (Object.values(config.server).every((v) => v === undefined)) {
         config.server = undefined;

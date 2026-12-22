@@ -66,7 +66,7 @@ import {
   saveServerConfig,
 } from '../config.js';
 import { getHealthCheckUrl } from '../health.js';
-import { PM2_LOGROTATE_SETTINGS, natsBindDriftWarning } from '../install-helpers.js';
+import { PM2_LOGROTATE_SETTINGS, findPortOwner, natsBindDriftWarning } from '../install-helpers.js';
 import {
   type EmbeddedDumpResult,
   dumpEmbeddedDb,
@@ -77,6 +77,7 @@ import {
 import {
   EMBEDDED_PGSERVE_DATA_DIR,
   type MigrationResult,
+  hasEmbeddedPgserveData,
   migrateUnmountedEmbeddedToCanonical,
 } from '../lib/embedded-canonical-migration.js';
 import * as output from '../output.js';
@@ -459,25 +460,7 @@ function productionDeps(): DoctorDeps {
     getCanonicalPgserveDataDir,
     migrateEmbeddedData: (canonicalPort: number) => migrateUnmountedEmbeddedToCanonical({ canonicalPort }),
     saveServerConfig,
-    findPortOwner: async (port: number): Promise<number | null> => {
-      // `ss -tlnpH "sport = :PORT"` always present on modern Linux; lsof
-      // is not. Output looks like:
-      //   LISTEN 0 4096 *:4222 *:* users:(("nats-server",pid=2342077,fd=4))
-      // We only care about the first pid= match.
-      try {
-        const proc = Bun.spawn(['ss', '-tlnpH', `sport = :${port}`], {
-          stdout: 'pipe',
-          stderr: 'ignore',
-        });
-        const stdout = await new Response(proc.stdout).text();
-        const exitCode = await proc.exited;
-        if (exitCode !== 0) return null;
-        const match = stdout.match(/pid=(\d+)/);
-        return match ? Number.parseInt(match[1], 10) : null;
-      } catch {
-        return null;
-      }
-    },
+    findPortOwner,
     processKill: (pid: number, signal: 'SIGTERM' | 'SIGKILL'): boolean => {
       try {
         process.kill(pid, signal);
@@ -604,7 +587,7 @@ async function checkEmbeddedDataOrphaned(deps: DoctorDeps): Promise<CheckResult>
   if (serverConfig.useCanonicalPgserve !== true) {
     return { id: 'embedded-data-orphaned', level: 'OK', detail: 'embedded mode — no orphan check needed' };
   }
-  if (!existsSync(join(EMBEDDED_PGSERVE_DATA_DIR, 'PG_VERSION'))) {
+  if (!hasEmbeddedPgserveData()) {
     return { id: 'embedded-data-orphaned', level: 'OK', detail: 'no embedded data dir present' };
   }
   // If canonical isn't reachable we can't say either way — defer to
@@ -1045,7 +1028,7 @@ async function fixPgserveCanonical(deps: DoctorDeps): Promise<string> {
   // Step 3: point config at canonical BEFORE bringing omni-api up there, so a
   // relaunch hiccup leaves the operator on canonical (the only runnable state
   // for this build) rather than half-migrated.
-  deps.saveServerConfig({ databaseUrl: url, useCanonicalPgserve: true });
+  deps.saveServerConfig({ databaseUrl: url, useCanonicalPgserve: true, databaseUrlExplicit: false });
 
   // Step 4: relaunch omni-api on canonical — startup runs the drizzle
   // migrations, creating the schema the data copy needs. delete + start (not
