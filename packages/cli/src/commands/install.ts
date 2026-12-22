@@ -21,6 +21,7 @@ import {
 } from '../config.js';
 import { DEFAULT_API_PORT, HEALTH_TIMEOUT_MS, waitForHealth } from '../health.js';
 import {
+  checkManagedNatsOnline,
   startManagedNats as defaultStartManagedNats,
   detectReinstall,
   installPm2Logrotate,
@@ -69,6 +70,8 @@ export interface InstallDeps {
   runPm2?: typeof runPm2;
   capturePm2?: typeof capturePm2;
   startManagedNats?: typeof defaultStartManagedNats;
+  checkManagedNats?: () => Promise<string | null>;
+  hasEmbeddedData?: () => boolean;
   waitForHealth?: typeof waitForHealth;
   fileExists?: (path: string) => boolean;
   ensureLogDir?: () => void;
@@ -212,9 +215,10 @@ async function startServices(
     const natsSpinner = ora(`Starting ${PM2_PROCESSES.nats} (bind address ${natsHost})...`).start();
     const startManagedNats = deps.startManagedNats ?? defaultStartManagedNats;
     const natsCode = await startManagedNats({ dataDir: cfg.dataDir, host: natsHost });
-    if (natsCode !== 0) {
-      natsSpinner.fail(`${PM2_PROCESSES.nats} failed to start — check NATS binary`);
-      failedComponents.push(`${PM2_PROCESSES.nats} (pm2 start failed)`);
+    const natsFailure = natsCode !== 0 ? 'pm2 start failed' : await (deps.checkManagedNats ?? checkManagedNatsOnline)();
+    if (natsFailure) {
+      natsSpinner.fail(`${PM2_PROCESSES.nats}: ${natsFailure} — check: omni logs --process nats`);
+      failedComponents.push(`${PM2_PROCESSES.nats} (${natsFailure})`);
     } else {
       natsSpinner.succeed(`${PM2_PROCESSES.nats} started`);
     }
@@ -352,12 +356,7 @@ export async function runInstall(options: InstallOptions, deps: InstallDeps = {}
   await (deps.runSystemChecks ?? runSystemChecks)(cfg.port);
 
   const explicitDatabaseUrl = Boolean(options.databaseUrl?.trim());
-  const pgRes = await resolveCanonicalPgservePreference(
-    signals.isReinstall,
-    cfg,
-    { explicitDatabaseUrl },
-    deps.setupCanonicalPgserve ? { setupCanonicalPgserve: deps.setupCanonicalPgserve } : undefined,
-  );
+  const pgRes = await resolveCanonicalPgservePreference(signals.isReinstall, cfg, { explicitDatabaseUrl }, deps);
   if (!pgRes.ok) {
     process.exitCode = 1;
     return;
@@ -380,6 +379,7 @@ export async function runInstall(options: InstallOptions, deps: InstallDeps = {}
     process.exitCode = 1;
   }
 
+  if (pgRes.embeddedDataHint) output.warn(pgRes.embeddedDataHint);
   const apiKeyDisplay = apiKeyFreshlyGenerated ? cfg.apiKey : maskApiKey(cfg.apiKey);
   output.raw(buildAgentHandoffBlock(cfg, apiKeyDisplay, failedComponents));
 }

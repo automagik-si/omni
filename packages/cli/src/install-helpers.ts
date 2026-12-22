@@ -12,7 +12,7 @@ import { type ServerConfig, getConfigPath, loadConfig } from './config.js';
 import { NATS_BINARY_PATH } from './nats-install.js';
 import { buildNatsServerArgs, resolveNatsHost } from './nats-server-args.js';
 import * as output from './output.js';
-import { PM2_PROCESSES, buildPm2StartArgs, capturePm2, runPm2 } from './pm2.js';
+import { PM2_HARDENED_DEFAULTS, PM2_PROCESSES, buildPm2StartArgs, capturePm2, runPm2 } from './pm2.js';
 
 const DEFAULT_DATA_DIR = join(homedir(), '.omni', 'data');
 
@@ -203,6 +203,122 @@ export async function getRunningNatsArgs(): Promise<string[] | undefined> {
     return Array.isArray(args) ? args.map(String) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Managed NATS online check
+// ----------------------------------------------------------------------------
+
+/** nats-server's default client port; the managed process does not override it. */
+const NATS_PORT = 4222;
+
+/**
+ * Timing of {@link checkManagedNatsOnline}. The window equals the PM2 restart
+ * delay (`PM2_HARDENED_DEFAULTS.restartDelayMs`), and a nats-server that cannot
+ * bind its port exits well within a second. `timeoutMs` bounds the wait for a
+ * first online reading, so the check ends within `timeoutMs + stableMs`.
+ */
+const NATS_ONLINE_CHECK = {
+  pollMs: 500,
+  stableMs: PM2_HARDENED_DEFAULTS.restartDelayMs,
+  timeoutMs: 15_000,
+} as const;
+
+/**
+ * OS PID listening on a TCP port, from `ss` (present on modern Linux; lsof is
+ * not). Null when nothing listens, the lookup fails, or `ss` is unavailable.
+ */
+export async function findPortOwner(port: number): Promise<number | null> {
+  // Output looks like:
+  //   LISTEN 0 4096 *:4222 *:* users:(("nats-server",pid=2342077,fd=4))
+  // We only care about the first pid= match.
+  try {
+    const proc = Bun.spawn(['ss', '-tlnpH', `sport = :${port}`], {
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    const stdout = await new Response(proc.stdout).text();
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) return null;
+    const match = stdout.match(/pid=(\d+)/);
+    return match ? Number.parseInt(match[1], 10) : null;
+  } catch {
+    return null;
+  }
+}
+
+type NatsPm2Reading = { pid?: number; status: string; restarts: number };
+
+/** One `pm2 jlist` reading of omni-nats; null when pm2 cannot be read or does not list it. */
+async function readManagedNats(capture: typeof capturePm2): Promise<NatsPm2Reading | null> {
+  try {
+    const { code, stdout } = await capture('jlist');
+    if (code !== 0) return null;
+    const processes = JSON.parse(stdout) as Array<{
+      name?: string;
+      pid?: number;
+      pm2_env?: { status?: string; restart_time?: number };
+    }>;
+    const nats = processes.find((p) => p.name === PM2_PROCESSES.nats);
+    if (!nats) return null;
+    return { pid: nats.pid, status: nats.pm2_env?.status ?? 'unknown', restarts: nats.pm2_env?.restart_time ?? 0 };
+  } catch {
+    return null;
+  }
+}
+
+/** Why this reading means omni-nats did not start; undefined while it is healthy or still starting. */
+function natsStartFailure(
+  reading: NatsPm2Reading | null,
+  firstRestarts: number,
+  timedOut: boolean,
+): string | undefined {
+  if (!reading) return timedOut ? 'it is not listed by pm2' : undefined;
+  if (reading.restarts > firstRestarts) return 'it restarted right after starting';
+  if (reading.status === 'online') return undefined;
+  return timedOut || reading.status !== 'launching' ? `pm2 status is ${reading.status}` : undefined;
+}
+
+/**
+ * Check that the omni-nats PM2 just started stays up. Null when it does,
+ * otherwise the reason for the failed-components list.
+ *
+ * `pm2 start` returns 0, and PM2 shows `online`, before nats-server has bound
+ * its port. A crash loop is told from a healthy process by two signals PM2
+ * keeps between readings: after a crash the status is `waiting restart` for the
+ * whole restart delay, and the restart counter only grows. So any status other
+ * than launching/online, or a counter above the first reading, is a failure; a
+ * healthy process shows neither for `stableMs` after its first online reading.
+ */
+export async function checkManagedNatsOnline(
+  overrides: {
+    capturePm2?: typeof capturePm2;
+    findPortOwner?: typeof findPortOwner;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  } = {},
+): Promise<string | null> {
+  const deps = { capturePm2, findPortOwner, sleep: (ms: number) => Bun.sleep(ms), now: Date.now, ...overrides };
+  const deadline = deps.now() + NATS_ONLINE_CHECK.timeoutMs;
+  let firstRestarts: number | undefined;
+  let onlineSince: number | undefined;
+
+  for (;;) {
+    const reading = await readManagedNats(deps.capturePm2);
+    const now = deps.now();
+    firstRestarts ??= reading?.restarts;
+    const cause = natsStartFailure(reading, firstRestarts ?? 0, now >= deadline);
+    if (cause) {
+      const owner = await deps.findPortOwner(NATS_PORT);
+      const holder = owner !== null && owner !== reading?.pid ? `; port ${NATS_PORT} is held by pid ${owner}` : '';
+      return `managed NATS did not start: ${cause}${holder}`;
+    }
+    if (reading?.status === 'online') {
+      onlineSince ??= now;
+      if (now - onlineSince >= NATS_ONLINE_CHECK.stableMs) return null;
+    }
+    await deps.sleep(NATS_ONLINE_CHECK.pollMs);
   }
 }
 

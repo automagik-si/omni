@@ -128,6 +128,7 @@ describe('canonical-pgserve fail-closed behavior (#1844)', () => {
           setupCalls++;
           return canonicalUrl;
         },
+        hasEmbeddedData: () => false,
       },
     );
 
@@ -148,7 +149,7 @@ describe('canonical-pgserve fail-closed behavior (#1844)', () => {
       true,
       cfg,
       { explicitDatabaseUrl: false },
-      { setupCanonicalPgserve: async () => canonicalUrl },
+      { setupCanonicalPgserve: async () => canonicalUrl, hasEmbeddedData: () => false },
     );
 
     expect(res).toEqual({ ok: true, useCanonicalPgserve: true });
