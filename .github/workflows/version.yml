@@ -86,12 +86,9 @@ jobs:
     concurrency:
       group: version-dev
       cancel-in-progress: false
-    # GitHub-hosted runner (not Blacksmith). The "Upgrade npm for OIDC
-    # trusted publishing" step runs `npm install -g npm@latest` which
-    # writes to /usr/local — omni's Blacksmith pool image rejects this
-    # with EACCES on /usr/local/share/man/man7, blocking the publish
-    # step. GitHub-hosted runners give the runner user write access to
-    # /usr/local. (Trade-off: slower job startup vs. publish reliability.)
+    # The "Upgrade npm for OIDC trusted publishing" step runs
+    # `npm install -g npm@latest`, which writes to /usr/local. GitHub-hosted
+    # runners allow that.
     runs-on: ubuntu-latest
     # Each bump push runs the pre-push gate (~4 min); "Commit and tag" makes at
     # most 3 attempts when dev moves under it, so the ceiling covers all three.
