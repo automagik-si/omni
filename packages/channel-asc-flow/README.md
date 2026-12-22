@@ -239,7 +239,9 @@ Ceiling: **16 MB** outbound (Meta's, since the platform is a BSP on top of it;
 base64 inflates by a third). Anything bigger, unreadable, or refused by the
 platform is a `warn` and a **degrade to text** — the turn always resolves, or
 the flow's `api_rest` node would poll until it times out. A file with no caption
-degrades to `[não foi possível enviar o arquivo]` rather than to silence.
+degrades to `[não foi possível enviar o arquivo]` rather than to silence. When
+the platform refuses a file that has `content.buttons`, every label not already
+listed goes out as a line after that text.
 
 `cartao_contato.cod_contato` (a platform-side contact id) has no Omni
 equivalent and is never sent. Stickers and reactions are still out of scope: the
