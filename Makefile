@@ -361,7 +361,7 @@ db-push:
 		echo "  I_KNOW_WHAT_IM_DOING=1 make db-push"; \
 		echo ""; \
 		echo "For any shared / staging / production DB, use migrations instead:"; \
-		echo "  cd packages/db && bunx drizzle-kit generate"; \
+		echo "  write one by hand (see AGENTS.md: 'Database migrations')"; \
 		exit 1; \
 	fi
 	@set -a && . ./.env && set +a && cd packages/db && bunx drizzle-kit push --force

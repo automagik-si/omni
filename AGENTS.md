@@ -96,8 +96,11 @@ Some packages have their own `AGENTS.md` with wire-format and provider details. 
 ## Tooling
 
 Use Bun (the version in `.bun-version`) for installs, scripts, binaries and package tests: `bun`, `bun run`, `bunx`,
-`bun test`. The exception is the two DSH plugins under `apps/`: they run on Node, so their tests use `node --test`
-through `bun run test` in each plugin's folder.
+`bun test`. In a new checkout, install dependencies with `bun install`, not `make install`, which also changes a
+database (see below).
+
+The exception is the two DSH plugins under `apps/`: they run on Node, and `bun run test` in each plugin's folder calls
+`node --test`. They need their own setup first; copy the steps from that plugin's job in `.github/workflows/ci.yml`.
 
 Prefer `make` targets, because they load the environment and build what a task needs. `make help` lists them.
 
@@ -111,21 +114,25 @@ Prefer `make` targets, because they load the environment and build what a task n
 | Everything | `make check`, or `make check-all` to add the PostgreSQL gate |
 | All tests in one process, to find state leaking between files | `make test-sweep` |
 
-**`make test`, `test-api`, `test-sweep`, `check`, `check-all`, `setup` and `dev` first run
-`drizzle-kit push --force` against the database in `.env`.** Run them only when `.env` points to a disposable local
-database. Never run them against one the API has migrated or that holds data you need.
+**`make install`, `setup`, `dev`, `test`, `test-api`, `test-sweep`, `check` and `check-all` run
+`drizzle-kit push --force` against the database in `.env`.** If `DATABASE_URL` is unset, they use `localhost:8432/omni`,
+which can be a real local Omni. Run them only when that database is disposable. Never run them against one the API has
+migrated or that holds data you need.
 
-Tests run with `LOG_LEVEL=silent`; use `make test TEST_LOG_LEVEL=debug` to see logs. A test that asserts on log output
+`make test-file`, `test-db` and `test-watch` don't push the schema, but a test that opens a database still uses the one in
+`.env`.
+
+`make test` sets `LOG_LEVEL=silent`; use `make test TEST_LOG_LEVEL=debug` to see logs. A test that asserts on log output
 calls `configureLogging({ level })` itself.
 
 ## Database migrations
 
-The API migrates its database at startup (`migrateDb()`). Migrations are written by hand.
+The API migrates its database at startup (`applyMigrations()` in `packages/db/src/migrate.ts`). Migrations are written by hand.
 
 1. Edit `packages/db/src/schema.ts`.
 2. Write `packages/db/drizzle/NNNN_short_name.sql` with the next free number, in the style of the latest ones.
 3. Append an entry to `packages/db/drizzle/meta/_journal.json`: `idx` is the file number, `when` is the previous entry's
-   value plus 100000000, and `tag` is the file name without `.sql`.
+   value plus 100000000, and `tag` is the file name without `.sql`. Keep `version` and `breakpoints` as in that entry.
 4. Run `make verify-migrations`, then `make test-pg-gate`.
 5. Ship the schema, the SQL and the journal entry in the same PR.
 
@@ -136,7 +143,8 @@ Rules for the SQL, most of them enforced by `scripts/verify-migration-contract.t
   that is already half migrated.
 - `DROP TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and `TRUNCATE` need a header line `-- destructive: <why>`.
 - No `BEGIN` or `COMMIT`: the migrator's pooled connection rejects them.
-- `when` must strictly increase. The migrator skips an out-of-order entry without an error.
+- `when` must strictly increase. Drizzle skips an out-of-order entry, and the API then fails to start with
+  "Migration count mismatch".
 - For a change to only one side, write `// no-migration-needed: <why>` on the changed `schema.ts` line, or
   `-- no-schema-change: <why>` in the migration header.
 
@@ -146,8 +154,8 @@ What not to do, and why:
   hash.
 - Don't run `drizzle-kit generate` or add snapshots. The snapshots stop at `0026`, so it would compare against a very old
   schema and propose recreating most of it.
-- Don't use `drizzle-kit push` on a database that `migrateDb()` manages, or in CI or production. It creates tables without
-  journal entries, and the next startup fails with "relation already exists".
+- Don't use `drizzle-kit push` on a database that the API migrates, or in CI or production. It creates tables without
+  recording the migrations, and the next startup fails with "relation already exists".
 
 If two branches take the same number, whoever merges second renumbers their own migration: the file name, then the
 entry's `tag`, `idx` and `when`.
