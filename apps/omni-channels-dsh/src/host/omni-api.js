@@ -385,17 +385,17 @@ export function install(rt) {
   const ChannelReply = z.object({ data: z.object({ instanceId: z.string().min(1) }).passthrough() })
   const MessageReply = z.object({ data: z.object({ chatId: z.string().min(1) }).passthrough() })
   const RuleReply = z.object({ data: z.object({ id: z.string(), instanceId: z.string().min(1).nullable() }).passthrough() })
-  const canonical = path => {
-    let decoded
-    try { decoded = decodeURIComponent(path) } catch { throw invalid('Invalid API path encoding.') }
-    return new URL(decoded.replace(/\/{2,}/g, '/'), 'http://omni.invalid').pathname
+  const decoded = (text) => {
+    try { return decodeURIComponent(text) } catch { throw invalid('Invalid API path encoding.') }
   }
+  const canonical = path => new URL(decoded(path).replace(/\/{2,}/g, '/'), 'http://omni.invalid').pathname
   async function rawOwnership(botId, method, path, body, query, target) {
     if (method === 'GET' || !Object.keys(state.omniOwnership?.channels ?? {}).length) return undefined
     const route = canonical(path)
     const channels = new Set()
     const channel = /^\/instances\/([^/]+)/.exec(route)?.[1]
-    if (channel) channels.add(channel)
+    // The URL parser encodes braces again, so the id is decoded once more.
+    if (channel) channels.add(decoded(channel))
     for (const value of [body?.instanceId, body?.channelId && route.startsWith('/instances') ? body.channelId : undefined, query?.instanceId]) if (typeof value === 'string') channels.add(value)
     let chatId = /^\/chats\/([^/]+)/.exec(route)?.[1] ?? body?.chatId ?? query?.chatId
     const messageId = /^\/messages\/([^/]+)/.exec(route)?.[1]
@@ -497,7 +497,7 @@ export function install(rt) {
           // The card shows the whole call, or nothing runs.
           const shown = body === undefined ? undefined : JSON.stringify(body, null, 2)
           if (shown !== undefined && shown.length > CARD_BODY_MAX) return fitted({ status: 0, error: `This call's body is too long to show the user on a card (${shown.length} characters, at most ${CARD_BODY_MAX}). Split it into smaller calls.` })
-          const channelId = body?.instanceId ?? /^\/instances\/([^/]+)/.exec(path)?.[1]
+          const channelId = body?.instanceId ?? /^\/instances\/([^/]+)/.exec(decoded(path))?.[1]
           const channel = channelId ? (await channelOf(channelId)).name : undefined
           const asked = await rt.omniPermit(exec, {
             action: act, force: 'confirm',

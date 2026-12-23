@@ -101,6 +101,13 @@ export function sentenceOf(sub, nameOfWorker) {
   return `when ${trigger}${own} in ${where} → ${nameOfWorker(sub.worker, sub)}${then.length ? ` (${then.join(', ')})` : ''}${sub.on ? '' : ' [paused]'}`
 }
 
+// A channel id the way Omni stores it. Omni's database reads a UUID in capitals, without its
+// hyphens or in braces as the same channel, so ids are compared in this one spelling.
+const channelKey = (id) => {
+  const hex = String(id).toLowerCase().replace(/[{}-]/g, '')
+  return /^[0-9a-f]{32}$/.test(hex) ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5') : id
+}
+
 export function install(rt) {
   const { ctx, state } = rt
   const subs = () => (state.subscriptions ??= {})
@@ -120,11 +127,11 @@ export function install(rt) {
   const transferring = new Set()
   let ownershipSettled = Promise.resolve()
   let settleOwnership
-  rt.waitChannelOwnership = async channelId => { if (transferring.has(channelId)) await ownershipSettled }
-  rt.channelOwner = channelId => state.omniOwnership?.channels?.[channelId] ?? eventsBotId()
+  rt.waitChannelOwnership = async channelId => { if (transferring.has(channelKey(channelId))) await ownershipSettled }
+  rt.channelOwner = channelId => state.omniOwnership?.channels?.[channelKey(channelId)] ?? eventsBotId()
   rt.canChannel = (botId, channelId, action) => {
     if (!botId || !channelId || !rt.botOf(botId)) return false
-    if (transferring.has(channelId)) return false
+    if (transferring.has(channelKey(channelId))) return false
     if (!state.omniOwnership && operatesOmni(rt, botId)) return true
     const owner = rt.channelOwner(channelId)
     if (action === 'read') return botId === owner || botId === eventsBotId()
