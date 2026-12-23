@@ -1,6 +1,6 @@
 {
   "name": "@omni/api",
-  "version": "2.261223.3",
+  "version": "2.261223.4",
   "private": true,
   "type": "module",
   "exports": {
