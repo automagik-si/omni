@@ -105,7 +105,7 @@ test('#1966 a confirmed channel bot takes another folder and a fresh conversatio
   assert.equal(saved(b.home).bots[botId].sessionPinned, undefined)
   await b.team.updateBot(botId, { workDir: import.meta.dirname })
   assert.equal(b.team.botOf(botId).workDir, import.meta.dirname)
-  // What a change between model families starts, and what the pin refused.
+  // A change between model families asks for this, and the pin refused it. The move itself is the team's.
   assert.deepEqual(await b.team.startFresh(botId), { id: botId })
 })
 
@@ -115,12 +115,49 @@ test('#1966 a channel bot confirmed before is let go at the next start; a bot it
   const { botId: main } = await b.call('confirm_answer_bot', await b.propose('Omni', [INSTANCE]))
   assert.equal(main, 'm1')
   for (const id of [botId, 'm1']) b.team.state.bots[id].sessionPinned = true
+  for (const proposal of Object.values(b.team.state.omniBotProposals)) delete proposal.released
   await b.team.save()
   await b.stop()
   const again = await boot(t, b.home)
   await until(() => saved(b.home).bots[botId].sessionPinned === undefined)
   assert.equal(again.team.botOf(botId).sessionPinned, undefined)
   assert.equal(again.team.botOf('m1').sessionPinned, true)
+})
+
+test('#1966 a disk that fills right after the bot is saved leaves the bot and its channel, let go at the next start', async t => {
+  const b = await bench(t)
+  const proposal = await b.propose()
+  const save = b.team.save
+  let created = false
+  const create = b.channels.createBot
+  b.channels.createBot = async (...args) => {
+    const bot = await create(...args)
+    created = true
+    return bot
+  }
+  b.channels.save = async () => { if (created) throw new Error('disk full'); return save() }
+  const { botId } = await b.call('confirm_answer_bot', proposal)
+  assert.equal(b.channels.channelOwner(OTHER_INSTANCE), botId)
+  assert.equal(saved(b.home).bots[botId].sessionPinned, true)
+  await b.stop()
+  const again = await boot(t, b.home)
+  await until(() => saved(b.home).bots[botId].sessionPinned === undefined)
+  assert.equal(again.channels.channelOwner(OTHER_INSTANCE), botId)
+})
+
+test('#1966 a bot its host keeps in place later stays so when another is confirmed, and after a restart', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  await b.team.keepAdoptedSession(botId)
+  assert.equal(b.team.botOf(botId).sessionPinned, true)
+  const { botId: other } = await b.call('confirm_answer_bot', await b.propose('Other', [INSTANCE]))
+  assert.equal(b.team.botOf(other).sessionPinned, undefined)
+  assert.equal(b.team.botOf(botId).sessionPinned, true)
+  await b.stop()
+  const again = await boot(t, b.home)
+  await flush()
+  assert.equal(await again.channels.pauseStrandedThreads(), false)
+  assert.equal(again.team.botOf(botId).sessionPinned, true)
 })
 
 test('SC2 transfers reject split multi-channel threads and support handing a channel to an existing dedicated bot', async t => {
