@@ -33,6 +33,10 @@ const OPENAI_TRANSCRIPTIONS_URL = 'https://api.openai.com/v1/audio/transcription
 const GEMINI_GENERATE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PROVIDER_AUDIO_TARGET_BYTES = 24 * 1024 * 1024;
 const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
+/** Upper bounds for the compatible server's prompt hints; the whole prompt stays within its cap. */
+const MAX_COMPATIBLE_CONTEXT_CHARS = 1000;
+const MAX_COMPATIBLE_GLOSSARY_CHARS = 1000;
+const MAX_COMPATIBLE_PROMPT_CHARS = 4000;
 const execFileAsync = promisify(execFile);
 
 /** Pricing keys already warned about, so an unpriced model logs once per process, not per message. */
@@ -471,8 +475,6 @@ export class AudioProcessor extends BaseProcessor {
       const { baseUrl, apiKey, model: resolvedModel } = validated;
       onModelResolved(resolvedModel);
 
-      const customPrompt = (options?.prompt ?? this.config.audioPrompt)?.trim();
-
       if (controller.signal.aborted) {
         throw toAbortError(controller.signal);
       }
@@ -483,7 +485,11 @@ export class AudioProcessor extends BaseProcessor {
         file: new File([fileBuffer], `audio.${normalized.format}`, { type: normalized.mimeType }) as unknown as Blob,
         fileName: `audio.${normalized.format}`,
         language: language ? (language.toLowerCase() === 'pt-br' ? 'pt' : language) : undefined,
-        prompt: customPrompt || undefined,
+        prompt: composeOpenAICompatiblePrompt({
+          prompt: options?.prompt ?? this.config.audioPrompt,
+          context: options?.context,
+          glossary: options?.glossary?.length ? options.glossary : this.config.audioGlossary,
+        }),
         signal: controller.signal,
       });
       return { text: data.text, model: resolvedModel };
@@ -862,6 +868,24 @@ export interface OpenAICompatibleTranscription {
 const UNEXPECTED_TRANSCRIPTION_RESPONSE = 'OpenAI-compatible transcription returned an unexpected response';
 
 /**
+ * The prompt for an OpenAI-compatible transcription server: the caller's prompt, then the context
+ * and glossary hints, each bounded. Unlike `buildPrompt` it adds no default instruction, so without
+ * a prompt or hints the request carries no prompt.
+ */
+export function composeOpenAICompatiblePrompt(
+  hints: Pick<ProcessOptions, 'prompt' | 'context' | 'glossary'>,
+): string | undefined {
+  const parts: string[] = [];
+  const prompt = hints.prompt?.trim();
+  if (prompt) parts.push(prompt);
+  const context = hints.context?.trim();
+  if (context) parts.push(`Context: ${context.slice(0, MAX_COMPATIBLE_CONTEXT_CHARS)}`);
+  const terms = (hints.glossary ?? []).map((term) => term.trim()).filter(Boolean);
+  if (terms.length > 0) parts.push(`Glossary: ${terms.join(', ').slice(0, MAX_COMPATIBLE_GLOSSARY_CHARS)}`);
+  return parts.length > 0 ? parts.join('\n\n').slice(0, MAX_COMPATIBLE_PROMPT_CHARS) : undefined;
+}
+
+/**
  * Send audio to an OpenAI-compatible transcription server. Shared by the media job and the
  * API's `openai-compatible` STT provider so both talk to the server the same way. Throws on a
  * non-2xx answer or an answer that fails the schema; never falls back to another server. Error
@@ -877,7 +901,7 @@ export async function requestOpenAICompatibleTranscription(
   form.append('response_format', request.responseFormat ?? 'json');
   if (request.responseFormat === 'verbose_json') form.append('timestamp_granularities[]', 'segment');
   if (request.language) form.append('language', request.language);
-  if (request.prompt) form.append('prompt', request.prompt.slice(0, 4000));
+  if (request.prompt) form.append('prompt', request.prompt.slice(0, MAX_COMPATIBLE_PROMPT_CHARS));
 
   const response = await fetch(endpoint, {
     method: 'POST',
