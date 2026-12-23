@@ -719,24 +719,29 @@ describe('runAccessFallbackChain', () => {
     expect(result).toBe(denied);
   });
 
-  test('stops at the first allowed attempt', async () => {
+  test('checks every id after an allowed answer, and reports a fallback only while denied', async () => {
     const calls: string[] = [];
+    const fallbacks: string[] = [];
     const result = await runAccessFallbackChain(
       { primaryId: 'lid-1', participantAlt: '5511999000001', resolvedSenderPhone: '5511999000002' },
       async (id) => {
         calls.push(id);
         return id === '5511999000001' ? allowed : denied;
       },
+      (attempt) => fallbacks.push(attempt),
     );
-    expect(calls).toEqual(['lid-1', '5511999000001']);
+    expect(calls).toEqual(['lid-1', '5511999000001', '5511999000002']);
+    expect(fallbacks).toEqual(['participantAlt']);
     expect(result).toBe(allowed);
+  });
 
-    const primaryOnly: string[] = [];
+  test('disabled mode stops at the first answer', async () => {
+    const calls: string[] = [];
     await runAccessFallbackChain({ primaryId: 'p', participantAlt: '5511999000001' }, async (id) => {
-      primaryOnly.push(id);
-      return allowed;
+      calls.push(id);
+      return { allowed: true, reason: 'off', mode: 'disabled' };
     });
-    expect(primaryOnly).toEqual(['p']);
+    expect(calls).toEqual(['p']);
   });
 
   test('skips fallbacks that repeat an earlier id', async () => {
@@ -761,5 +766,113 @@ describe('runAccessFallbackChain', () => {
     expect(
       accessFallbackCandidates({ rawPayload: { key: { participantAlt: 'abc@lid' }, resolvedSenderPhone: '12' } }),
     ).toEqual({ primaryId: '', participantAlt: undefined, resolvedSenderPhone: undefined });
+  });
+});
+
+describe('one access decision across all known sender ids', () => {
+  const LID = '100000000000001';
+  const PHONE = '5511999000001';
+  const lidRule = (o: Partial<AccessRule>) => createRule({ id: 'lid', platformUserId: LID, ...o });
+  const phoneRule = (o: Partial<AccessRule>) => createRule({ id: 'phone', platformUserId: PHONE, ...o });
+  const allow = { ruleType: 'allow', action: 'allow' } as const;
+  const senders = {
+    participantAlt: { from: LID, rawPayload: { key: { participantAlt: `${PHONE}@s.whatsapp.net` } } },
+    resolvedSenderPhone: { from: LID, rawPayload: { resolvedSenderPhone: PHONE } },
+  };
+
+  function setup(mode: AccessMode, rules: AccessRule[]) {
+    const bus = createMockEventBus();
+    // The query orders by priority, highest first; the mock returns what it is given.
+    const service = new AccessService(
+      createMockDb([...rules].sort((a, b) => b.priority - a.priority)),
+      bus,
+      createMockCache(),
+    );
+    const decide = (sender: { from: string; rawPayload?: unknown }, method: 'checkAccess' | 'evaluateAccess') =>
+      runAccessFallbackChain(accessFallbackCandidates(sender), (id) =>
+        service[method](createInstance(mode), id, 'whatsapp-baileys'),
+      );
+    const events = () =>
+      (bus.publish as ReturnType<typeof mock>).mock.calls.map(([type, payload]) => [type, payload.platformUserId]);
+    return { decide, events };
+  }
+
+  const cases: [string, AccessMode, AccessRule[], boolean, string | undefined][] = [
+    ['deny on the phone', 'blocklist', [phoneRule({})], false, 'phone'],
+    [
+      'deny pattern on the phone',
+      'blocklist',
+      [phoneRule({ platformUserId: null, phonePattern: '+5511*' })],
+      false,
+      'phone',
+    ],
+    ['deny on the first id', 'blocklist', [lidRule({})], false, 'lid'],
+    ['no rule', 'blocklist', [], true, undefined],
+    ['equal priority, deny on the phone', 'blocklist', [lidRule(allow), phoneRule({})], false, 'phone'],
+    ['equal priority, deny on the first id', 'blocklist', [lidRule({}), phoneRule(allow)], false, 'lid'],
+    ['higher allow on the first id', 'blocklist', [lidRule({ ...allow, priority: 5 }), phoneRule({})], true, 'lid'],
+    ['higher allow on the phone', 'blocklist', [lidRule({}), phoneRule({ ...allow, priority: 5 })], true, 'phone'],
+    ['allow on the phone', 'allowlist', [phoneRule(allow)], true, 'phone'],
+    [
+      'allow pattern on the phone',
+      'allowlist',
+      [phoneRule({ ...allow, platformUserId: null, phonePattern: '+5511*' })],
+      true,
+      'phone',
+    ],
+    ['allow on the first id', 'allowlist', [lidRule(allow)], true, 'lid'],
+    ['deny on the first id', 'allowlist', [lidRule({})], false, 'lid'],
+    ['no rule', 'allowlist', [], false, undefined],
+    ['equal priority, deny on the phone', 'allowlist', [lidRule(allow), phoneRule({})], false, 'phone'],
+    ['higher deny on the first id', 'allowlist', [lidRule({ priority: 5 }), phoneRule(allow)], false, 'lid'],
+    ['higher allow on the first id', 'allowlist', [lidRule({ ...allow, priority: 5 }), phoneRule({})], true, 'lid'],
+  ];
+  for (const [name, mode, rules, allowed, ruleId] of cases) {
+    for (const [field, sender] of Object.entries(senders)) {
+      test(`${mode}, ${name} (${field})`, async () => {
+        for (const method of ['checkAccess', 'evaluateAccess'] as const) {
+          const result = await setup(mode, rules).decide(sender, method);
+          expect({ allowed: result.allowed, ruleId: result.rule?.id, mode: result.mode }).toEqual({
+            allowed,
+            ruleId,
+            mode,
+          });
+        }
+      });
+    }
+  }
+
+  test('a sender with one id gets the same result and event as a direct check', async () => {
+    for (const mode of ['blocklist', 'allowlist', 'disabled'] as const) {
+      for (const rules of [[], [phoneRule({})], [phoneRule(allow)]]) {
+        const chained = setup(mode, rules);
+        const bus = createMockEventBus();
+        const direct = await new AccessService(createMockDb(rules), bus).checkAccess(
+          createInstance(mode),
+          PHONE,
+          'whatsapp-baileys',
+        );
+        expect(await chained.decide({ from: PHONE }, 'checkAccess')).toEqual(direct);
+        expect(chained.events()).toEqual(
+          (bus.publish as ReturnType<typeof mock>).mock.calls.map(([type, payload]) => [type, payload.platformUserId]),
+        );
+      }
+    }
+  });
+
+  test('publishes one event, the one of the deciding id, and none again from the cache', async () => {
+    for (const [mode, rules, event] of [
+      ['allowlist', [lidRule(allow)], ['access.allowed', LID]],
+      ['allowlist', [phoneRule(allow)], ['access.allowed', PHONE]],
+      ['allowlist', [], ['access.denied', PHONE]],
+      ['blocklist', [lidRule({}), phoneRule(allow)], ['access.denied', LID]],
+      ['blocklist', [phoneRule({})], ['access.denied', PHONE]],
+    ] as [AccessMode, AccessRule[], [string, string]][]) {
+      const { decide, events } = setup(mode, rules);
+      await decide(senders.participantAlt, 'checkAccess');
+      expect(events()).toEqual([event]);
+      await decide(senders.participantAlt, 'checkAccess');
+      expect(events()).toEqual([event]);
+    }
   });
 });

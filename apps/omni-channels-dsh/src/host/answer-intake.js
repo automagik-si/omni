@@ -8,7 +8,7 @@ const CACHE_MAX = 1_000
 const instanceReply = z.object({ data: z.object({ channel: z.string().min(1), inboundMaxAgeMinutes: z.number().finite() }) })
 const chatReply = z.object({ data: z.object({ chatType: z.string(), externalId: z.string(), instanceId: z.string() }) })
 // #1704: the rule that decided rides along; only person binding reads it (person-binding.js).
-const accessReply = z.object({ data: z.object({ allowed: z.boolean(), rule: z.unknown().optional() }) })
+const accessReply = z.object({ data: z.object({ allowed: z.boolean(), rule: z.unknown().optional(), mode: z.string().optional() }) })
 const rawSchema = z.object({
   isFromMe: z.boolean().optional(), isHistorySync: z.boolean().optional(), ingestMode: z.string().optional(),
   upsertType: z.string().optional(), resolvedSenderPhone: z.string().optional(),
@@ -37,6 +37,16 @@ export const lidAddressed = (row, raw, primary) => primary.endsWith('@lid') || r
 const forbiddenJid = jid => typeof jid === 'string' && (jid.endsWith('@g.us') || jid === 'status@broadcast')
 export const isCanonicalDirectChat = chat => chat.chatType === 'dm' && !forbiddenJid(chat.externalId)
 
+// #1984: one decision across every id known for a sender, by the same order as Omni's
+// runAccessFallbackChain: of the rules the ids matched, the highest priority decides, a deny at
+// equal priority; with none, the mode's default. Whether `next` replaces the decision so far.
+function outranks(next, current) {
+  if (next.rule == null) return current.rule == null && !current.allowed
+  if (current.rule == null) return true
+  const [a, b] = [next, current].map(({ rule }) => rule.priority ?? 0)
+  return a === b ? current.allowed && !next.allowed : a > b
+}
+
 export function answerIntake(rt) {
   const cache = new Map(), warned = new Set()
   async function cached(key, read, cacheWhen = () => true) {
@@ -61,7 +71,7 @@ export function answerIntake(rt) {
   // sender no rule matched; `failed`, a check that could not be made; `stale`, older than the
   // instance's inboundMaxAgeMinutes; `filtered`, any other gate. The answer stays false.
   // #1713: `blocked` beside `unmatched` or `denied`: a rule of its own (block or silent_block)
-  // refused one of the sender's ids, not the allowlist's default.
+  // refused the sender, not the allowlist's default.
   return async (row, { detail = false, refused } = {}) => {
     let why = 'filtered', minutes, blocked = false
     const admitted = await admit(row, (reason, value, ruled = false) => { why = reason; minutes = value; blocked = ruled })
@@ -95,11 +105,14 @@ export function answerIntake(rt) {
       const ids = [...new Set([primary, phone(raw.key?.participantAlt?.replace(/@.*$/, '')), phone(raw.resolvedSenderPhone)].filter(Boolean))]
       let ruled = false
       const admitted = await cached(JSON.stringify(['access', row.instanceId, instance.channel, ids]), async () => {
+        let decision
         for (const platformUserId of ids) {
           const result = await read('POST', '/access/check', accessReply, { instanceId: row.instanceId, platformUserId, channel: instance.channel })
-          if (result.allowed) return { person: personOfRule(result.rule) }
-          if (result.rule != null) ruled = true
+          if (decision === undefined || outranks(result, decision)) decision = result
+          if (result.mode === 'disabled') break
         }
+        if (decision.allowed) return { person: personOfRule(decision.rule) }
+        ruled = decision.rule != null
         return false
       }, value => value !== false)
       if (admitted === false) refusal(ids.length === 1 && lidAddressed(row, raw, primary) ? 'unmatched' : 'denied', instance.inboundMaxAgeMinutes, ruled)

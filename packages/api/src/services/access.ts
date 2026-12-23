@@ -12,6 +12,7 @@
  * - Max 3 pending requests per instance, 1 hour expiry
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import type { CacheProvider, EventBus } from '@omni/core';
 import { NotFoundError } from '@omni/core';
@@ -118,36 +119,55 @@ export function accessFallbackCandidates(payload: { from?: string; rawPayload?: 
   return { primaryId: payload.from ?? '', participantAlt, resolvedSenderPhone };
 }
 
+/** Inside a fallback chain, `checkAccess` leaves each result's event here instead of publishing it. */
+const chainEvents = new AsyncLocalStorage<Map<CheckAccessResult, () => Promise<void>>>();
+
+/** Whether a later id's result replaces the decision so far: see `runAccessFallbackChain`. */
+function outranks(next: CheckAccessResult, current: CheckAccessResult): boolean {
+  if (!next.rule) return !current.rule && !current.allowed;
+  if (!current.rule) return true;
+  if (next.rule.priority !== current.rule.priority) return next.rule.priority > current.rule.priority;
+  return current.allowed && !next.allowed;
+}
+
 /**
- * Run the access attempt chain against an injected check: the primary id
- * first, then a phone-shaped participantAlt that differs from it, then a
- * phone-shaped resolvedSenderPhone that differs from both. It moves to the
- * next attempt only while the decision is denied. `onFallback` fires before
- * each fallback attempt (the dispatcher logs there). The helper itself has no
- * side effects — whether the check publishes is the caller's choice
- * (`checkAccess` for the dispatcher, `evaluateAccess` for the ingest journal).
+ * Make one access decision across every distinct id known for a sender: the
+ * primary id, a phone-shaped participantAlt and a phone-shaped
+ * resolvedSenderPhone, checked in that order.
+ *
+ * Of the rules the ids matched, the one with the highest priority decides; at
+ * equal priority a deny wins. When no id matched a rule, the mode's default
+ * applies. The result returned is the deciding id's own, rule included. With
+ * access control disabled the first answer stands and no other id is checked.
+ *
+ * `onFallback` fires before a later id is checked only while the decision so
+ * far is denied, so a message that is already allowed logs no fallback (the
+ * dispatcher logs there). Side effects are the check's choice (`checkAccess`
+ * for the dispatcher, `evaluateAccess` for automations and the ingest
+ * journal); of the events `checkAccess` would publish per id, only the
+ * deciding one is published.
  */
 export async function runAccessFallbackChain(
   candidates: AccessFallbackCandidates,
   check: (platformUserId: string) => Promise<CheckAccessResult>,
   onFallback?: (attempt: 'participantAlt' | 'resolvedSenderPhone', platformUserId: string) => void,
 ): Promise<CheckAccessResult> {
-  const { primaryId, participantAlt, resolvedSenderPhone } = candidates;
-  let result = await check(primaryId);
-  if (!result.allowed && participantAlt && participantAlt !== primaryId) {
-    onFallback?.('participantAlt', participantAlt);
-    result = await check(participantAlt);
-  }
-  if (
-    !result.allowed &&
-    resolvedSenderPhone &&
-    resolvedSenderPhone !== primaryId &&
-    resolvedSenderPhone !== participantAlt
-  ) {
-    onFallback?.('resolvedSenderPhone', resolvedSenderPhone);
-    result = await check(resolvedSenderPhone);
-  }
-  return result;
+  const events = new Map<CheckAccessResult, () => Promise<void>>();
+  const decision = await chainEvents.run(events, async () => {
+    let current = await check(candidates.primaryId);
+    const checked = new Set([candidates.primaryId]);
+    for (const attempt of ['participantAlt', 'resolvedSenderPhone'] as const) {
+      const id = candidates[attempt];
+      if (current.mode === 'disabled' || !id || checked.has(id)) continue;
+      checked.add(id);
+      if (!current.allowed) onFallback?.(attempt, id);
+      const next = await check(id);
+      if (outranks(next, current)) current = next;
+    }
+    return current;
+  });
+  await events.get(decision)?.();
+  return decision;
 }
 
 export class AccessService {
@@ -323,7 +343,10 @@ export class AccessService {
     // (the explicit argument equals the cache's default, so flag-off behavior
     // is unchanged).
     await this.cache?.set(cacheKey, result, authCacheTtlMs(CacheTTL.ACCESS_CHECK));
-    await this.publishResult(instanceId, platformUserId, result);
+    const publish = () => this.publishResult(instanceId, platformUserId, result);
+    const events = chainEvents.getStore();
+    if (events) events.set(result, publish);
+    else await publish();
 
     return result;
   }
