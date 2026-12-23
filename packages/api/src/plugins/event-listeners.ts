@@ -207,7 +207,7 @@ export async function setupConnectionListener(eventBus: EventBus, db?: Database)
       // either world.
       if (replayService) {
         void runDetachedFromTenantScope(async () =>
-          replayService.onInstanceConnect(instanceId, trustedEnvelopeTenant(event)),
+          replayService.onInstanceConnect(instanceId, trustedEnvelopeTenant(event), event.id),
         ).catch((err) => {
           instanceLog.warn('Agent replay failed', { instanceId, error: String(err) });
         });

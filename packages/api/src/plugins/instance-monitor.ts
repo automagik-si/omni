@@ -44,6 +44,7 @@ import { and, eq, isNull, lt, or } from 'drizzle-orm';
 
 import { applyInboundReplyContextOption } from '../lib/inbound-reply-context';
 import { applyWhatsAppBusinessConnectionOptions } from '../lib/whatsapp-business-connection';
+import { isAwaitingReplay } from '../services/agent-replay';
 import { openInstanceCredentials } from '../services/instances';
 import { lookupInstanceOwner, rememberInstanceOwners } from '../tenancy/instance-owner-registry';
 import { runForEachActiveTenantRow } from '../tenancy/periodic-tenant-work';
@@ -808,16 +809,16 @@ export class InstanceMonitor {
    * window reached back to the previous connect, and a chat that ended on the
    * person's own message was dispatched again hours later (#1789).
    *
-   * Written only once the connection itself is older than the lag: until then
-   * the reconnect replay may still need the earlier value.
+   * Not while the connection is younger than the lag or its replay has not
+   * succeeded: that replay, or the next one, still needs the earlier value.
    */
   private async recordStillConnected(instance: InstanceInfo, since: Date): Promise<void> {
     const seen = new Date(Date.now() - LAST_SEEN_LAG_MS);
-    if (!(since <= seen)) return;
+    if (!(since <= seen) || isAwaitingReplay(instance.id)) return;
     if (instance.lastSeenAt && seen.getTime() - instance.lastSeenAt.getTime() < LAST_SEEN_STEP_MS) return;
 
     try {
-      await runTenantWorkDb(this.pool, this.tenantOf(instance.id), () =>
+      await runTenantWorkDb(this.pool, instance.tenantId, () =>
         this.db
           .update(instances)
           .set({ lastSeenAt: seen })

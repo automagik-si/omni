@@ -196,16 +196,16 @@ describe('AgentReplayService', () => {
     });
 
     test('two processes hearing one connect publish a message under the same dedupe id', async () => {
-      const connect = (lastSeenAt: Date) =>
+      const connect = (connectEventId: string, lastSeenAt: Date) =>
         new AgentReplayService(
           createMockDb([createMockInstance({ lastSeenAt })], [createMockMessageRow()]),
           eventBus,
-        ).onInstanceConnect('inst-1');
-      const seen = new Date('2026-01-01T10:00:00Z');
-      await connect(seen);
-      await connect(seen);
-      // A later restart starts from a later point, so it is not mistaken for a copy.
-      await connect(new Date('2026-01-01T10:01:00Z'));
+        ).onInstanceConnect('inst-1', undefined, connectEventId);
+      await connect('event-1', new Date('2026-01-01T10:00:00Z'));
+      // The health check of the other process moved lastSeenAt between the two reads.
+      await connect('event-1', new Date('2026-01-01T10:01:00Z'));
+      // A later connect is not mistaken for a copy.
+      await connect('event-2', new Date('2026-01-01T10:01:00Z'));
 
       const calls = eventBus.publish.mock.calls as unknown[][];
       const ids = calls.map((call) => (call[2] as { publishDedupeId?: string }).publishDedupeId);

@@ -18,6 +18,7 @@ import { pgRoleUrl, provisionMigratedDatabase } from '@omni/db/pg-migrated-templ
 import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
 import { eq } from 'drizzle-orm';
 import { InstanceMonitor } from '../../plugins/instance-monitor';
+import { currentTenantScope } from '../../tenancy/tenant-scope';
 import { AgentReplayService } from '../agent-replay';
 
 const superUrl = process.env.OMNI_G4_POSTGRES_URL ?? '';
@@ -119,6 +120,62 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
     await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
 
     expect(replayed).toEqual(['during-outage']);
+  });
+
+  test('an outage whose replay failed stays in the window for the next connect', async () => {
+    await unanswered('during-outage', ago(60));
+
+    let reads = 0;
+    const failing = new Proxy(db, {
+      get(target, key) {
+        // The first read is the instance, the second one page of messages.
+        if (key === 'select' && ++reads === 2) throw new Error('connection lost');
+        return Reflect.get(target, key);
+      },
+    });
+    await new AgentReplayService(failing, bus).onInstanceConnect(instanceId);
+    expect(replayed).toEqual([]);
+    await healthCheck('connected', ago(11));
+    await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
+
+    expect(replayed).toEqual(['during-outage']);
+
+    // Recovered: the health check moves the window again.
+    await db
+      .update(instances)
+      .set({ lastSeenAt: ago(60) })
+      .where(eq(instances.id, instanceId));
+    await healthCheck('connected', ago(60));
+    expect((await lastSeen())?.getTime()).toBeGreaterThan(ago(11).getTime());
+  });
+
+  test('the write runs as the tenant on the row, not the one the owner registry may have dropped', async () => {
+    const tenantId = crypto.randomUUID();
+    let scope: string | null | undefined;
+    const row = {
+      id: instanceId,
+      name: 'flow',
+      channel: 'asc-flow',
+      ownerIdentifier: null,
+      tenantId,
+      lastSeenAt: ago(30),
+    };
+    const rowDb = {
+      select: () => ({ from: () => ({ where: async () => [row] }) }),
+      transaction: async (work: (tx: unknown) => Promise<unknown>) => work(rowDb),
+      execute: async () => [],
+      update: () => {
+        scope = currentTenantScope()?.tenantId;
+        return { set: () => ({ where: async () => undefined }) };
+      },
+    };
+    const registry = {
+      get: () => ({ getStatus: async () => ({ state: 'connected', since: ago(60) }) }),
+    } as unknown as ChannelRegistry;
+    const monitor = new InstanceMonitor(rowDb as unknown as Database, registry, { autoReconnect: false });
+    Object.assign(monitor, { tenantOf: () => null });
+    await monitor.runHealthCheck();
+    expect(scope).toBe(tenantId);
   });
 
   test('a health check never moves last_seen_at backward', async () => {
