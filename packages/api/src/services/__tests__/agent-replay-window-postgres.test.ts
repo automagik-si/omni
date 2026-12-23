@@ -16,7 +16,7 @@ import type { EventBus } from '@omni/core';
 import { type Database, agents, chats, createDbHandle, instances, messages } from '@omni/db';
 import { pgRoleUrl, provisionMigratedDatabase } from '@omni/db/pg-migrated-template';
 import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
-import { eq } from 'drizzle-orm';
+import { type SQL, eq } from 'drizzle-orm';
 import { InstanceMonitor } from '../../plugins/instance-monitor';
 import { currentTenantScope } from '../../tenancy/tenant-scope';
 import { AgentReplayService } from '../agent-replay';
@@ -180,10 +180,9 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
       await new AgentReplayService(db, bus).updateLastSeenAt(instanceId); // the disconnect
       await unanswered('during-outage', at(2000));
       setSystemTime(at(3000));
-      await new AgentReplayService(failingPage(), bus).onInstanceConnect(instanceId);
+      const latest = new AgentReplayService(failingPage(), bus).onInstanceConnect(instanceId);
       resume();
-      await older;
-      expect((await lastSeen())?.getTime()).toBe(at(1000).getTime());
+      await Promise.all([older, latest]);
 
       setSystemTime(at(3000 + 11 * MINUTE));
       await healthCheck('connected', at(3000));
@@ -192,6 +191,50 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
     } finally {
       setSystemTime();
     }
+  });
+
+  test('a connect during a replay starts its own only after the first has written last_seen_at', async () => {
+    let release = () => {};
+    let writing = () => {};
+    const isWriting = new Promise<void>((resolve) => {
+      writing = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const order: string[] = [];
+    const slowWrite = new Proxy(db, {
+      get(target, key) {
+        if (key !== 'update') return Reflect.get(target, key);
+        return () => ({
+          set: (values: { lastSeenAt: Date }) => ({
+            where: async (condition: SQL) => {
+              writing();
+              await released;
+              await target.update(instances).set(values).where(condition);
+              order.push('first wrote');
+            },
+          }),
+        });
+      },
+    });
+    const watched = new Proxy(db, {
+      get(target, key) {
+        if (key === 'select' && order.at(-1) !== 'second read') order.push('second read');
+        return Reflect.get(target, key);
+      },
+    });
+    const first = new AgentReplayService(slowWrite, bus).onInstanceConnect(instanceId);
+    await isWriting;
+    const second = new AgentReplayService(watched, bus).onInstanceConnect(instanceId);
+    // Time enough for a second replay that does not wait to read and to write.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const secondStart = Date.now();
+    release();
+    await Promise.all([first, second]);
+
+    expect(order).toEqual(['first wrote', 'second read']);
+    expect((await lastSeen())?.getTime()).toBeGreaterThanOrEqual(secondStart);
   });
 
   test('the write runs as the tenant on the row, not the one the owner registry may have dropped', async () => {

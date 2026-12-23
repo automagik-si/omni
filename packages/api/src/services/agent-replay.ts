@@ -64,11 +64,14 @@ export function loadReplayMaxAgeMs(env: Record<string, string | undefined> = pro
   return Math.min(parsed, MAX_REPLAY_WINDOW_MS);
 }
 
+/** The running reconnect replay of each instance in this process, and those waiting behind it. */
+const reconnectReplays = new Map<string, Promise<void>>();
+
 /**
- * The latest reconnect replay of each instance in this process, until it
- * succeeds. Till then `last_seen_at` marks where the next one must start.
+ * Instances whose latest reconnect replay in this process has not succeeded.
+ * Till one does, `last_seen_at` marks where the next one must start.
  */
-const awaitingReplay = new Map<string, symbol>();
+const awaitingReplay = new Set<string>();
 
 export function isAwaitingReplay(instanceId: string): boolean {
   return awaitingReplay.has(instanceId);
@@ -130,13 +133,24 @@ export class AgentReplayService {
    *   `undefined` and every block below stays ambient.
    */
   async onInstanceConnect(instanceId: string, trustedTenantId?: string | null): Promise<void> {
-    const replay = Symbol(instanceId);
-    awaitingReplay.set(instanceId, replay);
-    // A replay that ends after a newer connect began leaves the window to that one.
+    // One at a time: a replay reads last_seen_at and writes it at its end, so a
+    // second one in between would read a stale window or be overwritten.
+    const previous = reconnectReplays.get(instanceId) ?? Promise.resolve();
+    const run = previous.then(() => this.replayAfterConnect(instanceId, trustedTenantId));
+    const settled = run.catch(() => undefined);
+    reconnectReplays.set(instanceId, settled);
+    try {
+      await run;
+    } finally {
+      if (reconnectReplays.get(instanceId) === settled) reconnectReplays.delete(instanceId);
+    }
+  }
+
+  private async replayAfterConnect(instanceId: string, trustedTenantId?: string | null): Promise<void> {
+    awaitingReplay.add(instanceId);
     const succeeded = async (until?: Date) => {
-      if (awaitingReplay.get(instanceId) !== replay) return;
       await this.updateLastSeenAt(instanceId, until, trustedTenantId);
-      if (awaitingReplay.get(instanceId) === replay) awaitingReplay.delete(instanceId);
+      awaitingReplay.delete(instanceId);
     };
 
     // Discrete DB block: the instance read. Its own short worker scope, closed
