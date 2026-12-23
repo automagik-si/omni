@@ -1,3 +1,6 @@
+{{- if and (gt (int (include "omni.maxReplicas" .)) 1) (not (include "omni.multiCopy" .)) }}
+{{- fail (printf "these values allow %s omni-api replicas, but each one expects to be alone: the newest takes every channel connection and requests to the others fail with 503 CONNECTION_NOT_OWNED. Set replicaCount (and autoscaling.maxReplicas) to 1, or read docs/deployment/connection-ownership.md and set config.OMNI_MULTI_COPY=experimental" (include "omni.maxReplicas" .)) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,7 +13,11 @@ spec:
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   strategy:
-    type: {{ .Values.strategy.type }}
+    type: {{ include "omni.strategyType" . }}
+    {{- if eq (include "omni.strategyType" .) "Recreate" }}
+    # Clears what the API server filled in while this was a RollingUpdate.
+    rollingUpdate: null
+    {{- end }}
   selector:
     # NOTE: spec.selector is immutable on upgrade — omni.apiSelectorLabels
     # renders the exact label set this Deployment has always used.
@@ -185,7 +192,7 @@ spec:
       {{- if .Values.affinity }}
       affinity:
         {{- toYaml .Values.affinity | nindent 8 }}
-      {{- else if or .Values.autoscaling.enabled (gt (int .Values.replicaCount) 1) }}
+      {{- else if gt (int (include "omni.maxReplicas" .)) 1 }}
       # Default soft anti-affinity for the >1-replica case: prefer spreading
       # api replicas across nodes so a single node failure/drain cannot take
       # every replica down at once. Override via .Values.affinity.

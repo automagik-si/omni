@@ -26,24 +26,22 @@ image:
 imagePullSecrets: []
 
 # ---- replicas + scaling -----------------------------------------------------
-# Default: ONE replica, HPA OFF. Keep it that way for now.
+# ONE replica, HPA OFF. The chart refuses more than one, because each omni-api
+# process expects to be alone on its database.
 #
 # Every socket or polling connection (WhatsApp, Discord, Telegram, Slack Socket
 # Mode) has one owner: the process that holds its row in Postgres
-# (instance_connection_leases). A second replica therefore never opens a second
-# socket. But with the default settings each process expects to be alone: the
-# one that starts last takes every connection, and requests that reach the
-# others fail with 503 CONNECTION_NOT_OWNED. That covers the overlap of a
-# rolling update, not normal operation.
+# (instance_connection_leases). A second replica never opens a second socket,
+# but the one that starts last takes every connection, and requests that reach
+# the other fail with 503 CONNECTION_NOT_OWNED.
 #
-# Replicas that share the connections need extraEnv OMNI_MULTI_COPY=experimental
-# on all of them. It is not safe yet; Omni logs what is still missing at every
+# config.OMNI_MULTI_COPY=experimental makes replicas share the connections and
+# lifts the limit. It is not safe yet; Omni logs what is still missing at every
 # start (packages/api/src/connection-ownership/multi-copy.ts).
 #
-# When you do run >1 replica (replicaCount > 1 or autoscaling.enabled), the
-# chart automatically adds a PodDisruptionBudget (podDisruptionBudget below)
-# and soft pod anti-affinity, and migrate-on-boot serializes via a Postgres
-# advisory lock.
+# With several replicas the chart adds soft pod anti-affinity, and a
+# PodDisruptionBudget (below) once two are guaranteed. Migrate-on-boot
+# serializes via a Postgres advisory lock.
 replicaCount: 1
 
 autoscaling:
@@ -53,15 +51,21 @@ autoscaling:
   targetCPUUtilizationPercentage: 75
   targetMemoryUtilizationPercentage: ""
 
-# PodDisruptionBudget — rendered only when >1 replica is possible (a
-# minAvailable:1 PDB on a single replica would block node drains).
+# PodDisruptionBudget — rendered only when at least two replicas are guaranteed
+# (a minAvailable:1 PDB on a single replica would block node drains).
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
 
-# Stateless → RollingUpdate for zero-downtime rollouts.
+# Empty: Recreate, so an upgrade stops the old pod before it starts the new one.
+# omni-api is down from then until the new pod is ready. In a RollingUpdate the
+# new pod would take the channel connections before its port opens, so sends
+# through the old one would fail, and a new pod that crashes would leave the
+# connections with nobody until its leases run out.
+# With OMNI_MULTI_COPY=experimental, empty means RollingUpdate: the new pod waits
+# for the old one to hand its connections over.
 strategy:
-  type: RollingUpdate
+  type: ""
 
 # ---- service ----------------------------------------------------------------
 service:

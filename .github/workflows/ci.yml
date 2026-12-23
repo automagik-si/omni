@@ -141,6 +141,7 @@ jobs:
           scripts/release/verify-version-only-diff.test.sh
           scripts/release/verify-release-state.test.sh
           HELM_BIN="${tools}/helm/linux-amd64/helm" scripts/ci/test-helm-image-digest.sh
+          HELM_BIN="${tools}/helm/linux-amd64/helm" scripts/ci/test-helm-replicas.sh
           "${tools}/actionlint/actionlint" .github/workflows/*.yml
 
       - name: Herdr merge helper tests

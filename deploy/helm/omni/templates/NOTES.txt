@@ -3,6 +3,7 @@ omni {{ .Chart.Version }} deployed as release "{{ .Release.Name }}" in namespace
 omni-api (stateless)
   Service : {{ include "omni.fullname" . }}:{{ .Values.service.port }}  (container port 8882)
   Scaling : {{ if .Values.autoscaling.enabled }}HPA {{ .Values.autoscaling.minReplicas }}–{{ .Values.autoscaling.maxReplicas }} (target CPU {{ .Values.autoscaling.targetCPUUtilizationPercentage }}%){{ else }}{{ .Values.replicaCount }} replica(s), HPA off{{ end }}
+  Upgrade : {{ include "omni.strategyType" . }}{{ if eq (include "omni.strategyType" .) "Recreate" }} (the old pod stops first: omni-api is down until the new one is ready){{ end }}
   Health  : GET /health
 
 Wiring
@@ -19,12 +20,18 @@ Check it:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "omni.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
   curl -s localhost:{{ .Values.service.port }}/health | jq
 
-{{- if gt (int (ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled)) 1 }}
+{{- if include "omni.multiCopy" . }}
 
-WARNING: more than one omni-api replica is possible. Each channel connection
-         lives in one replica only, and requests that reach another one fail
-         with 503 CONNECTION_NOT_OWNED. Several replicas are not safe yet: see
-         "replicas + scaling" in values.yaml.
+WARNING: OMNI_MULTI_COPY=experimental. Each channel connection lives in one
+         replica only, and requests that reach another one fail with 503
+         CONNECTION_NOT_OWNED. Several replicas are not safe yet: omni-api logs
+         what is missing at every start.
+{{- else if ne (include "omni.strategyType" .) "Recreate" }}
+
+WARNING: strategy.type={{ .Values.strategy.type }} starts the new omni-api pod while the old
+         one still runs. The new pod takes every channel connection before it is
+         ready, and sends through the old one fail until then. Leave
+         strategy.type empty to stop the old pod first.
 {{- end }}
 
 {{- if not (include "omni.databaseSecretName" .) }}

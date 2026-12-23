@@ -21,6 +21,42 @@ Fully qualified app name.
 {{- end }}
 {{- end }}
 
+{{/*
+"true" when OMNI_MULTI_COPY=experimental reaches the container: several omni-api
+processes then share the channel connections. The env list beats the ConfigMap,
+and extraConfig beats config, as in the pod. A valueFrom cannot be read here and
+counts as unset.
+*/}}
+{{- define "omni.multiCopy" -}}
+{{- $value := default dict .Values.config | dig "OMNI_MULTI_COPY" "" -}}
+{{- $value = default dict .Values.extraConfig | dig "OMNI_MULTI_COPY" $value -}}
+{{- range .Values.extraEnv -}}
+{{- if eq .name "OMNI_MULTI_COPY" -}}
+{{- $value = default "" .value -}}
+{{- end -}}
+{{- end -}}
+{{- if eq ($value | toString | trim | lower) "experimental" -}}true{{- end -}}
+{{- end }}
+
+{{/*
+The fewest and the most omni-api replicas these values can lead to.
+*/}}
+{{- define "omni.minReplicas" -}}
+{{- ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled -}}
+{{- end }}
+{{- define "omni.maxReplicas" -}}
+{{- ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled -}}
+{{- end }}
+
+{{/*
+How a new version replaces the old one. Alone, the old pod has to stop first: two
+processes that both expect to be alone take each other's channel connections.
+Processes that share them hand over in a rolling update.
+*/}}
+{{- define "omni.strategyType" -}}
+{{- default (ternary "RollingUpdate" "Recreate" (eq (include "omni.multiCopy" .) "true")) .Values.strategy.type -}}
+{{- end }}
+
 {{- define "omni.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}

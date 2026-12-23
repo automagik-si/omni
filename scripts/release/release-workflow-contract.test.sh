@@ -631,6 +631,7 @@ for gate in (
     "verify-version-only-diff.test.sh",
     "verify-release-state.test.sh",
     "test-helm-image-digest.sh",
+    "test-helm-replicas.sh",
 ):
     if gate not in ci:
         errors.append(f"protected CI does not invoke {gate}")

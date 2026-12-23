@@ -157,10 +157,6 @@ render \
   >"${work}/prod.yaml"
 
 assert_count 1 "image: \"${IMAGE_REPOSITORY_RE}@${VALID_DIGEST}\"" "${work}/prod.yaml"
-assert_count 1 '^kind: HorizontalPodAutoscaler$' "${work}/prod.yaml"
-assert_count 1 '^  minReplicas: 2$' "${work}/prod.yaml"
-assert_count 1 '^  maxReplicas: 2$' "${work}/prod.yaml"
-assert_count 1 '^kind: PodDisruptionBudget$' "${work}/prod.yaml"
 assert_count 0 '^kind: (Deployment|StatefulSet)\nmetadata:\n  name: .*admin' "${work}/prod.yaml"
 assert_count 0 '^kind: Deployment\nmetadata:\n  name: .*autopg' "${work}/prod.yaml"
 assert_count 0 '^kind: StatefulSet\nmetadata:\n  name: .*minio' "${work}/prod.yaml"

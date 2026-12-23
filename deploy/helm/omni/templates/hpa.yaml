@@ -1,9 +1,8 @@
 {{- if .Values.autoscaling.enabled }}
 {{- /*
-HPA is DISABLED by default (autoscaling.enabled=false, minReplicas 1), and
-several api replicas are not safe yet: a channel connection lives in one
-replica, and requests that reach another one fail. See the
-"replicas + scaling" note in values.yaml before enabling it.
+HPA is DISABLED by default. Several api replicas are not safe yet, so
+templates/deployment.yaml refuses maxReplicas > 1 without
+OMNI_MULTI_COPY=experimental. See "replicas + scaling" in values.yaml.
 */ -}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
