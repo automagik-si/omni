@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { boot, CHAT, ELSEWHERE, GROUP, homeFor, INSTANCE, OTHER_INSTANCE, watchedOmni, flush, saved } from './thread-fixture.js'
+import { boot, CHAT, ELSEWHERE, GROUP, homeFor, INSTANCE, OTHER_INSTANCE, until, watchedOmni, flush, saved } from './thread-fixture.js'
 
 async function bench(t) {
   const omni = watchedOmni(t, { instanceIds: [INSTANCE, OTHER_INSTANCE] })
@@ -96,6 +96,31 @@ test('SC1 raw-call quiet writes, encoded paths, global changes and pending appro
   assert.match(await b.channels.omniRawOwnership('m1', 'POST', `/instances/%2e%2e/instances/${OTHER_INSTANCE}/connect`, {}), /another bot/)
   assert.match(await b.channels.omniRawOwnership(botId, 'POST', `/instances/${INSTANCE}/connect`, {}), /another bot/)
   assert.equal(b.omni.sent.length, 0)
+})
+
+test('#1966 a confirmed channel bot takes another folder and a fresh conversation, as any bot of the team', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  assert.equal(b.team.botOf(botId).sessionPinned, undefined)
+  assert.equal(saved(b.home).bots[botId].sessionPinned, undefined)
+  await b.team.updateBot(botId, { workDir: import.meta.dirname })
+  assert.equal(b.team.botOf(botId).workDir, import.meta.dirname)
+  // What a change between model families starts, and what the pin refused.
+  assert.deepEqual(await b.team.startFresh(botId), { id: botId })
+})
+
+test('#1966 a channel bot confirmed before is let go at the next start; a bot its own host pinned is not', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  const { botId: main } = await b.call('confirm_answer_bot', await b.propose('Omni', [INSTANCE]))
+  assert.equal(main, 'm1')
+  for (const id of [botId, 'm1']) b.team.state.bots[id].sessionPinned = true
+  await b.team.save()
+  await b.stop()
+  const again = await boot(t, b.home)
+  await until(() => saved(b.home).bots[botId].sessionPinned === undefined)
+  assert.equal(again.team.botOf(botId).sessionPinned, undefined)
+  assert.equal(again.team.botOf('m1').sessionPinned, true)
 })
 
 test('SC2 transfers reject split multi-channel threads and support handing a channel to an existing dedicated bot', async t => {
