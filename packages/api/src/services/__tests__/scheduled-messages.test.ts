@@ -5,6 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { ChannelPlugin } from '@omni/channel-sdk';
 import type { Database, ScheduledMessage } from '@omni/db';
+import { connectionNotOwned } from '../../connection-ownership/ownership';
 import { ScheduledMessageService } from '../scheduled-messages';
 
 const IN_ONE_HOUR = () => new Date(Date.now() + 60 * 60 * 1000);
@@ -62,7 +63,10 @@ function makePlugin(
 }
 
 /** Minimal Drizzle stand-in covering only the calls this service makes. */
-function makeDb(state: { rows: Partial<ScheduledMessage>[] }, capture?: { inserted?: Record<string, unknown> }) {
+function makeDb(
+  state: { rows: Partial<ScheduledMessage>[] },
+  capture?: { inserted?: Record<string, unknown>; updated?: Record<string, unknown> },
+) {
   const chain = (rows: unknown[]) => {
     const self: Record<string, unknown> = {};
     for (const m of ['from', 'where', 'orderBy', 'limit', 'for']) {
@@ -85,9 +89,10 @@ function makeDb(state: { rows: Partial<ScheduledMessage>[] }, capture?: { insert
       },
     }),
     update: () => ({
-      set: (v: Record<string, unknown>) => ({
-        where: () => ({ returning: async () => [{ id: 'sm-1', ...state.rows[0], ...v }] }),
-      }),
+      set: (v: Record<string, unknown>) => {
+        if (capture) capture.updated = v;
+        return { where: () => ({ returning: async () => [{ id: 'sm-1', ...state.rows[0], ...v }] }) };
+      },
     }),
     delete: () => ({ where: () => ({ returning: async () => [] }) }),
     // The sweeper CLAIMS rows: it selects+locks them, then flips them to
@@ -317,6 +322,21 @@ describe('ScheduledMessageService.sweep', () => {
 
     const stats = await svc.sweep();
     expect(stats).toEqual({ scanned: 1, sent: 0, failed: 1 });
+  });
+
+  test('a refusal because another process has the connection costs no attempt', async () => {
+    const sweepWith = async (sendThrows: Error) => {
+      const capture: { updated?: Record<string, unknown> } = {};
+      const row = { ...dueLocal, attemptCount: 2 };
+      await new ScheduledMessageService(
+        makeDb({ rows: [row] }, capture),
+        async () => makePlugin({ sendThrows }),
+        noopLogger,
+      ).sweep();
+      return capture.updated;
+    };
+    expect(await sweepWith(connectionNotOwned('i1'))).toMatchObject({ status: 'pending', attemptCount: 2 });
+    expect(await sweepWith(new Error('network down'))).toMatchObject({ attemptCount: 3 });
   });
 
   test('treats an unsuccessful SendResult as a failure, not a send', async () => {

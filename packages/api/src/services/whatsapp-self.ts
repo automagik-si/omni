@@ -13,7 +13,8 @@ import {
 
 export type SelfIdentity = z.infer<typeof SelfIdentitySchema>;
 export type SelfPlugin = ChannelPlugin & {
-  getSelfIdentity(instanceId: string): SelfIdentity;
+  /** A promise when the host first checks that the connection is in this process. */
+  getSelfIdentity(instanceId: string): SelfIdentity | Promise<SelfIdentity>;
   sendSelf(
     instanceId: string,
     input: Omit<z.infer<typeof SendSelfSchema>, 'instanceId'>,
@@ -31,12 +32,12 @@ export function selfPlugin(plugin: ChannelPlugin | undefined): SelfPlugin {
     throw new Error('Self capability unavailable');
   return plugin as SelfPlugin;
 }
-export function verifySelf(
+export async function verifySelf(
   plugin: SelfPlugin,
   instanceId: string,
   expected?: { expectedOwner: string; expectedGeneration: string },
-): SelfIdentity {
-  const value = SelfIdentitySchema.parse(plugin.getSelfIdentity(instanceId));
+): Promise<SelfIdentity> {
+  const value = SelfIdentitySchema.parse(await plugin.getSelfIdentity(instanceId));
   if (
     value.selfJid !== value.ownerIdentifier ||
     (expected && (value.ownerIdentifier !== expected.expectedOwner || value.generation !== expected.expectedGeneration))
@@ -133,7 +134,7 @@ export async function readSelfMessages(
   instanceId: string,
   input: z.infer<typeof SelfMessagesSchema>,
 ) {
-  const identity = verifySelf(plugin, instanceId, input);
+  const identity = await verifySelf(plugin, instanceId, input);
   freshInboxWindow(input);
   // Always rescan the admitted window, excluding durable known IDs in SQL BEFORE LIMIT.
   // No timestamp cursor: equal-time messages and late commits remain eligible.
@@ -183,7 +184,7 @@ export async function readSelfMessages(
       ),
     )
     .limit(1);
-  verifySelf(plugin, instanceId, input);
+  await verifySelf(plugin, instanceId, input);
   return {
     items: rows.slice(0, 50).map((row) => {
       const projected = projectSelfEvent(row.event, identity.selfJid, row.source);
@@ -200,14 +201,17 @@ export async function readSelfMessages(
   };
 }
 export async function readOwnedChats(db: Database, plugin: SelfPlugin, instanceId: string, cursor?: string) {
-  const identity = verifySelf(plugin, instanceId);
+  const identity = await verifySelf(plugin, instanceId);
   const rows = await db
     .select({ id: chats.id, name: chats.name })
     .from(chats)
     .where(and(eq(chats.instanceId, instanceId), isNull(chats.deletedAt), cursor ? gt(chats.id, cursor) : undefined))
     .orderBy(asc(chats.id))
     .limit(26);
-  verifySelf(plugin, instanceId, { expectedOwner: identity.ownerIdentifier, expectedGeneration: identity.generation });
+  await verifySelf(plugin, instanceId, {
+    expectedOwner: identity.ownerIdentifier,
+    expectedGeneration: identity.generation,
+  });
   const items = rows.slice(0, 25);
   return { items, meta: { hasMore: rows.length > 25, cursor: rows.length > 25 ? (items.at(-1)?.id ?? null) : null } };
 }
@@ -237,7 +241,7 @@ export async function readOwnedHistory(
   instanceId: string,
   input: z.infer<typeof SelfHistorySchema>,
 ) {
-  verifySelf(plugin, instanceId, input);
+  await verifySelf(plugin, instanceId, input);
   const rows = await db
     .select({
       externalId: messages.externalId,
@@ -266,7 +270,7 @@ export async function readOwnedHistory(
     .where(and(eq(chats.id, input.chatId), eq(chats.instanceId, instanceId), isNull(chats.deletedAt)))
     .limit(1);
   if (!chat) throw new Error('Selected chat unavailable');
-  verifySelf(plugin, instanceId, input);
+  await verifySelf(plugin, instanceId, input);
   return boundHistory(rows);
 }
 
@@ -277,7 +281,7 @@ export async function readSelfReceipt(
   instanceId: string,
   input: z.infer<typeof SelfReceiptSchema>,
 ) {
-  const identity = verifySelf(plugin, instanceId, input);
+  const identity = await verifySelf(plugin, instanceId, input);
   const [row] = await db
     .select({ externalId: messages.externalId, text: messages.textContent, at: messages.platformTimestamp })
     .from(messages)
@@ -307,7 +311,7 @@ export async function readSelfReceipt(
       ),
     )
     .limit(1);
-  verifySelf(plugin, instanceId, input);
+  await verifySelf(plugin, instanceId, input);
   return row
     ? {
         externalId: row.externalId,

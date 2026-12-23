@@ -5439,3 +5439,45 @@ export const instanceConnections = pgTable('instance_connections', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
 });
+
+/**
+ * One live owner per channel connection. A process opens an instance's socket or
+ * poller only while it holds that instance's row; the row exists while the
+ * connection should be up somewhere. See
+ * `packages/api/src/connection-ownership/` for the protocol.
+ *
+ * No foreign key to `instances`: a lease commits on its own connection, and a
+ * request can connect an instance before the transaction that created it commits.
+ */
+export const instanceConnectionLeases = pgTable(
+  'instance_connection_leases',
+  {
+    instanceId: uuid('instance_id').primaryKey(),
+    /** Set when instances share one platform connection (Slack app token). One holder per key. */
+    connectionKey: varchar('connection_key', { length: 100 }),
+    /**
+     * New and higher on every acquisition; a session-key write under an older fence is refused.
+     * Must stay UNIQUE: that is what makes a takeover wait for key writes in flight (migration 0106).
+     */
+    fence: bigserial('fence', { mode: 'number' }).notNull(),
+    /** Random per process start. NULL after a clean shutdown. */
+    holderId: uuid('holder_id'),
+    /** Host and pid, for people reading the row. */
+    holderName: varchar('holder_name', { length: 255 }),
+    /** This database's clock when the holder started; decides which of two single-copy processes is newer. */
+    holderStartedAt: timestamp('holder_started_at', { withTimezone: true }),
+    /** Whether the holder runs with OMNI_MULTI_COPY; such a lease is taken over only once it expires. */
+    holderShared: boolean('holder_shared').notNull().default(false),
+    acquiredAt: timestamp('acquired_at', { withTimezone: true }).notNull().defaultNow(),
+    renewedAt: timestamp('renewed_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (table) => ({
+    fenceIdx: uniqueIndex('instance_connection_leases_fence_uq').on(table.fence),
+    keyIdx: index('instance_connection_leases_key_idx')
+      .on(table.connectionKey)
+      .where(sql`${table.connectionKey} IS NOT NULL`),
+  }),
+);
+
+export type InstanceConnectionLease = typeof instanceConnectionLeases.$inferSelect;

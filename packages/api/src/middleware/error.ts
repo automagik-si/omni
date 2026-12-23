@@ -77,6 +77,7 @@ const ERROR_STATUS_MAP: Record<string, 400 | 401 | 403 | 404 | 409 | 413 | 422 |
   [ERROR_CODES.CONFLICT]: 409,
   [ERROR_CODES.PAYLOAD_TOO_LARGE]: 413,
   [ERROR_CODES.CHANNEL_NOT_CONNECTED]: 503,
+  [ERROR_CODES.CONNECTION_NOT_OWNED]: 503,
   [ERROR_CODES.CHANNEL_CONNECTION_FAILED]: 503,
   [ERROR_CODES.CHANNEL_SEND_FAILED]: 502,
   [ERROR_CODES.CHANNEL_SEND_REJECTED]: 422,
@@ -149,8 +150,9 @@ function handleHTTPException(c: Context, error: HTTPException): Response {
 /**
  * Handle OmniError (our typed errors)
  */
-function handleOmniError(c: Context, error: OmniError): Response {
+export function handleOmniError(c: Context, error: OmniError): Response {
   const status = ERROR_STATUS_MAP[error.code] ?? 500;
+  if (error.code === ERROR_CODES.CONNECTION_NOT_OWNED) c.header('Retry-After', '1');
   const response: ApiErrorResponse = {
     error: {
       code: error.code,

@@ -42,6 +42,7 @@ import type { Database, GupshupHandoffOptions, ZenviaHandoffRouting } from '@omn
 import { instances } from '@omni/db';
 import { eq } from 'drizzle-orm';
 
+import { type ConnectionOwnership, connectUnlessHeld, heldElsewhere } from '../connection-ownership';
 import { applyInboundReplyContextOption } from '../lib/inbound-reply-context';
 import { applyWhatsAppBusinessConnectionOptions } from '../lib/whatsapp-business-connection';
 import { openInstanceCredentials } from '../services/instances';
@@ -78,6 +79,8 @@ interface ReconnectResults {
   attempted: number;
   succeeded: number;
   failed: number;
+  /** Connected by another process that shares this database; absent when there was none. */
+  heldElsewhere?: number;
   errors: Array<{ instanceId: string; error: string }>;
 }
 
@@ -476,7 +479,7 @@ function applyTwilioWhatsAppOptions(
 }
 
 /**
- * Connect a single instance via its plugin
+ * Connect a single instance via its plugin. Returns false when another process holds its connection.
  */
 async function connectInstance(
   instance: {
@@ -511,7 +514,7 @@ async function connectInstance(
     inboundReplyContext?: boolean | null;
   },
   registry: ChannelRegistry,
-): Promise<void> {
+): Promise<boolean> {
   const plugin = registry.get(instance.channel as Parameters<typeof registry.get>[0]);
   if (!plugin) {
     throw new Error(`No plugin for channel: ${instance.channel}`);
@@ -531,7 +534,7 @@ async function connectInstance(
     options.presence = instance.discordPresence;
   }
 
-  await plugin.connect(instance.id, {
+  return connectUnlessHeld(plugin, instance.id, {
     instanceId: instance.id,
     credentials: {},
     options,
@@ -545,12 +548,15 @@ async function connectInstance(
  * The InstanceMonitor will retry with exponential backoff.
  */
 async function handleBatchResult(
-  result: PromiseSettledResult<string>,
+  result: PromiseSettledResult<boolean>,
   instance: { id: string; name: string },
   _db: Database,
   results: ReconnectResults,
 ): Promise<void> {
-  if (result.status === 'fulfilled') {
+  if (result.status === 'fulfilled' && !result.value) {
+    results.heldElsewhere = (results.heldElsewhere ?? 0) + 1;
+    logger.info('Instance is connected by another process', { instanceId: instance.id, name: instance.name });
+  } else if (result.status === 'fulfilled') {
     results.succeeded++;
     logger.info('Instance reconnected', { instanceId: instance.id, name: instance.name });
   } else {
@@ -584,6 +590,8 @@ export class InstanceMonitor {
   private reconnectQueue: Map<string, ReconnectState> = new Map();
   private activeReconnects = 0;
   private isRunning = false;
+  /** Free connections this process is trying to take over right now. */
+  private readonly claiming = new Set<string>();
 
   /**
    * The auth-plane read connection, injected after construction by `index.ts`
@@ -630,6 +638,45 @@ export class InstanceMonitor {
   setAuthPlane(authPlaneDb: Database, env?: NodeJS.ProcessEnv): void {
     this.authPlaneDb = authPlaneDb;
     this.env = env;
+  }
+
+  /**
+   * Take over connections whose process stopped or died (several processes only: alone nothing is ever
+   * offered). Does not wait for the next health check, so a takeover is as fast as the lease allows.
+   */
+  followOwnership(ownership: ConnectionOwnership): void {
+    ownership.onClaimable((instanceIds) => {
+      this.takeOver(instanceIds).catch((error) => logger.error('Takeover failed', { error: String(error) }));
+    });
+  }
+
+  private async takeOver(instanceIds: string[]): Promise<void> {
+    const todo = instanceIds.filter((instanceId) => !this.claiming.has(instanceId));
+    for (const instanceId of todo) this.claiming.add(instanceId);
+    const worker = async () => {
+      for (let instanceId = todo.shift(); instanceId; instanceId = todo.shift()) {
+        try {
+          await this.takeOverOne(instanceId);
+        } catch (error) {
+          // The lease is free again and the health check retries with its usual backoff.
+          logger.warn('Could not take a connection over', { instanceId, error: String(error) });
+        } finally {
+          this.claiming.delete(instanceId);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: this.config.maxConcurrentReconnects }, worker));
+  }
+
+  private async takeOverOne(instanceId: string): Promise<void> {
+    if (!this.isRunning) return;
+    const instance = await this.fetchInstanceById(instanceId);
+    // Switched off, deleted, or of a tenant this process has not seen yet (the health check will).
+    if (!instance?.isActive) return;
+    if (await connectInstance(instance, this.registry)) {
+      this.reconnectQueue.delete(instanceId);
+      logger.info('Took a connection over', { instanceId });
+    }
   }
 
   /**
@@ -776,6 +823,10 @@ export class InstanceMonitor {
     if (!plugin) return;
 
     try {
+      if (await heldElsewhere(plugin, instance.id)) {
+        this.reconnectQueue.delete(instance.id);
+        return;
+      }
       const status = await plugin.getStatus(instance.id);
 
       if (needsReconnect(status)) {
@@ -923,9 +974,12 @@ export class InstanceMonitor {
         return;
       }
 
-      await connectInstance(instance, this.registry);
+      const connected = await connectInstance(instance, this.registry);
       this.reconnectQueue.delete(state.instanceId);
-      logger.info('Reconnect successful', { instanceId: state.instanceId, attempts: state.attempts });
+      logger.info(connected ? 'Reconnect successful' : 'Reconnect dropped: another process holds the connection', {
+        instanceId: state.instanceId,
+        attempts: state.attempts,
+      });
     } catch (error) {
       await this.handleReconnectFailure(state, String(error));
     } finally {
@@ -951,6 +1005,7 @@ export class InstanceMonitor {
   private async fetchInstanceById(instanceId: string): Promise<{
     id: string;
     channel: string;
+    isActive: boolean;
     telegramBotToken?: string | null;
     telegramReactionLevel?: string | null;
     discordBotToken?: string | null;
@@ -1166,9 +1221,7 @@ async function processSingleBatch(
   db: Database,
   results: ReconnectResults,
 ): Promise<void> {
-  const batchResults = await Promise.allSettled(
-    batch.map((instance) => connectInstance(instance, registry).then(() => instance.id)),
-  );
+  const batchResults = await Promise.allSettled(batch.map((instance) => connectInstance(instance, registry)));
 
   for (let j = 0; j < batchResults.length; j++) {
     const result = batchResults[j];

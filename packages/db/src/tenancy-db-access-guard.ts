@@ -827,6 +827,16 @@ export const REGISTERED_DB_ACCESS: readonly RegisteredDbAccess[] = [
       'Migration/backfill/schema tooling. Invoked explicitly by an operator under the DDL identity, never from a request; the runtime role holds no privilege it needs.',
   },
   {
+    file: 'packages/api/src/connection-ownership/index.ts',
+    table: '*',
+    class: 'control-plane',
+    justification:
+      'Process lifecycle: a two-connection pool on the serving identity, opened only when several Omni processes share ' +
+      'the database, that reads and writes nothing but instance_connection_leases (which process holds which channel ' +
+      'socket). It runs from a timer for every instance this process holds, before and outside any request, so there is ' +
+      'no tenant context to take; the table holds no tenant data and no tenant surface returns it.',
+  },
+  {
     file: 'packages/api/src/index.ts',
     table: '*',
     class: 'control-plane',

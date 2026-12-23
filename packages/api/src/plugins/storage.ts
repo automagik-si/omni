@@ -35,10 +35,10 @@
  */
 
 import type { PluginStorage } from '@omni/channel-sdk';
-import { createLogger } from '@omni/core';
+import { ERROR_CODES, OmniError, createLogger } from '@omni/core';
 import type { Database } from '@omni/db';
 import { pluginStorage } from '@omni/db';
-import { and, eq, gt, isNotNull, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { type SQL, and, eq, gt, isNotNull, isNull, like, lt, or, sql } from 'drizzle-orm';
 import { lookupInstanceOwner } from '../tenancy/instance-owner-registry';
 import { openCredentialField, sealCredentialField } from '../tenancy/sealed-credentials';
 
@@ -68,8 +68,37 @@ class DatabasePluginStorage implements PluginStorage {
   constructor(
     private readonly db: Database,
     private readonly pluginId: string,
+    /** Reads the lease this process holds for an instance; absent = connections have no owner to check. */
+    private readonly fenceOf?: ConnectionFence,
+    /** Set on a store made by {@link forConnection}: its writes apply only under this lease. */
+    private readonly bound?: { instanceId: string; fence: number | null },
   ) {
     this.prefix = `plugin:${pluginId}:`;
+  }
+
+  forConnection(instanceId: string): PluginStorage {
+    const fence = this.fenceOf?.(instanceId);
+    if (fence === undefined) return this;
+    return new DatabasePluginStorage(this.db, this.pluginId, this.fenceOf, { instanceId, fence });
+  }
+
+  /**
+   * The lease row this write belongs to, locked until the write commits. A takeover changes the row's
+   * fence, a key column, so it waits for this lock; once it committed, the row no longer matches and
+   * the write applies to nothing. That order is what keeps a late key of the old owner from landing
+   * after the new owner read its keys.
+   */
+  private lease(bound: { fence: number | null }): SQL {
+    return sql`SELECT 1 FROM instance_connection_leases WHERE fence = ${bound.fence}::bigint FOR KEY SHARE`;
+  }
+
+  private refuse(instanceId: string): never {
+    throw new OmniError({
+      code: ERROR_CODES.CONNECTION_NOT_OWNED,
+      message: 'Refused to write connection state: another process may own this connection now.',
+      context: { instanceId, pluginId: this.pluginId },
+      recoverable: true,
+    });
   }
 
   private getFullKey(key: string): string {
@@ -125,6 +154,19 @@ class DatabasePluginStorage implements PluginStorage {
     const serializedValue = sealCredentialField(tenantForStorageKey(fullKey), plainValue);
     const expiresAt = ttlMs ? new Date(Date.now() + ttlMs) : null;
 
+    if (this.bound) {
+      const written = await this.db.execute(sql`
+        WITH lease AS MATERIALIZED (${this.lease(this.bound)})
+        INSERT INTO plugin_storage (plugin_id, key, value, expires_at, updated_at)
+        SELECT ${this.pluginId}, ${fullKey}, ${serializedValue}, ${expiresAt?.toISOString() ?? null}::timestamptz, now()
+        FROM lease
+        ON CONFLICT (plugin_id, key) DO UPDATE
+        SET value = excluded.value, expires_at = excluded.expires_at, updated_at = excluded.updated_at
+        RETURNING id`);
+      if (written.length === 0) this.refuse(this.bound.instanceId);
+      return;
+    }
+
     await this.db
       .insert(pluginStorage)
       .values({
@@ -146,6 +188,18 @@ class DatabasePluginStorage implements PluginStorage {
 
   async delete(key: string): Promise<boolean> {
     const fullKey = this.getFullKey(key);
+
+    if (this.bound) {
+      const [answer] = await this.db.execute<{ allowed: boolean; deleted: boolean }>(sql`
+        WITH lease AS MATERIALIZED (${this.lease(this.bound)}),
+        gone AS (
+          DELETE FROM plugin_storage WHERE plugin_id = ${this.pluginId} AND key = ${fullKey} AND EXISTS (SELECT 1 FROM lease)
+          RETURNING id
+        )
+        SELECT EXISTS (SELECT 1 FROM lease) AS allowed, EXISTS (SELECT 1 FROM gone) AS deleted`);
+      if (!answer?.allowed) this.refuse(this.bound.instanceId);
+      return answer?.deleted ?? false;
+    }
 
     const result = await this.db
       .delete(pluginStorage)
@@ -289,19 +343,25 @@ class InMemoryPluginStorage implements PluginStorage {
   }
 }
 
+/** The fence of the lease this process holds for a connection; null = holds none, undefined = needs none. */
+export type ConnectionFence = (instanceId: string) => number | null | undefined;
+
 /**
  * Storage factory - creates appropriate storage based on available resources
  */
 let globalDb: Database | null = null;
+let globalFenceOf: ConnectionFence | undefined;
 const storageInstances = new Map<string, PluginStorage>();
 
-export function setStorageDatabase(db: Database): void {
+/** Set before the plugins initialize: they keep the store they are given. */
+export function setStorageDatabase(db: Database, fenceOf?: ConnectionFence): void {
   globalDb = db;
+  globalFenceOf = fenceOf;
 
   // Upgrade previously-created in-memory stores once DB becomes available.
   for (const [pluginId, storage] of storageInstances.entries()) {
     if (storage instanceof InMemoryPluginStorage) {
-      storageInstances.set(pluginId, new DatabasePluginStorage(db, pluginId));
+      storageInstances.set(pluginId, new DatabasePluginStorage(db, pluginId, fenceOf));
     }
   }
 }
@@ -319,15 +379,15 @@ export function setStorageDatabase(db: Database): void {
  * table stand-in. This exposes the class without widening the production API —
  * `getPluginStorage` remains the only way production code obtains a store.
  */
-export function __createPluginStorageForTest(db: Database, pluginId: string): PluginStorage {
-  return new DatabasePluginStorage(db, pluginId);
+export function __createPluginStorageForTest(db: Database, pluginId: string, fenceOf?: ConnectionFence): PluginStorage {
+  return new DatabasePluginStorage(db, pluginId, fenceOf);
 }
 
 export function getPluginStorage(pluginId: string): PluginStorage {
   let storage = storageInstances.get(pluginId);
   if (!storage) {
     if (globalDb) {
-      storage = new DatabasePluginStorage(globalDb, pluginId);
+      storage = new DatabasePluginStorage(globalDb, pluginId, globalFenceOf);
     } else {
       log.warn('Database not available, using in-memory storage', { pluginId });
       storage = new InMemoryPluginStorage(pluginId);

@@ -1542,7 +1542,7 @@ messagesRoutes.post('/send-self', zValidator('json', SendSelfSchema), async (c) 
   try {
     const instance = await c.get('services').instances.getById(instanceId);
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
-    verifySelf(plugin, instanceId, input);
+    await verifySelf(plugin, instanceId, input);
     const text = sanitizeOutboundText(input.text);
     if (!text.trim()) return c.json({ error: { code: 'SELF_TEXT_REQUIRED' } }, 400);
     return c.json({ data: await plugin.sendSelf(instanceId, { ...input, text }) }, 201);

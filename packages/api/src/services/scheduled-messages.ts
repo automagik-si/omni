@@ -26,6 +26,7 @@ import { ERROR_CODES, type Logger, OmniError, createLogger } from '@omni/core';
 import type { Database, ScheduledMessage, ScheduledMessageDeliveryMode } from '@omni/db';
 import { instances, resolveEnforcementMode, scheduledMessages } from '@omni/db';
 import { type SQL, and, asc, eq, inArray, lte, or, sql } from 'drizzle-orm';
+import { isConnectionNotOwned } from '../connection-ownership';
 import { isMultitenancyEnabled } from '../tenancy/feature-flag';
 import { enumerateActiveWorkTenants } from '../tenancy/periodic-tenant-work';
 
@@ -406,7 +407,7 @@ export class ScheduledMessageService {
         stats.sent++;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const attempts = row.attemptCount + 1;
+        const attempts = attemptsAfter(row, error);
         // Only give up once we're out of attempts — a transient outage should
         // not discard a message the user asked us to send. Releasing the claim
         // back to `pending` re-arms the row for the next tick.
@@ -460,6 +461,11 @@ export class ScheduledMessageService {
       metadata: { isThreadBroadcast: input.isThreadBroadcast ?? false },
     };
   }
+}
+
+/** When another process has the connection nothing was tried: a later sweep, there, can still send it. */
+function attemptsAfter(row: ScheduledMessage, error: unknown): number {
+  return row.attemptCount + (isConnectionNotOwned(error) ? 0 : 1);
 }
 
 /** Convenience resolver bound to the instances table + a plugin registry lookup. */

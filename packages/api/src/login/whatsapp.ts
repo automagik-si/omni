@@ -48,7 +48,7 @@ export function whatsappAccess(services: Services): WhatsAppAccess {
       for (const instance of items) {
         if (!instance.isActive) continue;
         try {
-          const identity = self.getSelfIdentity(instance.id);
+          const identity = await self.getSelfIdentity(instance.id);
           const phone = phoneDigits(identity.ownerIdentifier);
           if (phone) {
             accounts.push({ instanceId: instance.id, instanceName: instance.name, phone, selfJid: identity.selfJid });
@@ -63,7 +63,7 @@ export function whatsappAccess(services: Services): WhatsAppAccess {
       const self = await plugin();
       if (!self) throw new Error('WhatsApp is not available');
       // The identity is read again at send time: the account must still be the one connected.
-      const identity = self.getSelfIdentity(account.instanceId);
+      const identity = await self.getSelfIdentity(account.instanceId);
       if (phoneDigits(identity.ownerIdentifier) !== account.phone) throw new Error('That WhatsApp account changed');
       await self.sendSelf(account.instanceId, {
         expectedOwner: identity.ownerIdentifier,

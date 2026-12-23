@@ -214,7 +214,9 @@ describe('closed native self API', () => {
         excludeExternalIds: [],
       }),
     ).rejects.toThrow();
-    expect(() => verifySelf(plugin, ID, { ...expected, expectedOwner: '5511888887777@s.whatsapp.net' })).toThrow();
+    await expect(
+      verifySelf(plugin, ID, { ...expected, expectedOwner: '5511888887777@s.whatsapp.net' }),
+    ).rejects.toThrow();
   });
 });
 
@@ -303,16 +305,16 @@ test('rolling inbox proof tolerates transport delay at seven days and blocks sta
   }
 });
 
-test('missing or invalid authenticated epoch is rejected by the strict native identity boundary', () => {
+test('missing or invalid authenticated epoch is rejected by the strict native identity boundary', async () => {
   const { connectedAt: _epoch, ...missing } = identity;
   const plugin = { getSelfIdentity: () => missing } as unknown as SelfPlugin;
-  expect(() => verifySelf(plugin, ID)).toThrow();
-  expect(() =>
+  await expect(verifySelf(plugin, ID)).rejects.toThrow();
+  await expect(
     verifySelf(
       { getSelfIdentity: () => ({ ...identity, connectedAt: 'not-authenticated-time' }) } as unknown as SelfPlugin,
       ID,
     ),
-  ).toThrow();
+  ).rejects.toThrow();
 });
 
 test('exact self receipt excludes foreign recipients and null does not send or prove absence', async () => {
@@ -528,7 +530,7 @@ test('actual native self send and message.sent consumers produce a readable real
     } as NativeEvent;
     for (const handler of handlers.get('message.sent') ?? []) await handler(event);
   };
-  const current = plugin.getSelfIdentity(ID);
+  const current = await plugin.getSelfIdentity(ID);
   const sent = await plugin.sendSelf(ID, {
     expectedOwner: OWNER,
     expectedGeneration: current.generation,

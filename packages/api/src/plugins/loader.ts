@@ -16,6 +16,7 @@ import {
 import type { EventBus } from '@omni/core';
 import type { Database } from '@omni/db';
 
+import { type ConnectionOwnership, ownPlugin } from '../connection-ownership';
 import { createPluginContext } from './context';
 import { createLogger } from './logger';
 import { setStorageDatabase } from './storage';
@@ -78,6 +79,8 @@ export interface LoadPluginsOptions {
   eventBus: EventBus;
   /** Database connection */
   db: Database;
+  /** Lets each connection live in one process; absent = this process owns everything it opens. */
+  ownership?: ConnectionOwnership;
 }
 
 export interface LoadPluginsResult {
@@ -95,13 +98,14 @@ export interface LoadPluginsResult {
  * Load and initialize all channel plugins
  */
 export async function loadChannelPlugins(options: LoadPluginsOptions): Promise<LoadPluginsResult> {
-  const { eventBus, db } = options;
+  const { eventBus, db, ownership } = options;
 
   // Set database for persistent storage BEFORE creating plugin contexts
-  setStorageDatabase(db);
+  setStorageDatabase(db, ownership && ((instanceId) => ownership.fenceOf(instanceId)));
 
   // Import the singleton registry from channel-sdk
   const { channelRegistry } = await import('@omni/channel-sdk');
+  channelRegistry.setDecorator(ownership ? (plugin) => ownPlugin(plugin, ownership) : null);
 
   // Check if channels were pre-registered (bundled npm distribution)
   const preRegistered = channelRegistry.getAll();
@@ -109,7 +113,7 @@ export async function loadChannelPlugins(options: LoadPluginsOptions): Promise<L
     logger.info('Using pre-registered channel plugins', { count: preRegistered.length });
     for (const plugin of preRegistered) {
       try {
-        const context = createPluginContext({ pluginId: plugin.id, eventBus, db });
+        const context = createPluginContext({ pluginId: plugin.id, eventBus, db, connectionGuard: ownership });
         await channelRegistry.initialize(plugin.id, context);
         logger.info(`Initialized channel: ${plugin.id}`, { name: plugin.name, version: plugin.version });
       } catch (error) {
@@ -152,6 +156,7 @@ export async function loadChannelPlugins(options: LoadPluginsOptions): Promise<L
         pluginId: plugin.id,
         eventBus,
         db,
+        connectionGuard: ownership,
       });
 
       await channelRegistry.initialize(plugin.id, context);
