@@ -13,7 +13,7 @@
 #
 # `build:server` EXTERNALIZES native/heavy deps (@anthropic-ai/claude-agent-sdk,
 # @snazzah/davey, libsodium-wrappers, opusscript, pdf-parse, mammoth, exceljs,
-# sharp). The runtime image therefore ships a `bun install --production`
+# sharp, baileys-core). The runtime image therefore ships a `bun install --production`
 # node_modules so those externalized requires resolve at runtime.
 # =============================================================================
 

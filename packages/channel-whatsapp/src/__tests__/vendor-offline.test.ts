@@ -13,6 +13,7 @@ it('exercises the installed vendor in a fresh process without module mocks or li
   expect(output).toContain('PASS legacy credentials');
   expect(output).toContain('PASS linked-device identities');
   expect(output).toContain('PASS passkey relying party');
+  expect(output).toContain('PASS passkey ceremony keeps its secret');
   expect(output).toContain('PASS compressed protobuf history');
   expect(output).toContain('PASS real media encryption');
 }, 35_000);

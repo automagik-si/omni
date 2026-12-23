@@ -14,8 +14,8 @@
   },
   "omni": {
     "tarball": "baileys-v7.3.0.tgz",
-    "sha256": "1427418d3d56ef3498860bbcddf03c203e44d6a198fad1faeb55edbdd227f5d0",
-    "patchSha256": "306b549fb40120ac0fb5acb7b007a0b7443f81498a166b4fe53f077972371890",
+    "sha256": "150a8f6b663d1c70d7dfb65d49d9648f35b27eb3f52888e2e5eb4c41198ec842",
+    "patchSha256": "2e103db1cdb549ed830ff40643743a381da6d384eaaeea3e7c56a2e78bc67efd",
     "deltas": [
       {
         "path": "lib/Socket/business.d.ts",
@@ -65,7 +65,7 @@
       {
         "path": "lib/Socket/socket.js",
         "officialSha256": "758977f72f0c513c81a40d34227c0320875b3517a2b0d7c9db4898c6e1d55418",
-        "omniSha256": "7166ff7eda868fea30bdbc0730d915e4826274a3f415d9002111bdc5e8157e1b"
+        "omniSha256": "170b6de1af393953a4aadaf11c22d07df171002c36817466ca7fe701de002839"
       },
       {
         "path": "lib/Types/Socket.d.ts",

@@ -118,17 +118,27 @@
  import { BinaryInfo } from '../WAM/BinaryInfo.js';
  import { USyncQuery, USyncUser } from '../WAUSync/index.js';
  import { WebSocketClient } from './Client/index.js';
-@@ -403,6 +403,9 @@
+@@ -403,6 +403,11 @@
      let keepAliveReq;
      let keepAliveGeneration = 0;
      let qrTimer;
 +    let passkeyHandoff;
 +    let passkeyLinkingCache;
 +    let passkeySkipHandoffUX = false;
++    /** true from a passkey request until the ceremony fails or the connection closes */
++    let passkeyCeremonyActive = false;
      /** re-renders the pairing QR on screen, set while a QR flow is live on this connection */
      let refreshPairingQR;
      /** true between the offline_preview and the offline end marker of the current connection */
-@@ -1151,6 +1154,158 @@
+@@ -764,6 +769,7 @@
+             clearTimeout(qrTimer);
+             // the QR on screen belonged to this connection; the next one gets its own from pair-device
+             refreshPairingQR = undefined;
++            passkeyCeremonyActive = false;
+             stopOfflineCatchUp();
+             try {
+                 await ws.close();
+@@ -1151,6 +1157,165 @@
          const ciphered = aesEncryptCTR(authState.creds.pairingEphemeralKeyPair.public, key, randomIv);
          return Buffer.concat([salt, randomIv, ciphered]);
      }
@@ -156,6 +166,7 @@
 +            logger.warn({ from: notification.attrs.from }, 'ignored passkey request from unexpected sender');
 +            return;
 +        }
++        passkeyCeremonyActive = true;
 +        try {
 +            const publicKey = await getPasskeyRequestOptions(notification);
 +            clearTimeout(qrTimer);
@@ -173,6 +184,7 @@
 +        catch (error) {
 +            const message = error instanceof Error ? error.message : 'Unable to process passkey request';
 +            logger.warn({ err: error }, 'failed to process passkey request');
++            passkeyCeremonyActive = false;
 +            ev.emit('connection.update', {
 +                passkey: { state: 'error', phase: 'request', message }
 +            });
@@ -256,6 +268,11 @@
 +        catch (error) {
 +            const message = error instanceof Error ? error.message : 'Unable to continue passkey pairing';
 +            logger.warn({ err: error }, 'failed to process passkey continuation');
++            // no linking cache: a repeat after the confirmation, which pair-success still has to answer
++            if (passkeyLinkingCache) {
++                passkeyLinkingCache = undefined;
++                passkeyCeremonyActive = false;
++            }
 +            ev.emit('connection.update', {
 +                passkey: { state: 'error', phase: 'continuation', message }
 +            });
@@ -287,7 +304,7 @@
      const sendWAMBuffer = (wamBuffer) => {
          return query({
              tag: 'iq',
-@@ -1182,6 +1337,12 @@
+@@ -1182,6 +1347,12 @@
      ws.on('close', () => void onConnectionEnd(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed }), 'transport'));
      // the server terminated the connection
      ws.on('CB:xmlstreamend', () => void onConnectionEnd(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }), 'server'));
@@ -300,7 +317,19 @@
      // QR gen
      ws.on('CB:iq,type:set,pair-device', async (stanza) => {
          const iq = {
-@@ -1553,6 +1714,8 @@
+@@ -1240,6 +1411,11 @@
+             logger.debug('ignoring companion_reg_refresh: pairing already completed or in progress');
+             return;
+         }
++        // the passkey handoff and confirmation are bound to the current secret too
++        if (passkeyCeremonyActive) {
++            logger.debug('ignoring companion_reg_refresh: passkey pairing in progress');
++            return;
++        }
+         creds.advSecretKey = randomBytes(32).toString('base64');
+         ev.emit('creds.update', { advSecretKey: creds.advSecretKey });
+         logger.info('rotated adv secret on companion_reg_refresh');
+@@ -1553,6 +1729,8 @@
          refreshMediaConn,
          getMediaHost,
          requestPairingCode,
