@@ -98,6 +98,22 @@ test('SC1 raw-call quiet writes, encoded paths, global changes and pending appro
   assert.equal(b.omni.sent.length, 0)
 })
 
+test('SC1 a channel id names the same channel however it is written', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  const spellings = [OTHER_INSTANCE.toUpperCase(), OTHER_INSTANCE.replaceAll('-', ''), `{${OTHER_INSTANCE}}`]
+  for (const id of [OTHER_INSTANCE, ...spellings]) {
+    assert.equal(b.channels.channelOwner(id), botId, id)
+    assert.equal(b.channels.canChannel('m1', id, 'write'), false, id)
+    assert.equal(b.channels.canChannel(botId, id, 'write'), true, id)
+    assert.match(await b.tool('omni_call', { method: 'POST', path: '/messages/send', body: JSON.stringify({ instanceId: id, to: 'x@g.us', text: 'wrong' }) }), /belongs to another bot/, id)
+    assert.match(await b.channels.omniRawOwnership('m1', 'POST', `/instances/${encodeURIComponent(id)}/connect`, {}), /another bot/, id)
+    assert.equal(await b.channels.omniRawOwnership(botId, 'POST', `/instances/${encodeURIComponent(id)}/connect`, {}), undefined, id)
+    assert.match(b.channels.omniOwnershipRefusal('m1', { type: 'channel', id }, 'send'), /no authority/, id)
+  }
+  assert.equal(b.omni.sent.length, 0)
+})
+
 test('SC2 transfers reject split multi-channel threads and support handing a channel to an existing dedicated bot', async t => {
   const b = await bench(t)
   const result = await b.channels.threads.create([{ channelId: INSTANCE, chatId: CHAT }, { channelId: OTHER_INSTANCE, chatId: ELSEWHERE }], 'Together', '')
