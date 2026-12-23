@@ -313,9 +313,11 @@ export class NatsEventBus implements EventBus, ConnectorEventPublisher {
     const maxPayload = this.nc?.info?.max_payload ?? DEFAULT_NATS_MAX_PAYLOAD;
     assertEventPayloadSize(data.length, maxPayload);
     const headers = buildTraceHeaders();
+    const msgID = metadata?.publishDedupeId;
+    const options = headers || msgID ? { ...(headers && { headers }), ...(msgID && { msgID }) } : undefined;
     let ack: Awaited<ReturnType<JetStreamClient['publish']>>;
     try {
-      ack = headers ? await js.publish(subject, data, { headers }) : await js.publish(subject, data);
+      ack = await js.publish(subject, data, options);
     } catch (error) {
       // Headers count against max_payload too, so the pre-check can pass and the server still refuse.
       throw toPayloadTooLargeError(error, data.length, maxPayload) ?? error;

@@ -195,6 +195,27 @@ describe('AgentReplayService', () => {
       expect(db.update).toHaveBeenCalledTimes(1);
     });
 
+    test('processes that replay at the same time publish a message under the same dedupe id', async () => {
+      // Each starting process announces its own connect, and may read another lastSeenAt.
+      for (const lastSeenAt of [new Date('2026-01-01T10:00:00Z'), new Date('2026-01-01T10:01:00Z')]) {
+        const db = createMockDb([createMockInstance({ lastSeenAt })], [createMockMessageRow()]);
+        await new AgentReplayService(db, eventBus).onInstanceConnect('inst-1');
+      }
+
+      const calls = eventBus.publish.mock.calls as unknown[][];
+      const ids = calls.map((call) => (call[2] as { publishDedupeId?: string }).publishDedupeId);
+      expect(ids).toEqual(['agent-replay:msg-1', 'agent-replay:msg-1']);
+    });
+
+    test('a replay someone asks for is never dropped as a copy', async () => {
+      const db = createMockDb([createMockInstance()], [createMockMessageRow()]);
+      db.select(); // the mock answers its first read with the instance, which this path does not read
+      await new AgentReplayService(db, eventBus).replayMissedMessages({ instanceId: 'inst-1' });
+
+      const [call] = eventBus.publish.mock.calls as unknown[][];
+      expect(call?.[2]).not.toHaveProperty('publishDedupeId');
+    });
+
     test('does NOT update lastSeenAt when replay throws', async () => {
       const instance = createMockInstance();
       let selectCallCount = 0;
