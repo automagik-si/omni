@@ -1218,61 +1218,66 @@ async function processMessage(
     return; // Duplicate — drop silently
   }
 
-  // Note: Mention replacement (@phone → @Name) is handled in agent-dispatcher
-  // with database lookup for better reliability across API restarts
+  try {
+    // Note: Mention replacement (@phone → @Name) is handled in agent-dispatcher
+    // with database lookup for better reliability across API restarts
 
-  // Resolve @lid JID to phone-based JID before any event emission
-  const { chatId, rawChatId } = resolveChatId(plugin, instanceId, msg);
+    // Resolve @lid JID to phone-based JID before any event emission
+    const { chatId, rawChatId } = resolveChatId(plugin, instanceId, msg);
 
-  const externalId = msg.key.id || '';
-  const senderJid = resolveSenderJid(plugin, instanceId, msg, chatId);
-  const { id: senderId } = fromJid(senderJid);
-  const replyToId = getReplyToId(msg);
+    const externalId = msg.key.id || '';
+    const senderJid = resolveSenderJid(plugin, instanceId, msg, chatId);
+    const { id: senderId } = fromJid(senderJid);
+    const replyToId = getReplyToId(msg);
 
-  // Handle special message types (reactions, edits, deletes) — returns true if handled
-  if (await handleSpecialMessage(plugin, instanceId, content, externalId, chatId, senderId, msg)) {
-    return;
+    // Handle special message types (reactions, edits, deletes) — returns true if handled
+    if (await handleSpecialMessage(plugin, instanceId, content, externalId, chatId, senderId, msg)) {
+      return;
+    }
+
+    // Download media if present (non-blocking on failure)
+    const mediaResult = await tryDownloadMedia(msg, instanceId, externalId, plugin.getApiBaseUrl());
+    if (mediaResult) {
+      content.mediaUrl = mediaResult.mediaUrl;
+      content.mediaLocalPath = mediaResult.mediaLocalPath;
+      content.mimeType = mediaResult.mimeType;
+    }
+    const mediaReadyAt = Date.now();
+
+    // Annotate LID identity info for downstream persistence
+    annotateLidResolution(msg, rawChatId);
+
+    // Annotate sender LID status independently of chat addressing mode.
+    // In group chats the chat JID is @g.us (not @lid), so addressingMode stays unset,
+    // but individual participants can still be @lid. Downstream identity resolution
+    // uses this flag to skip phone extraction for LID sender IDs.
+    annotateSenderLidStatus(msg, senderJid);
+
+    // Resolve LID sender to phone for access rule checks (LID-first mode).
+    // Access rules match phone numbers, so we need the phone even when the
+    // sender is addressed as @lid. Stores resolvedSenderPhone on rawPayload.
+    annotateSenderResolvedPhone(msg, senderJid, plugin, instanceId);
+
+    // Extract platform timestamp (T0) — WhatsApp sends seconds since epoch
+    const platformTimestamp = getPlatformTimestamp(msg);
+
+    // Pass all content fields including extended ones (poll, event, product, etc.)
+    await plugin.handleMessageReceived(
+      instanceId,
+      externalId,
+      chatId,
+      senderId,
+      content,
+      replyToId,
+      msg,
+      isFromMe(msg),
+      platformTimestamp,
+      { ingestedAt, mediaReadyAt },
+    );
+  } catch (error) {
+    if (externalIdForDedupe) dedupeCache.release(instanceId, externalIdForDedupe);
+    throw error;
   }
-
-  // Download media if present (non-blocking on failure)
-  const mediaResult = await tryDownloadMedia(msg, instanceId, externalId, plugin.getApiBaseUrl());
-  if (mediaResult) {
-    content.mediaUrl = mediaResult.mediaUrl;
-    content.mediaLocalPath = mediaResult.mediaLocalPath;
-    content.mimeType = mediaResult.mimeType;
-  }
-  const mediaReadyAt = Date.now();
-
-  // Annotate LID identity info for downstream persistence
-  annotateLidResolution(msg, rawChatId);
-
-  // Annotate sender LID status independently of chat addressing mode.
-  // In group chats the chat JID is @g.us (not @lid), so addressingMode stays unset,
-  // but individual participants can still be @lid. Downstream identity resolution
-  // uses this flag to skip phone extraction for LID sender IDs.
-  annotateSenderLidStatus(msg, senderJid);
-
-  // Resolve LID sender to phone for access rule checks (LID-first mode).
-  // Access rules match phone numbers, so we need the phone even when the
-  // sender is addressed as @lid. Stores resolvedSenderPhone on rawPayload.
-  annotateSenderResolvedPhone(msg, senderJid, plugin, instanceId);
-
-  // Extract platform timestamp (T0) — WhatsApp sends seconds since epoch
-  const platformTimestamp = getPlatformTimestamp(msg);
-
-  // Pass all content fields including extended ones (poll, event, product, etc.)
-  await plugin.handleMessageReceived(
-    instanceId,
-    externalId,
-    chatId,
-    senderId,
-    content,
-    replyToId,
-    msg,
-    isFromMe(msg),
-    platformTimestamp,
-    { ingestedAt, mediaReadyAt },
-  );
 }
 
 /**
@@ -1387,7 +1392,11 @@ export function setupMessageHandlers(
 
       if (shouldProcessMessage(plugin, instanceId, msg)) {
         annotateUpsertType(msg, upsert.type);
-        await processMessage(plugin, instanceId, msg, cache);
+        try {
+          await processMessage(plugin, instanceId, msg, cache);
+        } catch {
+          log.error('Failed to process inbound message', { instanceId, messageId: msg.key.id });
+        }
       }
     }
   });
@@ -1417,7 +1426,10 @@ export function setupMessageHandlers(
     if ('keys' in deletion) {
       // Batch deletion
       for (const key of deletion.keys) {
-        await plugin.handleMessageDeleted(instanceId, key.id || '', key.remoteJid || '', key.fromMe || false);
+        // Same chat id as the upsert of the original, so persistence orders the delete
+        // after it instead of on a separate phone-or-LID key.
+        const { chatId } = resolveChatId(plugin, instanceId, { key } as WAMessage);
+        await plugin.handleMessageDeleted(instanceId, key.id || '', chatId, key.fromMe || false);
       }
     }
   });

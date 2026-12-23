@@ -582,6 +582,7 @@ export class InstanceMonitor {
   private healthCheckTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectQueueTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectQueue: Map<string, ReconnectState> = new Map();
+  private reconnectsInFlight = new Set<string>();
   private activeReconnects = 0;
   private isRunning = false;
 
@@ -899,7 +900,7 @@ export class InstanceMonitor {
     const ready: ReconnectState[] = [];
 
     for (const state of this.reconnectQueue.values()) {
-      if (state.nextAttempt <= now) {
+      if (state.nextAttempt <= now && !this.reconnectsInFlight.has(state.instanceId)) {
         ready.push(state);
       }
     }
@@ -911,6 +912,7 @@ export class InstanceMonitor {
    * Attempt to reconnect an instance
    */
   private async attemptReconnect(state: ReconnectState): Promise<void> {
+    this.reconnectsInFlight.add(state.instanceId);
     this.activeReconnects++;
 
     try {
@@ -929,6 +931,7 @@ export class InstanceMonitor {
     } catch (error) {
       await this.handleReconnectFailure(state, String(error));
     } finally {
+      this.reconnectsInFlight.delete(state.instanceId);
       this.activeReconnects--;
     }
   }

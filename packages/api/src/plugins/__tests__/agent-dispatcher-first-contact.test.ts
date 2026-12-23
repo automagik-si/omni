@@ -135,6 +135,7 @@ function eventBus() {
     handlers,
     subscribe: mock(async (type: string, handler: (event: Record<string, unknown>) => Promise<void>) => {
       handlers.set(type, handler);
+      return { id: `sub-${type}`, pattern: `${type}.>`, isAlive: () => true, unsubscribe: async () => {} };
     }),
     publish: mock(async () => ({ seq: 1 })),
     connect: mock(async () => {}),

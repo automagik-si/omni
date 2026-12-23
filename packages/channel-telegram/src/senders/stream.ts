@@ -52,6 +52,9 @@ export class TelegramStreamSender implements StreamSender {
   private thinkingDurationMs: number | undefined;
   private pendingEditTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRenderedText = '';
+  private renderedAnswer = false;
+  private aborted = false;
+  private editInFlight: Promise<void> = Promise.resolve();
   private retryDelay = 1000;
   private readonly throttleMs: number;
 
@@ -79,7 +82,7 @@ export class TelegramStreamSender implements StreamSender {
     if (elapsed < MIN_THINKING_DISPLAY_MS) return;
 
     const html = this.buildThinkingHtml(delta.thinking);
-    await this.throttledEdit(html);
+    await this.throttledEdit(html, false);
   }
 
   async onContentDelta(delta: StreamDelta & { phase: 'content' }): Promise<void> {
@@ -107,12 +110,14 @@ export class TelegramStreamSender implements StreamSender {
       displayHtml = `${escapedContent}█`;
     }
 
-    await this.throttledEdit(displayHtml);
+    await this.throttledEdit(displayHtml, contentText.trim().length > 0);
   }
 
   async onFinal(delta: StreamDelta & { phase: 'final' }): Promise<void> {
     this.phase = 'done';
     this.clearPendingEdit();
+    await this.editInFlight;
+    if (this.aborted) return;
 
     const finalContent = delta.content;
     if (!finalContent) {
@@ -158,7 +163,7 @@ export class TelegramStreamSender implements StreamSender {
 
   /** Send all chunks as new messages (no placeholder to edit). */
   private async finalizeWithNewMessages(chunks: string[], hasHtml: boolean): Promise<void> {
-    for (let i = 0; i < chunks.length; i++) {
+    for (let i = 0; i < chunks.length && !this.aborted; i++) {
       const chunk = chunks[i];
       if (!chunk) continue;
       // First chunk uses HTML if thinking block present; rest are plain
@@ -173,7 +178,7 @@ export class TelegramStreamSender implements StreamSender {
 
   /** Send chunks[1..n] as new messages. */
   private async sendRemainingChunks(chunks: string[]): Promise<void> {
-    for (let i = 1; i < chunks.length; i++) {
+    for (let i = 1; i < chunks.length && !this.aborted; i++) {
       const chunk = chunks[i];
       if (chunk) {
         await this.sendNewMessage(chunk, true);
@@ -181,16 +186,22 @@ export class TelegramStreamSender implements StreamSender {
     }
   }
 
-  async onError(delta: StreamDelta & { phase: 'error' }): Promise<void> {
+  async onError(delta: StreamDelta & { phase: 'error' }): Promise<boolean> {
     this.phase = 'done';
     this.clearPendingEdit();
+    await this.editInFlight;
     log.error('Stream error', { chatId: this.chatId, error: delta.error });
-    await this.deleteIfExists();
+    // Partial answer text that could not be deleted is still shown, so no fallback.
+    // A thinking placeholder is not an answer, whether or not its delete worked.
+    const deleted = await this.deleteIfExists();
+    return this.renderedAnswer && !deleted;
   }
 
   async abort(): Promise<void> {
+    this.aborted = true;
     this.phase = 'done';
     this.clearPendingEdit();
+    await this.editInFlight;
     await this.deleteIfExists();
   }
 
@@ -215,7 +226,7 @@ export class TelegramStreamSender implements StreamSender {
     return `<blockquote expandable>🧠 Thought${durationLabel}\n${truncated}</blockquote>`;
   }
 
-  private async throttledEdit(html: string): Promise<void> {
+  private async throttledEdit(html: string, isAnswer: boolean): Promise<void> {
     // Don't edit if text hasn't changed
     if (html === this.lastRenderedText) return;
 
@@ -225,7 +236,7 @@ export class TelegramStreamSender implements StreamSender {
     if (elapsed >= this.throttleMs) {
       // Safe to edit immediately
       this.clearPendingEdit();
-      await this.doEdit(html);
+      await this.queueEdit(html, isAnswer);
     } else {
       // Schedule edit for when throttle window expires
       this.clearPendingEdit();
@@ -233,7 +244,7 @@ export class TelegramStreamSender implements StreamSender {
       this.pendingEditTimer = setTimeout(() => {
         this.pendingEditTimer = null;
         if (this.phase !== 'done') {
-          this.doEdit(html).catch((err) => {
+          this.queueEdit(html, isAnswer).catch((err) => {
             log.error('Pending edit failed', { chatId: this.chatId, error: String(err) });
           });
         }
@@ -241,7 +252,16 @@ export class TelegramStreamSender implements StreamSender {
     }
   }
 
-  private async doEdit(html: string): Promise<void> {
+  // A throttle timer can start a send while the dispatcher is reading the next delta.
+  // Keep renders ordered and let cleanup wait for the last send to settle.
+  private queueEdit(html: string, isAnswer: boolean): Promise<void> {
+    this.editInFlight = this.editInFlight.then(() => {
+      if (this.phase !== 'done') return this.doEdit(html, isAnswer);
+    });
+    return this.editInFlight;
+  }
+
+  private async doEdit(html: string, isAnswer: boolean): Promise<void> {
     try {
       if (!this.messageId) {
         // Create placeholder message
@@ -256,6 +276,7 @@ export class TelegramStreamSender implements StreamSender {
         });
       }
       this.lastRenderedText = html;
+      this.renderedAnswer = isAnswer;
       this.lastEditAt = Date.now();
       this.retryDelay = 1000; // Reset backoff on success
     } catch (err: unknown) {
@@ -306,14 +327,18 @@ export class TelegramStreamSender implements StreamSender {
     });
   }
 
-  private async deleteIfExists(): Promise<void> {
-    if (!this.messageId) return;
+  /** Delete the partial reply. Returns false when it could not be deleted and stays visible. */
+  private async deleteIfExists(): Promise<boolean> {
+    if (!this.messageId) return true;
+    let deleted = true;
     try {
       await this.bot.api.deleteMessage(this.chatId, this.messageId);
     } catch {
       // Best effort — message may already be gone
+      deleted = false;
     }
     this.messageId = null;
+    return deleted;
   }
 
   private clearPendingEdit(): void {
@@ -324,11 +349,12 @@ export class TelegramStreamSender implements StreamSender {
   }
 
   private async retryOnRateLimit(fn: () => Promise<void>): Promise<void> {
-    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    for (let attempt = 0; attempt < MAX_RETRIES && !this.aborted; attempt++) {
       try {
         await fn();
         return;
       } catch (err: unknown) {
+        if (this.aborted) return;
         const errStr = String(err);
         if ((errStr.includes('429') || errStr.includes('Too Many Requests')) && attempt < MAX_RETRIES - 1) {
           const delay = this.retryDelay * (attempt + 1);

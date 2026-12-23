@@ -21,24 +21,40 @@ import { setupSyncWorker } from '../sync-worker';
 
 const dialect = new PgDialect();
 
+/**
+ * NATS subject matching: `*` is one token, `>` is the rest. The real bus publishes
+ * `{type}.{channelType}.{instanceId}` and uses a subscribe pattern as the consumer's
+ * filter subject as is, so a pattern without a wildcard never receives an event.
+ */
+function subjectMatches(pattern: string, subject: string): boolean {
+  const want = pattern.split('.');
+  const have = subject.split('.');
+  for (let i = 0; i < want.length; i++) {
+    if (want[i] === '>') return have.length > i;
+    if (want[i] !== '*' && want[i] !== have[i]) return false;
+  }
+  return want.length === have.length;
+}
+
 function captureBus() {
-  const handlers = new Map<string, (event: unknown) => Promise<void>>();
+  const handlers: Array<{ pattern: string; handler: (event: unknown) => Promise<void> }> = [];
   const bus = {
     subscribe: async (type: string, handler: (event: never) => Promise<void>) => {
-      handlers.set(type, handler as unknown as (event: unknown) => Promise<void>);
+      handlers.push({ pattern: `${type}.>`, handler: handler as unknown as (event: unknown) => Promise<void> });
       return { unsubscribe: async () => {} };
     },
-    subscribePattern: async (type: string, handler: (event: never) => Promise<void>) => {
-      handlers.set(type, handler as unknown as (event: unknown) => Promise<void>);
+    subscribePattern: async (pattern: string, handler: (event: never) => Promise<void>) => {
+      handlers.push({ pattern, handler: handler as unknown as (event: unknown) => Promise<void> });
       return { unsubscribe: async () => {} };
     },
     publish: async () => ({ id: 'evt-1' }),
     publishGeneric: async () => ({ id: 'evt-1' }),
   } as unknown as EventBus;
   const fire = async (type: string, event: unknown) => {
-    const handler = handlers.get(type);
-    if (!handler) throw new Error(`No handler registered for ${type}`);
-    await handler(event);
+    const subject = `${type}.whatsapp-baileys.test-instance`;
+    const matched = handlers.filter((h) => subjectMatches(h.pattern, subject));
+    if (matched.length === 0) throw new Error(`No handler registered for ${type}`);
+    for (const h of matched) await h.handler(event);
   };
   return { bus, fire };
 }
@@ -366,6 +382,7 @@ describe('message-persistence DM naming (#1831)', () => {
         resolveDmContactName: mock(async () => options.participantContactName ?? null),
       },
       messages: {
+        findStoredInInstanceChat: mock(async () => null),
         findOrCreate: mock(async (_chatId: string, _extId: string, data: Record<string, unknown>) => {
           createdMessages.push(data);
           return { message: { id: 'msg-1' }, created: true };

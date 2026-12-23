@@ -16,7 +16,7 @@
  * one class over.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { EventBus } from '@omni/core';
 import type { Database } from '@omni/db';
 import { currentTenantScope } from '../../tenancy/tenant-scope';
@@ -112,6 +112,17 @@ function harness(observed: Observed[]) {
 }
 
 describe('event-listeners threads the envelope tenant into the replay', () => {
+  // The replay waits before it reads (OMNI_AGENT_REPLAY_SETTLE_MS); these tests look at the read itself.
+  let savedSettle: string | undefined;
+  beforeAll(() => {
+    savedSettle = process.env.OMNI_AGENT_REPLAY_SETTLE_MS;
+    process.env.OMNI_AGENT_REPLAY_SETTLE_MS = '0';
+  });
+  afterAll(() => {
+    if (savedSettle === undefined) Reflect.deleteProperty(process.env, 'OMNI_AGENT_REPLAY_SETTLE_MS');
+    else process.env.OMNI_AGENT_REPLAY_SETTLE_MS = savedSettle;
+  });
+
   test('instance.connected, tenant envelope: the replay read runs in that tenant’s scope', async () => {
     const observed: Observed[] = [];
     const h = harness(observed);

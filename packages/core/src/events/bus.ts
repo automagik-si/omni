@@ -57,6 +57,29 @@ export interface SubscribeOptions {
   ackWaitMs?: number;
   /** Maximum concurrent message handlers (default: 1 = sequential) */
   concurrency?: number;
+  /**
+   * With concurrency > 1: events with the same key run one at a time, in
+   * delivery order; different keys run in parallel. Without it, any event may
+   * run alongside any other.
+   *
+   * The order holds within one subscription in one process: two replicas
+   * sharing a durable consumer, including the old and new process during a
+   * rolling deploy, can still run the same key at once. A message that is
+   * retried or handed back at shutdown returns after later ones of its key.
+   * It is only as good as the key, so two keys for the same thing (a chat
+   * reached by two addresses) do not wait for each other. A message waiting
+   * for its key holds a concurrency slot, so a burst on one key can fill every
+   * slot and run the lane at the speed of that key until it drains. If the
+   * handler ahead of it is still running when the shutdown grace ends, the
+   * waiting message is not handed back and returns after ack_wait.
+   *
+   * The callback runs on the parsed event before payload validation, once per
+   * message: keep it cheap and pure. If it throws, the message gets a key of
+   * its own. A key can carry personal data (a chat id is a phone number on
+   * WhatsApp), so it is never logged and must not become a metric label.
+   */
+  orderingKey?: (event: OmniEvent) => string;
+  batchSize?: number;
 }
 
 /**
