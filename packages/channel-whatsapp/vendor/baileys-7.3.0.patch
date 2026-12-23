@@ -1,0 +1,689 @@
+--- a/lib/Socket/business.d.ts
++++ b/lib/Socket/business.d.ts
+@@ -248,6 +248,8 @@
+     digestKeyBundle: () => Promise<void>;
+     rotateSignedPreKey: () => Promise<void>;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/chats.d.ts
++++ b/lib/Socket/chats.d.ts
+@@ -133,6 +133,8 @@
+     refreshMediaConn: (forceGet?: boolean) => Promise<import("../index.js").MediaConnInfo>;
+     getMediaHost: () => string;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../Types/index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/communities.d.ts
++++ b/lib/Socket/communities.d.ts
+@@ -302,6 +302,8 @@
+     digestKeyBundle: () => Promise<void>;
+     rotateSignedPreKey: () => Promise<void>;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../Types/index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/groups.d.ts
++++ b/lib/Socket/groups.d.ts
+@@ -176,6 +176,8 @@
+     refreshMediaConn: (forceGet?: boolean) => Promise<import("../index.js").MediaConnInfo>;
+     getMediaHost: () => string;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../Types/index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/index.d.ts
++++ b/lib/Socket/index.d.ts
+@@ -289,6 +289,8 @@
+     digestKeyBundle: () => Promise<void>;
+     rotateSignedPreKey: () => Promise<void>;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: import("../index.js").BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/messages-recv.d.ts
++++ b/lib/Socket/messages-recv.d.ts
+@@ -233,6 +233,8 @@
+     digestKeyBundle: () => Promise<void>;
+     rotateSignedPreKey: () => Promise<void>;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../Types/index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/messages-send.d.ts
++++ b/lib/Socket/messages-send.d.ts
+@@ -251,6 +251,8 @@
+     digestKeyBundle: () => Promise<void>;
+     rotateSignedPreKey: () => Promise<void>;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../Types/index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/newsletter.d.ts
++++ b/lib/Socket/newsletter.d.ts
+@@ -181,6 +181,8 @@
+     refreshMediaConn: (forceGet?: boolean) => Promise<import("../index.js").MediaConnInfo>;
+     getMediaHost: () => string;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: import("../index.js").PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: import("../index.js").BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: import("../index.js").BinaryInfo;
+--- a/lib/Socket/socket.d.ts
++++ b/lib/Socket/socket.d.ts
+@@ -1,5 +1,5 @@
+ import { Boom } from '@hapi/boom';
+-import { type AuthenticationCreds, type MediaConnInfo, type NewChatMessageCapInfo, type ReachoutTimelockState, type SocketConfig, type SocketStatus } from '../Types/index.js';
++import { type PasskeyCredentialResponse, type AuthenticationCreds, type MediaConnInfo, type NewChatMessageCapInfo, type ReachoutTimelockState, type SocketConfig, type SocketStatus } from '../Types/index.js';
+ import { type BinaryNode } from '../WABinary/index.js';
+ import { BinaryInfo } from '../WAM/BinaryInfo.js';
+ import { USyncQuery } from '../WAUSync/index.js';
+@@ -50,6 +50,8 @@
+     refreshMediaConn: (forceGet?: boolean) => Promise<MediaConnInfo>;
+     getMediaHost: () => string;
+     requestPairingCode: (phoneNumber: string, customPairingCode?: string) => Promise<string>;
++    sendPasskeyResponse: (input: PasskeyCredentialResponse | unknown) => Promise<void>;
++    sendPasskeyConfirmation: () => Promise<void>;
+     updateServerTimeOffset: ({ attrs }: BinaryNode) => void;
+     sendUnifiedSession: () => Promise<void>;
+     wamBuffer: BinaryInfo;
+--- a/lib/Socket/socket.js
++++ b/lib/Socket/socket.js
+@@ -6,9 +6,9 @@
+ import { DEF_CALLBACK_PREFIX, DEF_TAG_PREFIX, INITIAL_PREKEY_COUNT, MIN_PREKEY_COUNT, NOISE_WA_HEADER, OFFLINE_BATCH_DEBOUNCE_MS, OFFLINE_BATCH_SIZE, PROCESSABLE_HISTORY_TYPES, TimeMs, UPLOAD_TIMEOUT } from '../Defaults/index.js';
+ import { QueryIds, ReachoutTimelockEnforcementType } from '../Types/index.js';
+ import { DisconnectReason, XWAPaths } from '../Types/index.js';
+-import { addTransactionCapability, aesEncryptCTR, bindWaitForConnectionUpdate, buildPairingQRData, bytesToCrockford, configureSuccessfulPairing, Curve, DEF_MEDIA_HOST, defaultReconnectPolicy, derivePairingCodeKey, generateLoginNode, generateMdTagPrefix, generateRegistrationNode, getCodeFromWSError, getErrorCodeFromStreamError, getNextPreKeysNode, getPairingCodePlatform, makeEventBuffer, makeNoiseHandler, promiseTimeout, signedKeyPair, xmppSignedPreKey } from '../Utils/index.js';
++import { buildEncryptedPasskeyPairingRequest, buildPasskeyPrologue, continuePasskeyPairing, derivePasskeyHandoffKey, parsePasskeyCredentialResponse, parsePasskeyRequestOptions, addTransactionCapability, aesEncryptCTR, bindWaitForConnectionUpdate, buildPairingQRData, bytesToCrockford, configureSuccessfulPairing, Curve, DEF_MEDIA_HOST, defaultReconnectPolicy, derivePairingCodeKey, generateLoginNode, generateMdTagPrefix, generateRegistrationNode, getCodeFromWSError, getErrorCodeFromStreamError, getNextPreKeysNode, getPairingCodePlatform, makeEventBuffer, makeNoiseHandler, promiseTimeout, signedKeyPair, xmppSignedPreKey } from '../Utils/index.js';
+ import { makeMutex } from '../Utils/make-mutex.js';
+-import { assertNodeErrorFree, binaryNodeToString, encodeBinaryNode, getAllBinaryNodeChildren, getBinaryNodeChild, getBinaryNodeChildren, isLidUser, jidDecode, jidEncode, S_WHATSAPP_NET } from '../WABinary/index.js';
++import { assertNodeErrorFree, binaryNodeToString, encodeBinaryNode, getAllBinaryNodeChildren, getBinaryNodeChild, getBinaryNodeChildren, isLidUser, jidDecode, jidEncode, SERVER_JID, S_WHATSAPP_NET } from '../WABinary/index.js';
+ import { BinaryInfo } from '../WAM/BinaryInfo.js';
+ import { USyncQuery, USyncUser } from '../WAUSync/index.js';
+ import { WebSocketClient } from './Client/index.js';
+@@ -403,6 +403,9 @@
+     let keepAliveReq;
+     let keepAliveGeneration = 0;
+     let qrTimer;
++    let passkeyHandoff;
++    let passkeyLinkingCache;
++    let passkeySkipHandoffUX = false;
+     /** re-renders the pairing QR on screen, set while a QR flow is live on this connection */
+     let refreshPairingQR;
+     /** true between the offline_preview and the offline end marker of the current connection */
+@@ -1151,6 +1154,158 @@
+         const ciphered = aesEncryptCTR(authState.creds.pairingEphemeralKeyPair.public, key, randomIv);
+         return Buffer.concat([salt, randomIv, ciphered]);
+     }
++    const getPasskeyRequestOptions = async (notification) => {
++        let optionsNode = notification ? getBinaryNodeChild(notification, 'passkey_request_options') : undefined;
++        if (!optionsNode) {
++            const response = await query({
++                tag: 'iq',
++                attrs: {
++                    to: S_WHATSAPP_NET,
++                    type: 'get',
++                    xmlns: 'md'
++                },
++                content: [{ tag: 'passkey_request_options', attrs: {} }]
++            });
++            optionsNode = getBinaryNodeChild(response, 'passkey_request_options');
++        }
++        if (!optionsNode?.content || Array.isArray(optionsNode.content)) {
++            throw new Error('Passkey request did not contain public key options');
++        }
++        return parsePasskeyRequestOptions(Buffer.from(optionsNode.content));
++    };
++    const handlePasskeyRequest = async (notification) => {
++        if (notification.attrs.from !== S_WHATSAPP_NET && notification.attrs.from !== SERVER_JID) {
++            logger.warn({ from: notification.attrs.from }, 'ignored passkey request from unexpected sender');
++            return;
++        }
++        try {
++            const publicKey = await getPasskeyRequestOptions(notification);
++            clearTimeout(qrTimer);
++            passkeyHandoff = {
++                key: derivePasskeyHandoffKey(creds.advSecretKey),
++                createdAt: Date.now()
++            };
++            creds.advSecretKey = randomBytes(32).toString('base64');
++            ev.emit('creds.update', { advSecretKey: creds.advSecretKey });
++            ev.emit('connection.update', {
++                qr: undefined,
++                passkey: { state: 'request', publicKey }
++            });
++        }
++        catch (error) {
++            const message = error instanceof Error ? error.message : 'Unable to process passkey request';
++            logger.warn({ err: error }, 'failed to process passkey request');
++            ev.emit('connection.update', {
++                passkey: { state: 'error', phase: 'request', message }
++            });
++        }
++    };
++    const sendPasskeyResponse = async (input) => {
++        const credential = parsePasskeyCredentialResponse(input);
++        const refResponse = await query({
++            tag: 'iq',
++            attrs: {
++                to: S_WHATSAPP_NET,
++                type: 'get',
++                xmlns: 'md'
++            },
++            content: [{ tag: 'ref', attrs: {} }]
++        });
++        const refNode = getBinaryNodeChild(refResponse, 'ref');
++        if (!refNode?.content || Array.isArray(refNode.content)) {
++            throw new Error('WhatsApp did not provide a companion reference');
++        }
++        const handoffKey = passkeyHandoff && Date.now() - passkeyHandoff.createdAt < 5 * 60000 ? passkeyHandoff.key : undefined;
++        const prologue = buildPasskeyPrologue({
++            credential,
++            pairingRef: Buffer.from(refNode.content).toString('utf8'),
++            browser,
++            handoffKey,
++            companionNonce: randomBytes(32)
++        });
++        passkeyLinkingCache = prologue.cache;
++        passkeySkipHandoffUX = prologue.skipHandoffUX;
++        await query({
++            tag: 'iq',
++            attrs: {
++                to: S_WHATSAPP_NET,
++                type: 'set',
++                xmlns: 'md'
++            },
++            content: [{ tag: 'passkey_prologue', attrs: {}, content: prologue.content }]
++        });
++        passkeyHandoff = undefined;
++    };
++    const handlePasskeyContinuation = async (notification) => {
++        if (notification.attrs.from !== S_WHATSAPP_NET && notification.attrs.from !== SERVER_JID) {
++            logger.warn({ from: notification.attrs.from }, 'ignored passkey continuation from unexpected sender');
++            return;
++        }
++        try {
++            if (!passkeyLinkingCache) {
++                throw new Error('Passkey continuation arrived without an active ceremony');
++            }
++            const identityNode = getBinaryNodeChild(notification, 'primary_ephemeral_identity');
++            if (!identityNode?.content || Array.isArray(identityNode.content)) {
++                throw new Error('Passkey continuation did not contain a primary identity');
++            }
++            const primaryIdentity = proto.PrimaryEphemeralIdentity.decode(Buffer.from(identityNode.content));
++            const continuation = continuePasskeyPairing({ cache: passkeyLinkingCache, primaryIdentity });
++            passkeyLinkingCache = continuation.cache;
++            await query({
++                tag: 'iq',
++                attrs: {
++                    to: S_WHATSAPP_NET,
++                    type: 'set',
++                    xmlns: 'md'
++                },
++                content: [
++                    {
++                        tag: 'companion_nonce',
++                        attrs: {},
++                        content: passkeyLinkingCache.companionNonce
++                    }
++                ]
++            });
++            ev.emit('connection.update', {
++                passkey: {
++                    state: 'confirmation',
++                    code: continuation.code,
++                    skipHandoffUX: passkeySkipHandoffUX
++                }
++            });
++        }
++        catch (error) {
++            const message = error instanceof Error ? error.message : 'Unable to continue passkey pairing';
++            logger.warn({ err: error }, 'failed to process passkey continuation');
++            ev.emit('connection.update', {
++                passkey: { state: 'error', phase: 'continuation', message }
++            });
++        }
++    };
++    const sendPasskeyConfirmation = async () => {
++        if (!passkeyLinkingCache) {
++            throw new Error('No passkey confirmation is pending');
++        }
++        const encryptedRequest = buildEncryptedPasskeyPairingRequest({
++            cache: passkeyLinkingCache,
++            noisePublicKey: creds.noiseKey.public,
++            identityPublicKey: creds.signedIdentityKey.public,
++            advSecretKey: creds.advSecretKey,
++            iv: randomBytes(12)
++        });
++        await query({
++            tag: 'iq',
++            attrs: {
++                to: S_WHATSAPP_NET,
++                type: 'set',
++                xmlns: 'md'
++            },
++            content: [{ tag: 'encrypted_pairing_request', attrs: {}, content: encryptedRequest }]
++        });
++        passkeyLinkingCache = undefined;
++        passkeySkipHandoffUX = false;
++    };
+     const sendWAMBuffer = (wamBuffer) => {
+         return query({
+             tag: 'iq',
+@@ -1182,6 +1337,12 @@
+     ws.on('close', () => void onConnectionEnd(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed }), 'transport'));
+     // the server terminated the connection
+     ws.on('CB:xmlstreamend', () => void onConnectionEnd(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }), 'server'));
++    ws.on('CB:notification,type:passkey_prologue_request', (notification) => {
++        void handlePasskeyRequest(notification);
++    });
++    ws.on('CB:notification,type:crsc_continuation', (notification) => {
++        void handlePasskeyContinuation(notification);
++    });
+     // QR gen
+     ws.on('CB:iq,type:set,pair-device', async (stanza) => {
+         const iq = {
+@@ -1553,6 +1714,8 @@
+         refreshMediaConn,
+         getMediaHost,
+         requestPairingCode,
++        sendPasskeyResponse,
++        sendPasskeyConfirmation,
+         updateServerTimeOffset,
+         sendUnifiedSession,
+         wamBuffer: publicWAMBuffer,
+--- a/lib/Types/Socket.d.ts
++++ b/lib/Types/Socket.d.ts
+@@ -164,6 +164,8 @@
+     linkPreviewImageThumbnailWidth: number;
+     /** Should Baileys ask the phone for full history, will be received async */
+     syncFullHistory: boolean;
++    /** Omni patch: advertise group history support in the companion registration (default: false) */
++    supportGroupHistory?: boolean;
+     /** Should baileys fire init queries automatically, default true */
+     fireInitQueries: boolean;
+     /**
+--- a/lib/Types/State.d.ts
++++ b/lib/Types/State.d.ts
+@@ -24,6 +24,41 @@
+ export type SocketStatus = 'idle' | 'connecting' | 'open' | 'closing' | 'reconnecting' | 'closed' | 'destroyed';
+ /** Who ended a connection: this process, the WhatsApp server, or the network/WebSocket. */
+ export type DisconnectInitiator = 'local' | 'server' | 'transport';
++export type PasskeyPublicKeyCredentialRequestOptions = {
++    challenge: string;
++    timeout?: number;
++    rpId: string;
++    allowCredentials?: Array<{
++        id: string;
++        type: string;
++        transports?: string[];
++    }>;
++    userVerification?: string;
++    extensions?: Record<string, unknown>;
++};
++export type PasskeyCredentialResponse = {
++    id: string;
++    rawId: string;
++    type: string;
++    response: {
++        clientDataJSON: string;
++        authenticatorData: string;
++        signature: string;
++        userHandle: string | null;
++    };
++};
++export type PasskeyConnectionUpdate = {
++    state: 'request';
++    publicKey: PasskeyPublicKeyCredentialRequestOptions;
++} | {
++    state: 'confirmation';
++    code: string;
++    skipHandoffUX: boolean;
++} | {
++    state: 'error';
++    phase: 'request' | 'continuation';
++    message: string;
++};
+ export type ConnectionState = {
+     /** connection is now open, connecting or closed */
+     connection: WAConnectionState;
+@@ -38,6 +73,8 @@
+     isNewLogin?: boolean;
+     /** the current QR code */
+     qr?: string;
++    /** passkey ceremony requested by WhatsApp during companion pairing */
++    passkey?: PasskeyConnectionUpdate;
+     /** has the device received all pending notifications while it was offline */
+     receivedPendingNotifications?: boolean;
+     /** legacy connection options */
+--- a/lib/Utils/decode-wa-message.js
++++ b/lib/Utils/decode-wa-message.js
+@@ -360,7 +360,13 @@
+                             author,
+                             isSessionRecordError: isSessionRecordError(err)
+                         };
+-                        logger.error(errorContext, 'failed to decrypt message');
++                        // Omni patch: a missing session or pre-key is routine, the retry path recovers it
++                        if (isSignalError(err, 'NO_SESSION') || isSignalError(err, 'MISSING_PRE_KEY')) {
++                            logger.debug(errorContext, 'skipping transient decrypt miss; retry path will handle it');
++                        }
++                        else {
++                            logger.error(errorContext, 'failed to decrypt message');
++                        }
+                         fullMessage.messageStubType = proto.WebMessageInfo.StubType.CIPHERTEXT;
+                         const errorMessage = safeGetErrorMessage(err);
+                         fullMessage.messageStubParameters = [errorMessage];
+--- a/lib/Utils/index.d.ts
++++ b/lib/Utils/index.d.ts
+@@ -32,3 +32,4 @@
+ export * from './username.js';
+ export { issueTcTokenIfNeeded, readTcToken } from './tc-token-utils.js';
+ export * from './scheduled-messages.js';
++export * from './passkey.js';
+--- a/lib/Utils/index.js
++++ b/lib/Utils/index.js
+@@ -32,3 +32,4 @@
+ export * from './username.js';
+ export { issueTcTokenIfNeeded, readTcToken } from './tc-token-utils.js';
+ export * from './scheduled-messages.js';
++export * from './passkey.js';
+--- a/lib/Utils/passkey.d.ts
++++ b/lib/Utils/passkey.d.ts
+@@ -0,0 +1,48 @@
++import { proto } from '../../WAProto/index.js';
++import type { PasskeyCredentialResponse, PasskeyPublicKeyCredentialRequestOptions, WABrowserDescription } from '../Types/index.js';
++import { Curve } from './crypto.js';
++export type PasskeyLinkingCache = {
++    keyPair: ReturnType<typeof Curve.generateKeyPair>;
++    companionNonce: Buffer;
++    pairingRef: string;
++    deviceType: proto.DeviceProps.PlatformType;
++    encryptionKey?: Buffer;
++};
++export declare const parsePasskeyRequestOptions: (content: Buffer) => PasskeyPublicKeyCredentialRequestOptions;
++export declare const parsePasskeyCredentialResponse: (input: unknown) => PasskeyCredentialResponse;
++export declare const getPasskeyDeviceType: (browser: WABrowserDescription) => proto.DeviceProps.PlatformType;
++export declare const derivePasskeyHandoffKey: (advSecretKey: string) => Buffer;
++export declare const buildPasskeyPrologue: ({ credential, pairingRef, browser, handoffKey, keyPair, companionNonce }: {
++    credential: PasskeyCredentialResponse;
++    pairingRef: string;
++    browser: WABrowserDescription;
++    handoffKey?: Buffer;
++    keyPair?: ReturnType<typeof Curve.generateKeyPair>;
++    companionNonce: Buffer;
++}) => {
++    content: BinaryPasskeyNode[];
++    payload: Buffer;
++    cache: PasskeyLinkingCache;
++    skipHandoffUX: boolean;
++};
++export declare const continuePasskeyPairing: ({ cache, primaryIdentity }: {
++    cache: PasskeyLinkingCache;
++    primaryIdentity: proto.IPrimaryEphemeralIdentity;
++}) => {
++    cache: PasskeyLinkingCache;
++    code: string;
++};
++export declare const buildEncryptedPasskeyPairingRequest: ({ cache, noisePublicKey, identityPublicKey, advSecretKey, iv }: {
++    cache: PasskeyLinkingCache;
++    noisePublicKey: Uint8Array;
++    identityPublicKey: Uint8Array;
++    advSecretKey: string;
++    iv: Buffer;
++}) => Buffer;
++type BinaryPasskeyNode = {
++    tag: string;
++    attrs: Record<string, string>;
++    content: Buffer;
++};
++export {};
++//# sourceMappingURL=passkey.d.ts.map
+\ No newline at end of file
+--- a/lib/Utils/passkey.js
++++ b/lib/Utils/passkey.js
+@@ -0,0 +1,182 @@
++import { proto } from '../../WAProto/index.js';
++import { aesEncryptGCM, Curve, hkdf, hmacSign, sha256 } from './crypto.js';
++import { bytesToCrockford } from './generics.js';
++const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
++const PASSKEY_HANDOFF_INFO = 'shortcake-passkey-handoff-v1';
++const PAIRING_ENCRYPTION_INFO = 'Pairing Information Encryption Key';
++const assertBase64Url = (value, field, nullable = false) => {
++    if (nullable && value === null) {
++        return null;
++    }
++    if (typeof value !== 'string' || !value || !BASE64URL_PATTERN.test(value)) {
++        throw new Error(`Invalid ${field} in passkey payload`);
++    }
++    return value;
++};
++const parseAllowedCredentials = (value) => {
++    if (value === undefined) {
++        return undefined;
++    }
++    if (!Array.isArray(value)) {
++        throw new Error('Invalid allowCredentials in passkey request');
++    }
++    return value.map((credential, index) => {
++        if (!credential || typeof credential !== 'object') {
++            throw new Error(`Invalid allowCredentials[${index}] in passkey request`);
++        }
++        const candidate = credential;
++        if (typeof candidate.type !== 'string' || !candidate.type) {
++            throw new Error(`Invalid allowCredentials[${index}].type in passkey request`);
++        }
++        if (candidate.transports !== undefined &&
++            (!Array.isArray(candidate.transports) || candidate.transports.some(item => typeof item !== 'string'))) {
++            throw new Error(`Invalid allowCredentials[${index}].transports in passkey request`);
++        }
++        return {
++            id: assertBase64Url(candidate.id, `allowCredentials[${index}].id`),
++            type: candidate.type,
++            ...(candidate.transports ? { transports: candidate.transports } : {})
++        };
++    });
++};
++export const parsePasskeyRequestOptions = (content) => {
++    let parsed;
++    try {
++        parsed = JSON.parse(content.toString('utf8'));
++    }
++    catch {
++        throw new Error('WhatsApp sent malformed passkey request JSON');
++    }
++    if (!parsed || typeof parsed !== 'object') {
++        throw new Error('WhatsApp sent an invalid passkey request');
++    }
++    const value = parsed;
++    if (typeof value.rpId !== 'string' || value.rpId !== 'whatsapp.com') {
++        throw new Error('WhatsApp sent an unexpected passkey relying party');
++    }
++    if (value.timeout !== undefined && (typeof value.timeout !== 'number' || value.timeout <= 0)) {
++        throw new Error('WhatsApp sent an invalid passkey timeout');
++    }
++    if (value.userVerification !== undefined && typeof value.userVerification !== 'string') {
++        throw new Error('WhatsApp sent an invalid passkey user verification mode');
++    }
++    if (value.extensions !== undefined && (!value.extensions || typeof value.extensions !== 'object')) {
++        throw new Error('WhatsApp sent invalid passkey extensions');
++    }
++    return {
++        challenge: assertBase64Url(value.challenge, 'challenge'),
++        rpId: value.rpId,
++        ...(value.timeout === undefined ? {} : { timeout: value.timeout }),
++        ...(value.allowCredentials === undefined
++            ? {}
++            : { allowCredentials: parseAllowedCredentials(value.allowCredentials) }),
++        ...(value.userVerification === undefined ? {} : { userVerification: value.userVerification }),
++        ...(value.extensions === undefined ? {} : { extensions: value.extensions })
++    };
++};
++export const parsePasskeyCredentialResponse = (input) => {
++    if (!input || typeof input !== 'object') {
++        throw new Error('Invalid passkey credential response');
++    }
++    const value = input;
++    if (value.type !== 'public-key') {
++        throw new Error('Invalid passkey credential type');
++    }
++    if (!value.response || typeof value.response !== 'object') {
++        throw new Error('Invalid passkey authenticator response');
++    }
++    const response = value.response;
++    return {
++        id: assertBase64Url(value.id, 'credential id'),
++        rawId: assertBase64Url(value.rawId, 'raw credential id'),
++        type: value.type,
++        response: {
++            clientDataJSON: assertBase64Url(response.clientDataJSON, 'clientDataJSON'),
++            authenticatorData: assertBase64Url(response.authenticatorData, 'authenticatorData'),
++            signature: assertBase64Url(response.signature, 'signature'),
++            userHandle: assertBase64Url(response.userHandle, 'userHandle', true)
++        }
++    };
++};
++export const getPasskeyDeviceType = (browser) => {
++    const browserName = browser[1].toLowerCase();
++    if (browserName.includes('firefox'))
++        return proto.DeviceProps.PlatformType.FIREFOX;
++    if (browserName.includes('edge'))
++        return proto.DeviceProps.PlatformType.EDGE;
++    if (browserName.includes('opera'))
++        return proto.DeviceProps.PlatformType.OPERA;
++    if (browserName.includes('safari'))
++        return proto.DeviceProps.PlatformType.SAFARI;
++    return proto.DeviceProps.PlatformType.CHROME;
++};
++export const derivePasskeyHandoffKey = (advSecretKey) => Buffer.from(hkdf(Buffer.from(advSecretKey, 'base64'), 32, { info: PASSKEY_HANDOFF_INFO }));
++export const buildPasskeyPrologue = ({ credential, pairingRef, browser, handoffKey, keyPair = Curve.generateKeyPair(), companionNonce }) => {
++    if (companionNonce.length !== 32) {
++        throw new Error('Passkey companion nonce must contain 32 bytes');
++    }
++    const deviceType = getPasskeyDeviceType(browser);
++    const identity = Buffer.from(proto.CompanionEphemeralIdentity.encode({
++        publicKey: keyPair.public,
++        deviceType,
++        ref: pairingRef
++    }).finish());
++    const commitment = sha256(Buffer.concat([identity, companionNonce]));
++    const payload = Buffer.from(proto.ProloguePayload.encode({
++        companionEphemeralIdentity: identity,
++        commitment: { hash: commitment }
++    }).finish());
++    const content = [
++        { tag: 'credential_id', attrs: {}, content: Buffer.from(credential.rawId, 'base64url') },
++        { tag: 'webauthn_assertion', attrs: {}, content: Buffer.from(JSON.stringify(credential), 'utf8') },
++        { tag: 'prologue_payload', attrs: {}, content: payload }
++    ];
++    if (handoffKey) {
++        content.push({ tag: 'pairing_handoff_proof', attrs: {}, content: hmacSign(payload, handoffKey) });
++    }
++    return {
++        content,
++        payload,
++        cache: { keyPair, companionNonce, pairingRef, deviceType },
++        skipHandoffUX: Boolean(handoffKey)
++    };
++};
++export const continuePasskeyPairing = ({ cache, primaryIdentity }) => {
++    const publicKey = primaryIdentity.publicKey ? Buffer.from(primaryIdentity.publicKey) : undefined;
++    const nonce = primaryIdentity.nonce ? Buffer.from(primaryIdentity.nonce) : undefined;
++    if (!publicKey || publicKey.length !== 32) {
++        throw new Error('Invalid primary passkey public key');
++    }
++    if (!nonce || nonce.length !== 32) {
++        throw new Error('Invalid primary passkey nonce');
++    }
++    const sharedSecret = Curve.sharedKey(cache.keyPair.private, publicKey);
++    const salt = `Companion Pairing ${cache.deviceType} with ref ${cache.pairingRef}`;
++    const encryptionKey = Buffer.from(hkdf(sharedSecret, 32, { salt: Buffer.from(salt, 'utf8'), info: PAIRING_ENCRYPTION_INFO }));
++    const digest = sha256(Buffer.concat([cache.companionNonce, publicKey]));
++    const codeBytes = Buffer.alloc(5);
++    for (let index = 0; index < codeBytes.length; index += 1) {
++        codeBytes[index] = nonce[index] ^ digest[index];
++    }
++    const encodedCode = bytesToCrockford(codeBytes);
++    return {
++        cache: { ...cache, encryptionKey },
++        code: `${encodedCode.slice(0, 4)}-${encodedCode.slice(4)}`
++    };
++};
++export const buildEncryptedPasskeyPairingRequest = ({ cache, noisePublicKey, identityPublicKey, advSecretKey, iv }) => {
++    if (!cache.encryptionKey) {
++        throw new Error('Passkey confirmation is not ready');
++    }
++    if (iv.length !== 12) {
++        throw new Error('Passkey encryption IV must contain 12 bytes');
++    }
++    const request = Buffer.from(proto.PairingRequest.encode({
++        companionPublicKey: noisePublicKey,
++        companionIdentityKey: identityPublicKey,
++        advSecret: Buffer.from(advSecretKey, 'base64')
++    }).finish());
++    const encryptedPayload = aesEncryptGCM(request, cache.encryptionKey, iv, Buffer.alloc(0));
++    return Buffer.from(proto.EncryptedPairingRequest.encode({ encryptedPayload, iv }).finish());
++};
++//# sourceMappingURL=passkey.js.map
+\ No newline at end of file
+--- a/lib/Utils/validate-connection.js
++++ b/lib/Utils/validate-connection.js
+@@ -6,6 +6,10 @@
+ import { Curve, hmacSign } from './crypto.js';
+ import { encodeBigEndian } from './generics.js';
+ import { createSignalIdentity } from './signal.js';
++// Omni patch (WhiskeySockets/Baileys#2677): WhatsApp answers platform WEB + sub-platform DARWIN
++// with a 428 before QR; the native macOS app pairs as platform MACOS + DARWIN. The Mac OS
++// Desktop identity sends that pair on every connection, independent of syncFullHistory.
++const isMacDesktop = (config) => config.browser[0] === 'Mac OS' && config.browser[1] === 'Desktop';
+ const getUserAgent = (config) => {
+     return {
+         appVersion: {
+@@ -15,7 +19,9 @@
+         },
+         platform: config.browser[1].toLocaleLowerCase().includes('android')
+             ? proto.ClientPayload.UserAgent.Platform.ANDROID
+-            : proto.ClientPayload.UserAgent.Platform.WEB,
++            : isMacDesktop(config)
++                ? proto.ClientPayload.UserAgent.Platform.MACOS
++                : proto.ClientPayload.UserAgent.Platform.WEB,
+         releaseChannel: proto.ClientPayload.UserAgent.ReleaseChannel.RELEASE,
+         osVersion: '0.1',
+         device: 'Desktop',
+@@ -33,7 +39,10 @@
+ };
+ const getWebInfo = (config) => {
+     let webSubPlatform = proto.ClientPayload.WebInfo.WebSubPlatform.WEB_BROWSER;
+-    if (config.syncFullHistory &&
++    if (isMacDesktop(config)) {
++        webSubPlatform = proto.ClientPayload.WebInfo.WebSubPlatform.DARWIN;
++    }
++    else if (config.syncFullHistory &&
+         PLATFORM_MAP[config.browser[0]] &&
+         config.browser[1] === 'Desktop') {
+         webSubPlatform = PLATFORM_MAP[config.browser[0]];
+@@ -98,7 +107,7 @@
+             supportFbidBotChatHistory: true,
+             supportAddOnHistorySyncMigration: undefined,
+             supportMessageAssociation: true,
+-            supportGroupHistory: true,
++            supportGroupHistory: config.supportGroupHistory ?? false,
+             onDemandReady: undefined,
+             supportGuestChat: undefined
+         },

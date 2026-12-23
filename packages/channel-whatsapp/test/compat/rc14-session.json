@@ -1,0 +1,278 @@
+{
+  "notice": "Synthetic offline rc14/libsignal 6.0.0 credentials and sessions; never linked to an account",
+  "alice": {
+    "creds": {
+      "noiseKey": {
+        "private": {
+          "type": "Buffer",
+          "data": "788La7kJRGN4N+eNrj17JN+HMc6pTMxpHSkkYXYoMIU="
+        },
+        "public": {
+          "type": "Buffer",
+          "data": "Kj1PnVzUQuk5659CrsRW4kwcLvq7LEWPjtNe/wiFqFM="
+        }
+      },
+      "pairingEphemeralKeyPair": {
+        "private": {
+          "type": "Buffer",
+          "data": "V8yRwfWHwxrAOcBSmpEwcRBsmoK/IHtCcRBK9BK8H4w="
+        },
+        "public": {
+          "type": "Buffer",
+          "data": "h1XIy+RLwaeLTnZjYsUev5X9MO29qaR13JHVRVZ8zCE="
+        }
+      },
+      "signedIdentityKey": {
+        "private": {
+          "type": "Buffer",
+          "data": "7/yat4coXCwlMBF57WhRP3Glf1oWk+YsEEbGECF+Yb0="
+        },
+        "public": {
+          "type": "Buffer",
+          "data": "Vg4fey9wAWmdroL/dUzjem79+pVsJUvLMQe23idlWyM="
+        }
+      },
+      "signedPreKey": {
+        "keyPair": {
+          "private": {
+            "type": "Buffer",
+            "data": "PwLKPv0rG5MKfNbtOLkA7Y6aB5zkpf9PeKXu6UTNr4U="
+          },
+          "public": {
+            "type": "Buffer",
+            "data": "nJhdegiTETS3J0V/2xrDxgrbJq8na4egKx1mf/3UdEk="
+          }
+        },
+        "signature": {
+          "type": "Buffer",
+          "data": "GNtnhPNK7o9qv0aa348I41VzcaYkvC4zpPJVKQNJGsmEbePvfbqGRobFqreHIuq0MIrs8y9FDt8TFdLOfq/mig=="
+        },
+        "keyId": 1
+      },
+      "registrationId": 81,
+      "advSecretKey": "1462YzJwLee82Xx4cyHipVCx38KQ4vw0NLTFBKLO6nM=",
+      "processedHistoryMessages": [],
+      "nextPreKeyId": 1,
+      "firstUnuploadedPreKeyId": 1,
+      "accountSyncCounter": 0,
+      "accountSettings": {
+        "unarchiveChats": false
+      },
+      "registered": true,
+      "me": {
+        "id": "100000001:1@s.whatsapp.net",
+        "lid": "900000001:1@lid",
+        "name": "Offline fixture"
+      }
+    },
+    "keys": {
+      "session": {
+        "100000002.1": {
+          "_sessions": {
+            "BdbYzZxDFDtAjJnshv+tAVe0ZajsWbSJeeV6TK4BUQIx": {
+              "registrationId": 63,
+              "currentRatchet": {
+                "ephemeralKeyPair": {
+                  "pubKey": "BRkFIWeBA93+htoaHQshqzMvcGTtn5l7TkkFZWR0l4km",
+                  "privKey": "70TbhFY3FItiZ1bk/PjvAiNkUGpzdpobFcAIvfB3A5Q="
+                },
+                "lastRemoteEphemeralKey": "BSEdN/axxKiaHGdZEN++eVpbs6KnsvXLKBQpoQVon/RI",
+                "previousCounter": 0,
+                "rootKey": "svKP2vdHXV3OqnRlOkNJEBZVtH6Y8xvW7dpSnbjNvqU="
+              },
+              "indexInfo": {
+                "baseKey": "BdbYzZxDFDtAjJnshv+tAVe0ZajsWbSJeeV6TK4BUQIx",
+                "baseKeyType": 1,
+                "closed": -1,
+                "used": 1796992723424,
+                "created": 1796992723421,
+                "remoteIdentityKey": "BXApbUbBI0jQfGBLSA6HqDHC63JSyNFV8/cJS0gxRBw9"
+              },
+              "_chains": {
+                "BSEdN/axxKiaHGdZEN++eVpbs6KnsvXLKBQpoQVon/RI": {
+                  "chainKey": {
+                    "counter": 0,
+                    "key": "B3FWRDJp4+OI2b/DSHzrAkD6zdE/m3Lxxlumu2vdEmw="
+                  },
+                  "chainType": 2,
+                  "messageKeys": {}
+                },
+                "BRkFIWeBA93+htoaHQshqzMvcGTtn5l7TkkFZWR0l4km": {
+                  "chainKey": {
+                    "counter": -1,
+                    "key": "OIsXeEWLFz0iB6/+Z5GwV//RZ85GeX6wYUHbBb8RTvM="
+                  },
+                  "chainType": 1,
+                  "messageKeys": {}
+                }
+              }
+            }
+          },
+          "version": "v1"
+        }
+      },
+      "sender-key": {
+        "120363000000001@g.us::900000001_1::1": {
+          "type": "Buffer",
+          "data": "W3sic2VuZGVyS2V5SWQiOjE4MzA4MjQxLCJzZW5kZXJDaGFpbktleSI6eyJpdGVyYXRpb24iOjEsInNlZWQiOnsidHlwZSI6IkJ1ZmZlciIsImRhdGEiOlsxOTAsOTUsMjE0LDM0LDQ3LDI0Niw1NSwxMzEsMTEwLDk3LDI1NSwxMjksOSwyNTEsOTAsMTUwLDIzNiwxNCw5OSw5NCw0MSw5MiwyMzMsMjMwLDE1MCwxNTcsMTkzLDg0LDI0MywyNDksMjksMjI0XX19LCJzZW5kZXJTaWduaW5nS2V5Ijp7InB1YmxpYyI6eyJ0eXBlIjoiQnVmZmVyIiwiZGF0YSI6WzUsMjQyLDEyNiwzNywxNywyMjEsMTc3LDk4LDcwLDkxLDc5LDIyNiwxMjEsODYsMTc2LDIyLDQzLDEzMCwyMzcsMjE3LDc1LDkyLDIxNiw4NywxNzgsMjMsMzcsMTk4LDEwNywyMzUsMjQ4LDMxLDY0XX0sInByaXZhdGUiOnsidHlwZSI6IkJ1ZmZlciIsImRhdGEiOls3LDE4OSwxMzUsNTUsMTgyLDE1OCwzNSwxNzgsMjA0LDE5NywxOTAsODQsNTAsMjM4LDE4MywxMjYsMjExLDg4LDExOCwxNjYsNzQsMjAzLDYsNjgsMTUzLDE4NiwxMDMsMTMyLDE5OCwxODcsOTUsMTg0XX19LCJzZW5kZXJNZXNzYWdlS2V5cyI6W119XQ=="
+        }
+      }
+    }
+  },
+  "bob": {
+    "creds": {
+      "noiseKey": {
+        "private": {
+          "type": "Buffer",
+          "data": "92MtoU0ZHmgU5uXQSOXxHmbGKnRUpNXm25aYYtsvO7g="
+        },
+        "public": {
+          "type": "Buffer",
+          "data": "vFzSakcxsgEsVQsHT7hH/SlJATPe/azy7mZYgsY/n3A="
+        }
+      },
+      "pairingEphemeralKeyPair": {
+        "private": {
+          "type": "Buffer",
+          "data": "h7aEHWL7fu4nkGaYzta2x4v7X5ueg4PTFlk/ywUj5Ko="
+        },
+        "public": {
+          "type": "Buffer",
+          "data": "SllU1sPVcTo2HguINbexpr1uoGizLxMdg0yhfX0YEUU="
+        }
+      },
+      "signedIdentityKey": {
+        "private": {
+          "type": "Buffer",
+          "data": "PzKMy5lb8NhVkBIXVyvuWg4swEKBD+qdWT/LUngNUKQ="
+        },
+        "public": {
+          "type": "Buffer",
+          "data": "cCltRsEjSNB8YEtIDoeoMcLrclLI0VXz9wlLSDFEHD0="
+        }
+      },
+      "signedPreKey": {
+        "keyPair": {
+          "private": {
+            "type": "Buffer",
+            "data": "V+3JKREf9Cceho/FfHzNa6gRVl6hyiiexGcN7EUW16U="
+          },
+          "public": {
+            "type": "Buffer",
+            "data": "N+koXj2z9tl3/OopunfS7xEFFxyXBxJOpFeaHX4rNT0="
+          }
+        },
+        "signature": {
+          "type": "Buffer",
+          "data": "hWduKO4STu6J0a8XfPbEaDY+drqKZ0GgQAu6A7nN19tEDGkoXNOvncpZIZPPBdvqhIl+FXmFEmN6fJJUbgRyiA=="
+        },
+        "keyId": 1
+      },
+      "registrationId": 63,
+      "advSecretKey": "t2B1b3mVC6HTxMdfDUBEJ3wSom180a5dybvljAn/Aq8=",
+      "processedHistoryMessages": [],
+      "nextPreKeyId": 1,
+      "firstUnuploadedPreKeyId": 1,
+      "accountSyncCounter": 0,
+      "accountSettings": {
+        "unarchiveChats": false
+      },
+      "registered": true,
+      "me": {
+        "id": "100000002:1@s.whatsapp.net",
+        "lid": "900000002:1@lid",
+        "name": "Offline fixture"
+      }
+    },
+    "keys": {
+      "identity-key": {
+        "100000001.1": {
+          "0": 5,
+          "1": 86,
+          "2": 14,
+          "3": 31,
+          "4": 123,
+          "5": 47,
+          "6": 112,
+          "7": 1,
+          "8": 105,
+          "9": 157,
+          "10": 174,
+          "11": 130,
+          "12": 255,
+          "13": 117,
+          "14": 76,
+          "15": 227,
+          "16": 122,
+          "17": 110,
+          "18": 253,
+          "19": 250,
+          "20": 149,
+          "21": 108,
+          "22": 37,
+          "23": 75,
+          "24": 203,
+          "25": 49,
+          "26": 7,
+          "27": 182,
+          "28": 222,
+          "29": 39,
+          "30": 101,
+          "31": 91,
+          "32": 35
+        }
+      },
+      "session": {
+        "100000001.1": {
+          "_sessions": {
+            "BdbYzZxDFDtAjJnshv+tAVe0ZajsWbSJeeV6TK4BUQIx": {
+              "registrationId": 81,
+              "currentRatchet": {
+                "ephemeralKeyPair": {
+                  "pubKey": "BSEdN/axxKiaHGdZEN++eVpbs6KnsvXLKBQpoQVon/RI",
+                  "privKey": "F+8rFiw+YLXmi0QWD52GSD7Xz4M0BjQqIbcKKEBPU78="
+                },
+                "lastRemoteEphemeralKey": "BaADZVijw1Qq2XQKYWlikmuCWHsRsGt4mXIl2xNgzwEk",
+                "previousCounter": 0,
+                "rootKey": "fXepCq0t32ckRIoRsWv8tANYapDG9Hs0QedzFheuqNw="
+              },
+              "indexInfo": {
+                "baseKey": "BdbYzZxDFDtAjJnshv+tAVe0ZajsWbSJeeV6TK4BUQIx",
+                "baseKeyType": 2,
+                "closed": -1,
+                "used": 1796992723423,
+                "created": 1796992723423,
+                "remoteIdentityKey": "BVYOH3svcAFpna6C/3VM43pu/fqVbCVLyzEHtt4nZVsj"
+              },
+              "_chains": {
+                "BaADZVijw1Qq2XQKYWlikmuCWHsRsGt4mXIl2xNgzwEk": {
+                  "chainKey": {
+                    "counter": 0,
+                    "key": "agj6u/Nq5weztwB149Wg940ZxiJOXhiOfjFoPbaT7NI="
+                  },
+                  "chainType": 2,
+                  "messageKeys": {}
+                },
+                "BSEdN/axxKiaHGdZEN++eVpbs6KnsvXLKBQpoQVon/RI": {
+                  "chainKey": {
+                    "counter": 0,
+                    "key": "B3FWRDJp4+OI2b/DSHzrAkD6zdE/m3Lxxlumu2vdEmw="
+                  },
+                  "chainType": 1,
+                  "messageKeys": {}
+                }
+              }
+            }
+          },
+          "version": "v1"
+        }
+      },
+      "sender-key": {
+        "120363000000001@g.us::900000001_1::1": {
+          "type": "Buffer",
+          "data": "W3sic2VuZGVyS2V5SWQiOjE4MzA4MjQxLCJzZW5kZXJDaGFpbktleSI6eyJpdGVyYXRpb24iOjEsInNlZWQiOnsidHlwZSI6IkJ1ZmZlciIsImRhdGEiOlsxOTAsOTUsMjE0LDM0LDQ3LDI0Niw1NSwxMzEsMTEwLDk3LDI1NSwxMjksOSwyNTEsOTAsMTUwLDIzNiwxNCw5OSw5NCw0MSw5MiwyMzMsMjMwLDE1MCwxNTcsMTkzLDg0LDI0MywyNDksMjksMjI0XX19LCJzZW5kZXJTaWduaW5nS2V5Ijp7InB1YmxpYyI6eyJ0eXBlIjoiQnVmZmVyIiwiZGF0YSI6WzUsMjQyLDEyNiwzNywxNywyMjEsMTc3LDk4LDcwLDkxLDc5LDIyNiwxMjEsODYsMTc2LDIyLDQzLDEzMCwyMzcsMjE3LDc1LDkyLDIxNiw4NywxNzgsMjMsMzcsMTk4LDEwNywyMzUsMjQ4LDMxLDY0XX0sInByaXZhdGUiOnsidHlwZSI6IkJ1ZmZlciIsImRhdGEiOltdfX0sInNlbmRlck1lc3NhZ2VLZXlzIjpbXX1d"
+        }
+      }
+    }
+  }
+}
