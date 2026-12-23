@@ -12,6 +12,7 @@ import { createDbHandle, instanceConnectionLeases, pluginStorage } from '@omni/d
 import { pgRoleUrl, provisionMigratedDatabase } from '@omni/db/pg-migrated-template';
 import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
 import { eq, sql } from 'drizzle-orm';
+import { LeaseStore } from '../lease-store';
 import { connectUnlessHeld, heldElsewhere } from '../owned-plugin';
 import { connectionUseDuring } from '../refusals';
 import { type Copy, type CopyOptions, FAST, startCopy } from './fixtures/copy';
@@ -206,6 +207,18 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       now.wall = 0;
       now.monotonic = FAST.ttlMs - FAST.marginMs + 1; // the wall clock was set back meanwhile
       expect(usable()).toBe(false);
+    });
+
+    test('lost in the middle of a send, outside a request: no promise that trying again is safe', async () => {
+      const id = crypto.randomUUID();
+      const now = { monotonic: 0, wall: 0 };
+      const clock = { monotonic: () => now.monotonic, wall: () => now.wall };
+      const a = await copy('a', { clock, timings: { ...FAST, renewMs: 60_000 } });
+      await a.connect(id);
+      now.monotonic = FAST.ttlMs;
+      // What the scheduler goes by: it has no request that remembers what was sent.
+      const error = await a.raw.sendMessage(id, text('second half')).catch((caught) => caught);
+      expect(error).toMatchObject({ ...LOST_IN_USE, context: { instanceId: id, retryable: false } });
     });
 
     test('clocks that stood still through the pause: a send asks the database first and is refused', async () => {
@@ -561,6 +574,36 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       expect(Date.now() - start).toBeLessThan(FAST.ttlMs + FAST.renewMs * 2 + 800);
     }, 15_000);
 
+    // Hours from now, by the clock that was set back, at which each of two lone processes started.
+    for (const [where, olderStart, newerStart, swaps] of [
+      ['both starts', 1, 2, 0],
+      ['only the newer start', -1, 1, 1],
+    ] as const) {
+      test(`two lone processes, ${where} in the clock's future: the connection does not swap back and forth`, async () => {
+        const id = crypto.randomUUID();
+        const lone = async (name: string, hours: number) => {
+          const store = new LeaseStore(admin.db, { id: crypto.randomUUID(), name, shared: false }, 60_000);
+          const [row] = await admin.db.execute<{ at: string }>(
+            sql`SELECT (now() + ${hours}::integer * interval '1 hour')::text AS at`,
+          );
+          Reflect.set(store, 'startedAt', Promise.resolve(row?.at));
+          return store;
+        };
+        const [older, newer] = [await lone('older', olderStart), await lone('newer', newerStart)];
+        await newer.acquire(id);
+        const holders = ['newer'];
+        for (let attempt = 0; attempt < 6; attempt++) {
+          await (attempt % 2 ? newer : older).acquire(id);
+          holders.push((await lease(id))?.holderName ?? 'nobody');
+        }
+        expect(holders.filter((holder, i) => i > 0 && holder !== holders[i - 1])).toHaveLength(swaps);
+
+        // A process that starts after the clock was set back still takes over at once.
+        const next = new LeaseStore(admin.db, { id: crypto.randomUUID(), name: 'next', shared: false }, 60_000);
+        expect(await next.acquire(id)).toHaveProperty('fence');
+      });
+    }
+
     test('an older run whose question waited in line does not mistake a newer one for the past', async () => {
       const id = crypto.randomUUID();
       const older = await copy('older', { shared: false });
@@ -654,6 +697,7 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       const a = await copy('a', { shared: false });
       a.raw.failConnect = 'no route to the platform';
       await expect(a.connect(id)).rejects.toThrow('no route');
+      expect(await lease(id)).toMatchObject({ holderId: a.store.holder.id });
       a.raw.failConnect = null;
       await a.connect(id);
       expect(platform.sockets(id)).toEqual(['a']);

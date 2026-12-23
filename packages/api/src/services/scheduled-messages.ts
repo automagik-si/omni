@@ -16,9 +16,10 @@
  * Concurrency is the DB's job: the sweeper CLAIMS due rows by locking them
  * (`FOR UPDATE SKIP LOCKED`) and flipping `pending → sending` inside the SAME
  * transaction. Because the claim commits before delivery, a concurrent sweep
- * in another process (prod runs replicaCount:2 with no leader election) can no
- * longer re-select a row that is already being sent. A crash-stranded
- * `sending` row is reclaimed after a lease window so at-least-once holds.
+ * in another process (another replica, or the previous run during a restart:
+ * there is no leader election) can no longer re-select a row that is already
+ * being sent. A crash-stranded `sending` row is reclaimed after a lease window
+ * so at-least-once holds.
  */
 
 import type { ChannelPlugin, OutgoingMessage } from '@omni/channel-sdk';

@@ -57,7 +57,9 @@ export class LeaseStore {
    * A copy that runs alone (`shared` false) also takes it from an OLDER process that ran alone: that
    * is a restart, and waiting for the lease of a dead process would slow down every start after a
    * crash. It never takes a live lease from a shared copy, and an older process never takes it back.
-   * A process that started in the clock's future is from before the clock was set back: older too.
+   * A process that started in the clock's future is from before the clock was set back: older too. Such a
+   * process cannot tell older from newer itself, so it takes nothing by this rule: two of them would swap
+   * the connection back and forth.
    *
    * With `connectionKey`, all instances under the key have one holder.
    */
@@ -66,7 +68,7 @@ export class LeaseStore {
     const { id, name, shared } = this.holder;
     const mayTake = sql`(
       l.holder_id IS NULL OR l.expires_at <= now() OR l.holder_id = ${id}::uuid
-      OR (NOT ${shared}::boolean AND NOT l.holder_shared
+      OR (NOT ${shared}::boolean AND NOT l.holder_shared AND ${startedAt}::timestamptz <= clock_timestamp()
         AND (l.holder_started_at < ${startedAt}::timestamptz OR l.holder_started_at > clock_timestamp()))
     )`;
 

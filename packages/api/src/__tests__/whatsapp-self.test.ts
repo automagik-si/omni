@@ -45,7 +45,7 @@ const before = new Date().toISOString();
 const after = new Date(Date.now() - 60000).toISOString();
 function app(scopes = ['instances:read', 'messages:self:read', 'messages:self:send']) {
   const sendSelf = mock(async () => ({ externalId: 'native-id', ownerIdentifier: OWNER, generation: GEN }));
-  const plugin = { id: 'whatsapp-baileys', getSelfIdentity: () => identity, sendSelf };
+  const plugin = { id: 'whatsapp-baileys', getSelfIdentity: mock(async () => identity), sendSelf };
   const hono = new Hono<{ Variables: AppVariables }>();
   hono.use('*', async (c, next) => {
     c.set('apiKey', { instanceIds: [ID], scopes } as AppVariables['apiKey']);
@@ -58,7 +58,7 @@ function app(scopes = ['instances:read', 'messages:self:read', 'messages:self:se
   hono.use('*', scopeEnforcerMiddleware);
   hono.route('/api/v2/instances', instancesRoutes);
   hono.route('/api/v2/messages', messagesRoutes);
-  return { hono, sendSelf };
+  return { hono, plugin, sendSelf };
 }
 const request = (hono: ReturnType<typeof app>['hono'], path: string, body: unknown) =>
   hono.request(`/api/v2${path}`, {
@@ -95,6 +95,33 @@ describe('closed native self API', () => {
     expect(unconfirmed.status).toBe(409);
     expect(await unconfirmed.json()).toEqual({ error: { code: 'SELF_SEND_UNCONFIRMED' } });
   });
+  const window = { ...expected, after, before };
+  const selfRoutes: Array<[path: string, unavailable: string, body?: object]> = [
+    ['/self', 'SELF_UNAVAILABLE'],
+    ['/self/chats', 'SELF_READ_UNAVAILABLE'],
+    ['/self/messages', 'SELF_READ_UNAVAILABLE', { ...window, connectionStartedAt: after, excludeExternalIds: [] }],
+    ['/self/receipt', 'SELF_READ_UNAVAILABLE', { ...expected, externalId: 'native-id' }],
+    ['/self/history', 'SELF_READ_UNAVAILABLE', { ...window, chatId: ID }],
+  ];
+  for (const [path, unavailable, body] of selfRoutes) {
+    test(`${path} tells a connection in another process from one that is not available`, async () => {
+      const f = app(['*']);
+      f.hono.onError(errorHandler);
+      const ask = () =>
+        body ? request(f.hono, `/instances/${ID}${path}`, body) : f.hono.request(`/api/v2/instances/${ID}${path}`);
+      f.plugin.getSelfIdentity.mockRejectedValueOnce(connectionNotOwned(ID));
+      const refused = await ask();
+      expect(refused.status).toBe(503);
+      expect(refused.headers.get('retry-after')).toBe('1');
+      expect(await refused.json()).toMatchObject({
+        error: { code: 'CONNECTION_NOT_OWNED', details: { instanceId: ID, retryable: true } },
+      });
+      f.plugin.getSelfIdentity.mockRejectedValueOnce(new Error('a detail'));
+      const failed = await ask();
+      expect(failed.status).toBe(409);
+      expect(await failed.json()).toEqual({ error: { code: unavailable } });
+    });
+  }
   test('strict bounded producer and history window schemas', () => {
     expect(
       SelfMessagesSchema.safeParse({

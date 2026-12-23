@@ -262,10 +262,12 @@ export type ScheduledMessageDeliveryMode = (typeof scheduledMessageDeliveryModes
 
 // 'sending' is a transient CLAIMED state: the sweeper flips a due row to it
 // inside the same transaction that locks the row, so a second scheduler
-// process (prod runs replicaCount:2 with no leader election) cannot re-select
-// and re-deliver a row that is already being sent. A row is reset to 'pending'
-// on a retryable failure or to 'failed' when attempts are exhausted; a row
-// stranded in 'sending' by a crash is reclaimed after a lease window.
+// process (another replica, or the previous run during a restart: there is no
+// leader election) cannot re-select and re-deliver a row that is already being
+// sent. A row is reset to 'pending' on a retryable failure or to 'failed' when
+// attempts are exhausted; a row stranded in 'sending' by a crash is reclaimed
+// after a lease window.
+// no-migration-needed: only the comment above changed.
 export const scheduledMessageStatuses = ['pending', 'sending', 'sent', 'canceled', 'failed'] as const;
 export type ScheduledMessageStatus = (typeof scheduledMessageStatuses)[number];
 

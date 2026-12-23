@@ -1712,7 +1712,8 @@ instancesRoutes.get('/:id/self', instanceAccess, async (c) => {
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json({ data: await verifySelf(plugin, instance.id) });
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_UNAVAILABLE' } }, 409);
   }
 });
@@ -1721,7 +1722,8 @@ instancesRoutes.get('/:id/self/chats', instanceAccess, zValidator('query', SelfC
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json(await readOwnedChats(c.get('db'), plugin, instance.id, c.req.valid('query').cursor));
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1730,7 +1732,8 @@ instancesRoutes.post('/:id/self/messages', instanceAccess, zValidator('json', Se
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json(await readSelfMessages(c.get('db'), plugin, instance.id, c.req.valid('json')));
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1739,7 +1742,8 @@ instancesRoutes.post('/:id/self/receipt', instanceAccess, zValidator('json', Sel
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json({ data: await readSelfReceipt(c.get('db'), plugin, instance.id, c.req.valid('json')) });
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1748,7 +1752,8 @@ instancesRoutes.post('/:id/self/history', instanceAccess, zValidator('json', Sel
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json(await readOwnedHistory(c.get('db'), plugin, instance.id, c.req.valid('json')));
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
