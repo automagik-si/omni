@@ -40,7 +40,7 @@
 import type { ChannelPlugin, ChannelRegistry } from '@omni/channel-sdk';
 import type { Database, GupshupHandoffOptions, ZenviaHandoffRouting } from '@omni/db';
 import { instances } from '@omni/db';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull, lt, or } from 'drizzle-orm';
 
 import { applyInboundReplyContextOption } from '../lib/inbound-reply-context';
 import { applyWhatsAppBusinessConnectionOptions } from '../lib/whatsapp-business-connection';
@@ -64,6 +64,8 @@ interface InstanceInfo {
   ownerIdentifier: string | null;
   /** Persisted ownership (G2 root), carried so the sweep can seed the registry. */
   tenantId: string | null;
+  /** Where the next reconnect replay starts. See `recordStillConnected`. */
+  lastSeenAt: Date | null;
 }
 
 interface ReconnectState {
@@ -119,6 +121,16 @@ const DEFAULT_CONFIG: Required<MonitorConfig> = {
  * and takes over the reconnect itself (issue #408).
  */
 const STALE_TRANSITION_MAX_AGE_MS = 10 * 60 * 1000;
+
+/**
+ * How far `last_seen_at` stays behind the present while an instance is
+ * connected: the default `agentTimeout`, so a run that a crash cuts short is
+ * still inside the next replay window.
+ */
+const LAST_SEEN_LAG_MS = 10 * 60 * 1000;
+
+/** Smallest step worth a write. */
+const LAST_SEEN_STEP_MS = 60 * 1000;
 
 /**
  * Check if an instance needs reconnection based on its status.
@@ -756,6 +768,7 @@ export class InstanceMonitor {
         channel: instances.channel,
         ownerIdentifier: instances.ownerIdentifier,
         tenantId: instances.tenantId,
+        lastSeenAt: instances.lastSeenAt,
       })
       .from(instances)
       .where(eq(instances.isActive, true));
@@ -780,10 +793,39 @@ export class InstanceMonitor {
 
       if (needsReconnect(status)) {
         this.handleUnhealthyInstance(instance, status.state, status.message);
+      } else if (status.state === 'connected') {
+        await this.recordStillConnected(instance, status.since);
       }
     } catch (error) {
       logger.error('Health check failed for instance', { instanceId: instance.id, error: String(error) });
       this.handleHealthCheckError(instance, String(error));
+    }
+  }
+
+  /**
+   * Keep `last_seen_at` near the present while the instance is connected, so a
+   * restart replays only what arrived shortly before it. Without this the
+   * window reached back to the previous connect, and a chat that ended on the
+   * person's own message was dispatched again hours later (#1789).
+   *
+   * Written only once the connection itself is older than the lag: until then
+   * the reconnect replay may still need the earlier value.
+   */
+  private async recordStillConnected(instance: InstanceInfo, since: Date): Promise<void> {
+    const seen = new Date(Date.now() - LAST_SEEN_LAG_MS);
+    if (!(since <= seen)) return;
+    if (instance.lastSeenAt && seen.getTime() - instance.lastSeenAt.getTime() < LAST_SEEN_STEP_MS) return;
+
+    try {
+      await runTenantWorkDb(this.pool, this.tenantOf(instance.id), () =>
+        this.db
+          .update(instances)
+          .set({ lastSeenAt: seen })
+          // A disconnect may have stored a later time since this sweep read the row.
+          .where(and(eq(instances.id, instance.id), or(isNull(instances.lastSeenAt), lt(instances.lastSeenAt, seen)))),
+      );
+    } catch (error) {
+      logger.warn('Failed to update lastSeenAt', { instanceId: instance.id, error: String(error) });
     }
   }
 

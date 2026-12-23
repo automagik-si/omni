@@ -1,0 +1,130 @@
+/**
+ * What a restart replays, over real PostgreSQL (#1789).
+ *
+ * `last_seen_at` was only written on connect and on disconnect, so after a
+ * restart the replay window reached back to the previous connect. A chat that
+ * ended on the person's own message has no reply after it, so that message was
+ * dispatched again, hours later.
+ *
+ * Set `OMNI_G4_POSTGRES_URL` to a DISPOSABLE superuser URL; `scripts/pg-gate.ts`
+ * does that for you. No ambient `DATABASE_URL` is read.
+ */
+
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import type { ChannelRegistry } from '@omni/channel-sdk';
+import type { EventBus } from '@omni/core';
+import { type Database, agents, chats, createDbHandle, instances, messages } from '@omni/db';
+import { pgRoleUrl, provisionMigratedDatabase } from '@omni/db/pg-migrated-template';
+import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
+import { eq } from 'drizzle-orm';
+import { InstanceMonitor } from '../../plugins/instance-monitor';
+import { AgentReplayService } from '../agent-replay';
+
+const superUrl = process.env.OMNI_G4_POSTGRES_URL ?? '';
+const postgresDescribe = superUrl.length > 0 ? describe : describe.skip;
+const psqlBin = process.env.OMNI_G4_PSQL_BIN ?? 'psql';
+
+const MINUTE = 60_000;
+const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
+
+postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
+  const dbName = `omni_1789_replay_${crypto.randomUUID().replaceAll('-', '')}`;
+  let close: () => Promise<void>;
+  let db: Database;
+  let instanceId: string;
+  let replayed: string[];
+  let bus: EventBus;
+
+  beforeAll(async () => {
+    provisionMigratedDatabase({ superUrl, psqlBin }, dbName);
+    const handle = createDbHandle({ url: pgRoleUrl(superUrl, dbName), maxConnections: 2 });
+    close = handle.close;
+    db = handle.db;
+  });
+
+  afterAll(async () => {
+    await close?.().catch(() => undefined);
+    dropDatabaseOrThrow({ superUrl, psqlBin }, dbName);
+  });
+
+  beforeEach(async () => {
+    replayed = [];
+    bus = {
+      publish: async (_type: string, payload: { externalId: string }) => {
+        replayed.push(payload.externalId);
+        return { id: crypto.randomUUID() };
+      },
+    } as unknown as EventBus;
+    const [agent] = await db
+      .insert(agents)
+      .values({ name: `agent-${crypto.randomUUID()}`, provider: 'claude' })
+      .returning();
+    const [instance] = await db
+      .insert(instances)
+      .values({
+        name: `flow-${crypto.randomUUID()}`,
+        channel: 'asc-flow',
+        isActive: true,
+        agentId: agent?.id,
+        // The previous connect, twelve hours before the restart.
+        lastSeenAt: ago(12 * 60),
+      })
+      .returning();
+    instanceId = instance?.id as string;
+  });
+
+  /** One unanswered message in a chat of its own. */
+  async function unanswered(externalId: string, at: Date): Promise<void> {
+    const [chat] = await db
+      .insert(chats)
+      .values({ instanceId, externalId: `chat-${externalId}`, chatType: 'dm', channel: 'asc-flow' })
+      .returning();
+    await db.insert(messages).values({
+      chatId: chat?.id as string,
+      externalId,
+      source: 'realtime',
+      messageType: 'text',
+      textContent: 'hello',
+      platformTimestamp: at,
+      isFromMe: false,
+    });
+  }
+
+  /** One health check of a process whose channel has been in `state` since `since`. */
+  async function healthCheck(state: string, since: Date): Promise<void> {
+    const registry = {
+      get: () => ({ getStatus: async () => ({ state, since }) }),
+    } as unknown as ChannelRegistry;
+    await new InstanceMonitor(db, registry, { autoReconnect: false }).runHealthCheck();
+  }
+
+  const lastSeen = async () =>
+    (await db.select({ at: instances.lastSeenAt }).from(instances).where(eq(instances.id, instanceId)))[0]?.at;
+
+  test('a restart does not replay a message the connected process already had, only a recent one', async () => {
+    await unanswered('closed-hours-ago', ago(180));
+    await unanswered('in-flight', ago(1));
+
+    await healthCheck('connected', ago(12 * 60));
+    await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
+
+    expect(replayed).toEqual(['in-flight']);
+  });
+
+  test('messages from an outage are still replayed: a fresh connect does not move the window', async () => {
+    await unanswered('during-outage', ago(60));
+
+    await healthCheck('connected', new Date());
+    await healthCheck('disconnected', ago(120));
+    await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
+
+    expect(replayed).toEqual(['during-outage']);
+  });
+
+  test('a health check never moves last_seen_at backward', async () => {
+    const recent = ago(1);
+    await db.update(instances).set({ lastSeenAt: recent }).where(eq(instances.id, instanceId));
+    await healthCheck('connected', ago(12 * 60));
+    expect((await lastSeen())?.getTime()).toBe(recent.getTime());
+  });
+});

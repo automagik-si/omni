@@ -160,6 +160,22 @@ describe('NatsEventBus connection resilience', () => {
     await bus.close();
   });
 
+  it('sends publishDedupeId as the JetStream message id and leaves it off the event', async () => {
+    const bus = new NatsEventBus();
+    await bus.connect();
+    const publish = connections[0]?.publish;
+
+    await bus.publishGeneric('custom.test.dedupe', {}, { publishDedupeId: 'replay-1' });
+    await bus.publishGeneric('custom.test.dedupe', {});
+
+    const [, data, options] = publish?.mock.calls[0] ?? [];
+    expect(options).toEqual({ msgID: 'replay-1' });
+    expect(new TextDecoder().decode(data as Uint8Array)).not.toContain('replay-1');
+    expect(publish?.mock.calls[1]?.[2]).toBeUndefined();
+
+    await bus.close();
+  });
+
   it('rebuilds the connection via the closed() handler without a publish', async () => {
     const bus = new NatsEventBus();
     await bus.connect();
