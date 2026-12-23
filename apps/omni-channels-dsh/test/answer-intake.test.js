@@ -104,6 +104,38 @@ test('answer intake: LID access follows dispatcher primary, participantAlt, reso
   assert.deepEqual(p.checks().map(call => call[2]), ['123456789@lid', '5511988887777', '5511966665555'].map(platformUserId => ({ instanceId: INSTANCE, platformUserId, channel: 'whatsapp-baileys' })))
 })
 
+// #1984: one decision across all ids known for the sender, as Omni's runAccessFallbackChain.
+const LID = '123456789@lid', PHONE = '5511988887777'
+const ruleFor = (id, ruleType, priority = 0) => ({ id, ruleType, platformUserId: id === 'lid' ? LID : PHONE, priority })
+for (const [label, byDefault, rules, admitted, ruleId] of [
+  ['blocklist, deny on the phone', true, { [PHONE]: ruleFor('phone', 'deny') }, false],
+  ['blocklist, no rule', true, {}, true],
+  ['blocklist, equal priority, deny on the phone', true, { [LID]: ruleFor('lid', 'allow'), [PHONE]: ruleFor('phone', 'deny') }, false],
+  ['blocklist, equal priority, deny on the first id', true, { [LID]: ruleFor('lid', 'deny'), [PHONE]: ruleFor('phone', 'allow') }, false],
+  ['blocklist, higher allow on the first id', true, { [LID]: ruleFor('lid', 'allow', 5), [PHONE]: ruleFor('phone', 'deny') }, true, 'lid'],
+  ['allowlist, higher allow on the phone', false, { [LID]: ruleFor('lid', 'deny'), [PHONE]: ruleFor('phone', 'allow', 5) }, true, 'phone'],
+  ['allowlist, higher deny on the first id', false, { [LID]: ruleFor('lid', 'deny', 5), [PHONE]: ruleFor('phone', 'allow') }, false],
+  ['allowlist, allow on the phone', false, { [PHONE]: ruleFor('phone', 'allow') }, true, 'phone'],
+  ['allowlist, allow on the first id', false, { [LID]: ruleFor('lid', 'allow') }, true, 'lid'],
+  ['allowlist, no rule', false, {}, false],
+]) for (const [field, raw] of [['participantAlt', { key: { participantAlt: `${PHONE}@s.whatsapp.net` } }], ['resolvedSenderPhone', { resolvedSenderPhone: PHONE }]]) test(`answer intake: one decision across known ids: ${label} (${field})`, async () => {
+  const p = policy({ check: ({ platformUserId }) => {
+    const rule = rules[platformUserId]
+    return reply({ allowed: rule ? rule.ruleType === 'allow' : byDefault, rule, mode: byDefault ? 'blocklist' : 'allowlist' })
+  } })
+  let refusal
+  const answer = await p.admit(person(1, { metadata: { from: LID }, rawPayload: { upsertType: 'notify', ...raw } }), { detail: true, refused: (why, info) => { refusal = [why, info.blocked] } })
+  assert.equal(answer === false ? false : answer.person?.ruleId, admitted ? ruleId : false)
+  assert.deepEqual(refusal, admitted ? undefined : ['denied', Object.keys(rules).length > 0])
+  assert.deepEqual(p.checks().map(call => call[2].platformUserId), [LID, PHONE])
+})
+
+test('answer intake: with access control off the first answer decides', async () => {
+  const p = policy({ check: () => reply({ allowed: true, mode: 'disabled' }) })
+  assert.equal(await p.admit(person(1, { metadata: { from: LID }, rawPayload: { upsertType: 'notify', resolvedSenderPhone: PHONE } })), true)
+  assert.equal(p.checks().length, 1)
+})
+
 for (const failure of ['transport', 'http', 'malformed']) test(`answer intake: ${failure} access error fails closed and warns once per instance`, async () => {
   const p = policy({ check: () => { if (failure === 'transport') throw Error('offline'); return failure === 'http' ? { ok: false, status: 503 } : reply({ allowed: 'yes' }) } })
   for (const from of ['5511988887777', '5511977776666']) assert.equal(await p.admit(person(1, { metadata: { from } })), false)
