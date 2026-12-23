@@ -5,7 +5,7 @@
  */
 
 export { BaseProcessor } from './base';
-export { AudioProcessor, requestOpenAICompatibleTranscription } from './audio';
+export { AudioProcessor, composeOpenAICompatiblePrompt, requestOpenAICompatibleTranscription } from './audio';
 export type { OpenAICompatibleTranscription, OpenAICompatibleTranscriptionRequest } from './audio';
 export { ImageProcessor } from './image';
 export { VideoProcessor } from './video';

@@ -10,7 +10,7 @@ export { MediaProcessingService, createMediaProcessingService } from './service'
 
 // Processors
 export { BaseProcessor, AudioProcessor, ImageProcessor, DocumentProcessor } from './processors';
-export { requestOpenAICompatibleTranscription } from './processors';
+export { composeOpenAICompatiblePrompt, requestOpenAICompatibleTranscription } from './processors';
 export type { OpenAICompatibleTranscription, OpenAICompatibleTranscriptionRequest } from './processors';
 
 // Retry
