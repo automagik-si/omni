@@ -26,13 +26,19 @@ image:
 imagePullSecrets: []
 
 # ---- replicas + scaling -----------------------------------------------------
-# Default: ONE replica, HPA OFF. omni-api persists WhatsApp/Baileys auth state
-# in Postgres (no per-pod session file), but a single WhatsApp *credential*
-# still maps to ONE live Baileys socket at the protocol level — 2+ replicas
-# binding the same credential risk key-ratchet corruption, duplicate sends,
-# and session resets that force re-pairing. Until single-socket ownership
-# (leader election) exists, scale out ONLY for HTTP/API traffic and
-# non-WhatsApp channels, and do so deliberately.
+# Default: ONE replica, HPA OFF. Keep it that way for now.
+#
+# Every socket or polling connection (WhatsApp, Discord, Telegram, Slack Socket
+# Mode) has one owner: the process that holds its row in Postgres
+# (instance_connection_leases). A second replica therefore never opens a second
+# socket. But with the default settings each process expects to be alone: the
+# one that starts last takes every connection, and requests that reach the
+# others fail with 503 CONNECTION_NOT_OWNED. That covers the overlap of a
+# rolling update, not normal operation.
+#
+# Replicas that share the connections need extraEnv OMNI_MULTI_COPY=experimental
+# on all of them. It is not safe yet; Omni logs what is still missing at every
+# start (packages/api/src/connection-ownership/multi-copy.ts).
 #
 # When you do run >1 replica (replicaCount > 1 or autoscaling.enabled), the
 # chart automatically adds a PodDisruptionBudget (podDisruptionBudget below)

@@ -12,12 +12,20 @@ Wiring
   autopg dep   : {{ if .Values.autopg.enabled }}enabled{{ else }}disabled (external Postgres){{ end }}
 
 Stateful pods are autopg + nats only; omni-api keeps WhatsApp/Baileys session
-state in Postgres, so it needs no PVC and scales horizontally.
+state in Postgres, so it needs no PVC.
 
 Check it:
   kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "omni.fullname" . }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "omni.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
   curl -s localhost:{{ .Values.service.port }}/health | jq
+
+{{- if gt (int (ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled)) 1 }}
+
+WARNING: more than one omni-api replica is possible. Each channel connection
+         lives in one replica only, and requests that reach another one fail
+         with 503 CONNECTION_NOT_OWNED. Several replicas are not safe yet: see
+         "replicas + scaling" in values.yaml.
+{{- end }}
 
 {{- if not (include "omni.databaseSecretName" .) }}
 {{- if not .Values.database.host }}
