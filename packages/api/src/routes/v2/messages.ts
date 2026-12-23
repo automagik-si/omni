@@ -59,6 +59,7 @@ import * as Sentry from '@sentry/bun';
 import { and, eq, gte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { isConnectionNotOwned } from '../../connection-ownership';
 import { sentryEnabled } from '../../lib/sentry-scrub';
 import { selectSlackDownloadToken } from '../../plugins/media-processor';
 import { optionalDateParam } from '../../schemas/date-query';
@@ -1546,7 +1547,8 @@ messagesRoutes.post('/send-self', zValidator('json', SendSelfSchema), async (c) 
     const text = sanitizeOutboundText(input.text);
     if (!text.trim()) return c.json({ error: { code: 'SELF_TEXT_REQUIRED' } }, 400);
     return c.json({ data: await plugin.sendSelf(instanceId, { ...input, text }) }, 201);
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_SEND_UNCONFIRMED' } }, 409);
   }
 });

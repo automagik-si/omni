@@ -7,11 +7,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { type LogEntry, type LogLevel, configureLogging, getLogBuffer } from '@omni/core';
 import { createDbHandle, instanceConnectionLeases, pluginStorage } from '@omni/db';
 import { pgRoleUrl, provisionMigratedDatabase } from '@omni/db/pg-migrated-template';
 import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
 import { eq, sql } from 'drizzle-orm';
 import { connectUnlessHeld, heldElsewhere } from '../owned-plugin';
+import { connectionUseDuring } from '../refusals';
 import { type Copy, type CopyOptions, FAST, startCopy } from './fixtures/copy';
 import { FakePlatform, until } from './fixtures/fake-channel';
 import { openGate } from './fixtures/tcp-gate';
@@ -95,7 +97,17 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       () => null,
       (error) => ({ code: error.code, recoverable: error.recoverable }),
     );
+  /** Refused before anything was done: trying again is safe. */
   const NOT_OWNED = { code: 'CONNECTION_NOT_OWNED', recoverable: true };
+  /** Refused while the connection was in use: what went out before is unknown. */
+  const LOST_IN_USE = { code: 'CONNECTION_NOT_OWNED', recoverable: false };
+  const text = (message: string) => ({ to: 'x', content: { type: 'text' as const, text: message } });
+  /** The database clock jumps back: everything it wrote before now lies ahead of it. */
+  const setClockBack = (instanceId: string) =>
+    admin.db.execute(sql`
+      UPDATE instance_connection_leases SET holder_started_at = holder_started_at + interval '1 hour',
+        renewed_at = renewed_at + interval '1 hour', expires_at = expires_at + interval '1 hour'
+      WHERE instance_id = ${instanceId}::uuid`);
 
   describe('racing', () => {
     test('two copies connect the same instance at once: one socket, the other gets a retryable refusal', async () => {
@@ -128,10 +140,11 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
 
     test('a held connection stays with its owner well past the lease time', async () => {
       const id = crypto.randomUUID();
-      const [a, b] = [await copy('a'), await copy('b', { claims: true })];
+      const timings = { ttlMs: 1_200, renewMs: 200, marginMs: 400 };
+      const [a, b] = [await copy('a', { timings }), await copy('b', { timings, claims: true })];
       await a.connect(id);
       const { fence } = (await lease(id)) ?? {};
-      await Bun.sleep(FAST.ttlMs * 2);
+      await Bun.sleep(timings.ttlMs * 2);
       expect(platform.sockets(id)).toEqual(['a']);
       expect((await lease(id))?.fence).toBe(fence as number);
       expect(await refusal(b.connect(id))).toEqual(NOT_OWNED);
@@ -204,9 +217,7 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       await until('b may have it', async () => (await refusal(b.connect(id))) === null);
       a.ownership.assertOwned(id); // a still believes it
       const sent = platform.framesOf(id, 'a').length;
-      expect(await refusal(a.plugin.sendMessage(id, { to: 'x', content: { type: 'text', text: 'late' } }))).toEqual(
-        NOT_OWNED,
-      );
+      expect(await refusal(a.plugin.sendMessage(id, text('late')))).toEqual(NOT_OWNED);
       expect(platform.framesOf(id, 'a')).toHaveLength(sent);
       await until('a closed its socket', () => !platform.sockets(id).includes('a'));
     });
@@ -219,35 +230,152 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       const old = a.raw.sessions.get(id);
       await old?.set(key, { by: 'a', n: 1 });
       await a.plugin.disconnect(id);
-      expect(await refusal(old?.set(key, { by: 'late', n: 2 }) as Promise<void>)).toEqual(NOT_OWNED);
+      expect(await refusal(old?.set(key, { by: 'late', n: 2 }) as Promise<void>)).toEqual(LOST_IN_USE);
       await a.connect(id);
-      expect(await refusal(old?.set(key, { by: 'late', n: 3 }) as Promise<void>)).toEqual(NOT_OWNED);
-      expect(await refusal(old?.delete(key) as Promise<boolean>)).toEqual(NOT_OWNED);
+      expect(await refusal(old?.set(key, { by: 'late', n: 3 }) as Promise<void>)).toEqual(LOST_IN_USE);
+      expect(await refusal(old?.delete(key) as Promise<boolean>)).toEqual(LOST_IN_USE);
       expect(await storedKey(id)).toEqual({ by: 'a', n: 1 });
+      // The new connection is not to blame for it.
+      expect(a.ownership.isOwned(id)).toBe(true);
+      expect(platform.sockets(id)).toEqual(['a']);
       await a.raw.sessions.get(id)?.set(key, { by: 'a', n: 4 });
       expect(await storedKey(id)).toEqual({ by: 'a', n: 4 });
     });
 
     test('a takeover waits for a key write in flight; a renewal does not', async () => {
       const id = crypto.randomUUID();
+      const key = `auth:${id}:keys:session:1`;
       const a = await copy('a', { timings: { ...FAST, renewMs: 60_000 } });
       const b = await copy('b');
       await a.connect(id);
+      const session = a.raw.sessions.get(id);
+      await session?.set(key, { by: 'a', n: 1 });
       const fence = a.ownership.fenceOf(id) as number;
       let taken = false;
+      let write: Promise<unknown> | undefined;
       let takeover: Promise<unknown> | undefined;
       await admin.db.transaction(async (tx) => {
-        await tx.execute(sql`SELECT 1 FROM instance_connection_leases WHERE fence = ${fence} FOR KEY SHARE`);
+        // Holds the stored key, so that the write stops halfway: lease checked, key not written yet.
+        await tx.execute(sql`SELECT 1 FROM plugin_storage WHERE key = ${`plugin:fake:${key}`} FOR UPDATE`);
+        write = refusal(session?.set(key, { by: 'a', n: 2 }) as Promise<void>);
+        await Bun.sleep(100);
         expect(await a.store.renew([{ instanceId: id, fence }])).toEqual(new Set([id]));
-        await Bun.sleep(FAST.ttlMs + 100);
+        await tx.execute(sql`UPDATE instance_connection_leases SET expires_at = now() WHERE fence = ${fence}`);
+      });
+      await write;
+      // Again, with the lease already run out and somebody waiting for it.
+      await admin.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT 1 FROM plugin_storage WHERE key = ${`plugin:fake:${key}`} FOR UPDATE`);
+        write = refusal(session?.set(key, { by: 'a', n: 3 }) as Promise<void>);
+        await Bun.sleep(100);
         takeover = b.store.acquire(id).then((result) => {
           taken = 'fence' in result;
         });
         await Bun.sleep(300);
         expect(taken).toBe(false);
       });
+      expect(await write).toBeNull();
       await takeover;
       expect(taken).toBe(true);
+      expect(await storedKey(id)).toEqual({ by: 'a', n: 3 });
+      expect(await refusal(session?.set(key, { by: 'a', n: 4 }) as Promise<void>)).toEqual(LOST_IN_USE);
+    });
+
+    test('a refused key write ends the connection there and then, not at the next renewal', async () => {
+      const id = crypto.randomUUID();
+      const older = await copy('older', { shared: false, timings: { ...FAST, renewMs: 60_000 } });
+      await older.connect(id);
+      const newer = await copy('newer', { shared: false });
+      await newer.connect(id);
+      older.raw.sendFrame(id, 'nothing told it yet');
+      const write = older.raw.sessions.get(id)?.set(`auth:${id}:keys:session:1`, { by: 'older', n: 1 });
+      expect(await refusal(write as Promise<void>)).toEqual(LOST_IN_USE);
+      expect(() => older.raw.sendFrame(id, 'late')).toThrow();
+      await until('the older run closed its socket', () => !platform.sockets(id).includes('older'));
+      expect(platform.sockets(id)).toEqual(['newer']);
+      expect(platform.framesOf(id, 'older').map((frame) => frame.text)).toEqual(['nothing told it yet']);
+    });
+
+    test('a shared lease that ran out is not renewed back to life', async () => {
+      const id = crypto.randomUUID();
+      const a = await copy('a', { timings: { ...FAST, renewMs: 60_000 } });
+      await a.connect(id);
+      const held = [{ instanceId: id, fence: a.ownership.fenceOf(id) as number }];
+      expect(await a.store.renew(held)).toEqual(new Set([id]));
+      await admin.db.execute(sql`UPDATE instance_connection_leases SET expires_at = now() WHERE instance_id = ${id}`);
+      expect(await a.store.renew(held)).toEqual(new Set());
+      expect((await lease(id))?.expiresAt.getTime()).toBeLessThanOrEqual(Date.now());
+    });
+
+    test('the deadline closes the connection by itself when no renewal comes round', async () => {
+      const id = crypto.randomUUID();
+      const a = await copy('a', { timings: { ttlMs: 1_500, renewMs: 60_000, marginMs: 700 } });
+      await a.connect(id);
+      const start = Date.now();
+      await until('a closed its socket', () => platform.sockets(id).length === 0);
+      expect(Date.now() - start).toBeLessThan(1_300);
+      expect((await lease(id))?.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    });
+
+    test('a lease counts from the moment it was asked for, not from the answer', async () => {
+      const id = crypto.randomUUID();
+      const now = { monotonic: 0, wall: 0 };
+      const usable = FAST.ttlMs - FAST.marginMs;
+      const clock = { monotonic: () => now.monotonic, wall: () => now.wall };
+      const a = await copy('a', { clock, timings: { ...FAST, renewMs: 60_000 } });
+      const { acquire, renew } = a.store;
+      const answerMs = usable / 2;
+      a.store.acquire = async (...args) => {
+        const answer = await acquire.apply(a.store, args);
+        now.monotonic += answerMs;
+        return answer;
+      };
+      a.store.renew = async (...args) => {
+        const answer = await renew.apply(a.store, args);
+        now.monotonic += answerMs;
+        return answer;
+      };
+      await a.connect(id);
+      now.monotonic = usable - 1;
+      expect(a.ownership.isOwned(id)).toBe(true);
+      await a.ownership.tick(); // asked at usable - 1, answered later
+      now.monotonic = usable - 1 + usable - 1;
+      expect(a.ownership.isOwned(id)).toBe(true);
+      now.monotonic += 1;
+      expect(a.ownership.isOwned(id)).toBe(false);
+
+      const other = crypto.randomUUID();
+      const asked = now.monotonic;
+      await a.connect(other);
+      now.monotonic = asked + usable;
+      expect(a.ownership.isOwned(other)).toBe(false);
+    });
+
+    test('a lost connection is opened again only after its old socket is closed', async () => {
+      const id = crypto.randomUUID();
+      const a = await copy('a', { timings: { ...FAST, renewMs: 60_000 } });
+      a.raw.closeDelayMs = 400;
+      await a.connect(id);
+      await admin.db.delete(instanceConnectionLeases).where(eq(instanceConnectionLeases.instanceId, id));
+      await a.ownership.tick();
+      expect(a.ownership.isOwned(id)).toBe(false);
+      expect(platform.sockets(id)).toEqual(['a']);
+      await a.connect(id);
+      expect(platform.sockets(id)).toEqual(['a']);
+      expect(platform.mostAtOnce(id)).toBe(1);
+    });
+
+    test('a lease lost while the socket was opening: the connect fails and the socket is closed', async () => {
+      const id = crypto.randomUUID();
+      const a = await copy('a', { timings: { ...FAST, renewMs: 60_000 } });
+      a.raw.openDelayMs = 300;
+      a.raw.forgetsToAsk = true;
+      const connecting = refusal(a.connect(id));
+      await until('a has the lease', async () => (await lease(id)) !== undefined);
+      await admin.db.delete(instanceConnectionLeases).where(eq(instanceConnectionLeases.instanceId, id));
+      await a.ownership.tick();
+      expect(await connecting).toEqual(NOT_OWNED);
+      await until('the platform saw the close', () => platform.sockets(id).length === 0);
     });
   });
 
@@ -282,7 +410,7 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       gate.cut();
       await Bun.sleep(FAST.ttlMs * 2);
       expect(platform.sockets(id)).toEqual(['a']);
-      await a.plugin.sendMessage(id, { to: 'x', content: { type: 'text', text: 'still here' } });
+      await a.plugin.sendMessage(id, text('still here'));
       gate.restore();
       const stale = (await lease(id))?.renewedAt.getTime() as number;
       await until('renewals resumed', async () => ((await lease(id))?.renewedAt.getTime() as number) > stale);
@@ -310,6 +438,21 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
         handed as never,
       );
     }, 30_000);
+
+    test('handing back refuses later key writes at once, before anyone takes the connection', async () => {
+      const id = crypto.randomUUID();
+      const a = await copy('a');
+      await a.connect(id);
+      const [session, fence] = [a.raw.sessions.get(id), (await lease(id))?.fence];
+      a.ownership.drain();
+      await a.raw.destroy();
+      await a.ownership.handBack();
+      expect(await lease(id)).toMatchObject({ holderId: null });
+      expect((await lease(id))?.fence).not.toBe(fence as number);
+      const write = session?.set(`auth:${id}:keys:session:1`, { by: 'late', n: 1 });
+      expect(await refusal(write as Promise<void>)).toEqual(LOST_IN_USE);
+      expect(await storedKey(id)).toBeNull();
+    });
 
     test('a connection nobody took for long is left to the health check, not offered forever', async () => {
       const [fresh, stale] = [crypto.randomUUID(), crypto.randomUUID()];
@@ -363,8 +506,112 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       const [a, b] = [await copy('a'), await copy('b')];
       a.raw.failConnect = 'no route to the platform';
       await expect(a.connect(id)).rejects.toThrow('no route');
+      expect(await lease(id)).toBeUndefined();
       await b.connect(id);
       expect(platform.sockets(id)).toEqual(['b']);
+    });
+  });
+
+  describe('the database clock is set back', () => {
+    test('single copy: a restart after it takes over at once', async () => {
+      const id = crypto.randomUUID();
+      const crashed = await copy('crashed', { shared: false });
+      await crashed.connect(id);
+      await crashed.abandon();
+      await setClockBack(id);
+      const next = await copy('next', { shared: false });
+      await next.connect(id);
+      expect(platform.sockets(id)).toEqual(['next']);
+      expect((await lease(id))?.expiresAt.getTime()).toBeLessThan(Date.now() + FAST.ttlMs * 2);
+    });
+
+    test('single copy after a crashed shared one: it waits one lease, not the length of the jump', async () => {
+      const id = crypto.randomUUID();
+      const crashed = await copy('crashed');
+      await crashed.connect(id);
+      await crashed.abandon();
+      await setClockBack(id);
+      const next = await copy('next', { shared: false });
+      expect(await refusal(next.connect(id))).toEqual(NOT_OWNED);
+      await until('it may have it', async () => (await refusal(next.connect(id))) === null, FAST.ttlMs + 1_000);
+    }, 10_000);
+
+    test('shared: a live owner keeps its connection', async () => {
+      const id = crypto.randomUUID();
+      const a = await copy('a');
+      const b = await copy('b', { claims: true });
+      await a.connect(id);
+      await setClockBack(id);
+      expect(await refusal(b.connect(id))).toEqual(NOT_OWNED);
+      await Bun.sleep(FAST.renewMs * 3);
+      expect(platform.sockets(id)).toEqual(['a']);
+      expect(platform.mostAtOnce(id)).toBe(1);
+    });
+
+    test('shared: a crashed owner is replaced after one lease', async () => {
+      const id = crypto.randomUUID();
+      const crashed = await copy('crashed');
+      await crashed.connect(id);
+      await crashed.abandon();
+      await setClockBack(id);
+      const start = Date.now();
+      await copy('heir', { claims: true });
+      await until('the heir opened its socket', () => platform.sockets(id).includes('heir'));
+      expect(Date.now() - start).toBeGreaterThan(FAST.ttlMs - 300);
+      expect(Date.now() - start).toBeLessThan(FAST.ttlMs + FAST.renewMs * 2 + 800);
+    }, 15_000);
+
+    test('an older run whose question waited in line does not mistake a newer one for the past', async () => {
+      const id = crypto.randomUUID();
+      const older = await copy('older', { shared: false });
+      await older.connect(id);
+      let answer: Promise<unknown> | undefined;
+      await admin.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT 1 FROM instance_connection_leases WHERE instance_id = ${id} FOR UPDATE`);
+        answer = older.store.acquire(id);
+        await Bun.sleep(200);
+        await tx.execute(sql`
+          UPDATE instance_connection_leases SET fence = DEFAULT, holder_id = ${crypto.randomUUID()}::uuid,
+            holder_name = 'newer', holder_started_at = clock_timestamp(), renewed_at = clock_timestamp(),
+            expires_at = clock_timestamp() + interval '3 seconds'
+          WHERE instance_id = ${id}`);
+      });
+      expect(await answer).toMatchObject({ heldBy: { name: 'newer' } });
+    });
+  });
+
+  describe('what the log says when a lone copy loses a connection', () => {
+    async function errorAfter(loss: (id: string) => Promise<unknown>): Promise<string> {
+      const id = crypto.randomUUID();
+      const entries: LogEntry[] = [];
+      configureLogging({ level: 'error' });
+      const stop = getLogBuffer().subscribe((entry) => void entries.push(entry), {
+        modules: ['api:connection-ownership'],
+      });
+      try {
+        const a = await copy('a', { shared: false, timings: { ...FAST, renewMs: 60_000 } });
+        await a.connect(id);
+        await loss(id);
+        await a.ownership.tick();
+        await until('it was logged', () => entries.some((entry) => entry.instanceId === id));
+        return entries.find((entry) => entry.instanceId === id)?.msg ?? '';
+      } finally {
+        stop();
+        configureLogging({ level: (process.env.LOG_LEVEL as LogLevel) ?? 'info' });
+      }
+    }
+
+    test('another process took it', async () => {
+      const message = await errorAfter(async (id) => (await copy('newer-run', { shared: false })).connect(id));
+      expect(message).toContain('Another Omni process');
+    });
+
+    test('its lease was removed: no other process is blamed', async () => {
+      const message = await errorAfter((id) =>
+        admin.db.delete(instanceConnectionLeases).where(eq(instanceConnectionLeases.instanceId, id)),
+      );
+      expect(message).toContain('removed');
+      expect(message).not.toContain('Another Omni process');
     });
   });
 
@@ -418,9 +665,7 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       const id = crypto.randomUUID();
       const [a, b] = [await copy('a'), await copy('b')];
       await a.connect(id);
-      expect(await refusal(b.plugin.sendMessage(id, { to: 'x', content: { type: 'text', text: 'hi' } }))).toEqual(
-        NOT_OWNED,
-      );
+      expect(await refusal(b.plugin.sendMessage(id, text('hi')))).toEqual(NOT_OWNED);
       expect(await refusal(b.plugin.disconnect(id))).toEqual(NOT_OWNED);
       expect(await refusal(b.plugin.logout(id))).toEqual(NOT_OWNED);
       expect(platform.sockets(id)).toEqual(['a']);
@@ -434,13 +679,35 @@ postgresDescribe('one live owner per channel connection (real PostgreSQL)', () =
       await a.shutdown();
       copies = copies.filter((started) => started !== a);
       expect((await lease(id))?.holderId).toBeNull();
-      const send = () => b.plugin.sendMessage(id, { to: 'x', content: { type: 'text', text: 'hi' } });
+      const send = () => b.plugin.sendMessage(id, text('hi'));
       expect(await refusal(send())).toEqual(NOT_OWNED);
       // Asked to disconnect, it must also stop the next copy from bringing it back.
       await b.plugin.disconnect(id);
       expect(await lease(id)).toBeUndefined();
       await expect(send()).rejects.toThrow('not connected');
     });
+
+    for (const shared of [true, false]) {
+      test(`${shared ? 'shared' : 'alone'}: once a request sent something, a later refusal does not invite a retry`, async () => {
+        const retryableAfter = async (use: (a: Copy, id: string) => Promise<unknown>) => {
+          const id = crypto.randomUUID();
+          const a = await copy('a', { shared });
+          await a.connect(id);
+          const { refusals } = await connectionUseDuring(async () => {
+            await use(a, id);
+            await admin.db.execute(sql`
+              UPDATE instance_connection_leases SET fence = DEFAULT, holder_id = ${crypto.randomUUID()}::uuid,
+                holder_name = 'other', holder_started_at = now(), expires_at = now() + interval '1 minute'
+              WHERE instance_id = ${id}`);
+            await a.ownership.tick();
+            await a.plugin.sendMessage(id, text('second')).catch(() => {});
+          });
+          return refusals.map((refusal) => refusal.context?.retryable);
+        };
+        expect(await retryableAfter((a, id) => a.plugin.sendMessage(id, text('first')))).toEqual([false]);
+        expect(await retryableAfter((a, id) => a.plugin.fetchBlocklist(id))).toEqual([true]);
+      });
+    }
 
     test('a refusal names no process: the caller may be a tenant', async () => {
       const id = crypto.randomUUID();

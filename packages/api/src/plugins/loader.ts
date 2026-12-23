@@ -101,7 +101,7 @@ export async function loadChannelPlugins(options: LoadPluginsOptions): Promise<L
   const { eventBus, db, ownership } = options;
 
   // Set database for persistent storage BEFORE creating plugin contexts
-  setStorageDatabase(db, ownership && ((instanceId) => ownership.fenceOf(instanceId)));
+  setStorageDatabase(db, ownership);
 
   // Import the singleton registry from channel-sdk
   const { channelRegistry } = await import('@omni/channel-sdk');

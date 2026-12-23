@@ -1144,7 +1144,9 @@ async function triggerCreateConnection(
     return;
   }
 
-  const errorMessage = await connectInstanceWithPlugin(plugin, instanceId, options);
+  // The instance exists by now. Whatever happens to its connection, an error would invite the caller to
+  // create it again, which fails for ever because the name is taken. POST /:id/connect tries again.
+  const errorMessage = await connectInstanceWithPlugin(plugin, instanceId, options).catch((refusal) => String(refusal));
   if (errorMessage) {
     log.error('Failed to connect instance', { instanceId, error: errorMessage });
     return;

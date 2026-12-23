@@ -9,8 +9,9 @@
  */
 
 import type { ChannelPlugin, ConnectionStatus, InstanceConfig } from '@omni/channel-sdk';
-import { isLiveCall } from './live-calls';
+import { LIVE_CALLS, type LiveCall, isLiveCall } from './live-calls';
 import { type ConnectionOwnership, connectionElsewhere, connectionNotOwned, isConnectionNotOwned } from './ownership';
+import { noteWrite } from './refusals';
 
 type Call = (instanceId: string, ...args: unknown[]) => unknown;
 
@@ -80,15 +81,16 @@ class OwnedPlugin {
   }
 
   /** Use the live connection, if it is here. Alone, calls go straight through instead. */
-  async live(method: string, instanceId: string, args: unknown[]): Promise<unknown> {
+  async live(method: LiveCall, instanceId: string, args: unknown[]): Promise<unknown> {
     if (this.ownership.isOwned(instanceId)) {
       if (!(await this.ownership.confirm(instanceId))) throw connectionNotOwned(instanceId);
     } else {
       await this.refuseIfElsewhere(instanceId);
       if ((await this.ownership.elsewhere(instanceId)) === 'free') {
-        throw connectionNotOwned(instanceId, 'This connection is moving to another Omni process. Try again.');
+        throw connectionNotOwned(instanceId, 'This connection is moving to another Omni process.');
       }
     }
+    if (LIVE_CALLS[method] === 'write') noteWrite();
     return (this.raw as unknown as Record<string, Call>)[method]?.(instanceId, ...args);
   }
 
@@ -144,8 +146,12 @@ export function ownPlugin(plugin: ChannelPlugin, ownership: ConnectionOwnership)
           : null;
     if (!checked) return method.bind(plugin);
     if (ownership.shared) return checked;
-    return (instanceId, ...args) =>
-      ownership.mayBeElsewhere(instanceId) ? checked(instanceId, ...args) : method.call(plugin, instanceId, ...args);
+    const writes = isLiveCall(name) && LIVE_CALLS[name] === 'write';
+    return (instanceId, ...args) => {
+      if (ownership.mayBeElsewhere(instanceId)) return checked(instanceId, ...args);
+      if (writes) noteWrite();
+      return method.call(plugin, instanceId, ...args);
+    };
   };
 
   const view = new Proxy(plugin, {

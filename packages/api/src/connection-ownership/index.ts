@@ -5,7 +5,7 @@ import { type Database, createDbHandle } from '@omni/db';
 import { LeaseStore } from './lease-store';
 import { ConnectionOwnership, DEFAULT_TIMINGS } from './ownership';
 
-export { ConnectionOwnership, isConnectionNotOwned } from './ownership';
+export { ConnectionOwnership, isConnectionNotOwned, isUntriedRefusal } from './ownership';
 export { multiCopyWarning, readMultiCopy } from './multi-copy';
 export { assertNotElsewhere, connectUnlessHeld, connectionIsHere, heldElsewhere, ownPlugin } from './owned-plugin';
 

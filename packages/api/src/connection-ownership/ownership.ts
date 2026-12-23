@@ -19,13 +19,14 @@
  *      of the monotonic and the wall clock moved more. No timer has to fire first.
  *   2. Calls through the API ask the database before they use the connection (`confirm`), for the
  *      case where the whole machine was frozen and neither clock moved.
- *   3. Session-key writes carry the fence of the lease and the database refuses old ones.
+ *   3. Session-key writes carry the fence of the lease and the database refuses old ones. The first
+ *      refused write also ends the connection here (`writeRefused`).
  */
 
 import type { ConnectionGuard } from '@omni/channel-sdk';
 import { ERROR_CODES, OmniError, createLogger } from '@omni/core';
 import type { LeaseHolder, LeaseStore } from './lease-store';
-import { noteRefusal } from './refusals';
+import { noteRefusal, wroteBefore } from './refusals';
 
 const log = createLogger('api:connection-ownership');
 
@@ -64,26 +65,44 @@ interface Held {
   close: () => Promise<void>;
 }
 
-/** The refusal every caller gets. It never says which process holds the connection: that is for the log. */
+/**
+ * The refusal every caller gets. It never says which process holds the connection: that is for the log.
+ *
+ * `retryable` is a promise that nothing was sent, so that trying again cannot send it twice. It holds for
+ * a refusal before the connection is used, unless the same API request used one before.
+ */
 export function connectionNotOwned(
   instanceId: string,
-  message = 'This Omni process does not hold this connection any more. Try again.',
+  reason = 'This Omni process does not hold this connection any more.',
+  retryable = !wroteBefore(),
 ): OmniError {
+  const advice = retryable
+    ? 'Try again.'
+    : 'Part of the request may have been carried out: check before you try again.';
   const refusal = new OmniError({
     code: ERROR_CODES.CONNECTION_NOT_OWNED,
-    message,
-    context: { instanceId, retryable: true },
-    recoverable: true,
+    message: `${reason} ${advice}`,
+    context: { instanceId, retryable },
+    recoverable: retryable,
   });
   noteRefusal(refusal);
   return refusal;
 }
 
+/** The connection was lost while something was using it: what went out before that is unknown. */
+export const connectionLostInUse = (instanceId: string, reason?: string) =>
+  connectionNotOwned(instanceId, reason, false);
+
 export const connectionElsewhere = (instanceId: string) =>
-  connectionNotOwned(instanceId, 'Another Omni process holds this connection. Try again.');
+  connectionNotOwned(instanceId, 'Another Omni process holds this connection.');
 
 export function isConnectionNotOwned(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === ERROR_CODES.CONNECTION_NOT_OWNED;
+}
+
+/** Refused before anything was sent. */
+export function isUntriedRefusal(error: unknown): boolean {
+  return isConnectionNotOwned(error) && (error as { context?: { retryable?: unknown } }).context?.retryable === true;
 }
 
 export class ConnectionOwnership implements ConnectionGuard {
@@ -128,14 +147,15 @@ export class ConnectionOwnership implements ConnectionGuard {
     return held !== undefined && !this.ranOut(held);
   }
 
+  /** Asked by the channel for every frame or request, in the middle of whatever sends it. */
   assertOwned(instanceId: string): void {
-    if (!this.isOwned(instanceId)) throw connectionNotOwned(instanceId);
+    if (!this.isOwned(instanceId)) throw connectionLostInUse(instanceId);
   }
 
   assertMayOpen(instanceId: string): void {
-    this.assertOwned(instanceId);
+    if (!this.isOwned(instanceId)) throw connectionNotOwned(instanceId);
     if (this.held.get(instanceId)?.closing) {
-      throw connectionNotOwned(instanceId, 'This connection is being closed. Try again.');
+      throw connectionNotOwned(instanceId, 'This connection is being closed.');
     }
   }
 
@@ -146,6 +166,14 @@ export class ConnectionOwnership implements ConnectionGuard {
   fenceOf(instanceId: string): number | null | undefined {
     if (this.exempt.has(instanceId)) return undefined;
     return this.isOwned(instanceId) ? (this.held.get(instanceId)?.fence ?? null) : null;
+  }
+
+  /**
+   * The database refused a session-key write under this fence. That is its word that the lease is gone, and
+   * until the next renewal the connection would go on sending with keys that nobody saves.
+   */
+  writeRefused(instanceId: string, fence: number | null): void {
+    if (this.held.get(instanceId)?.fence === fence) void this.lose(instanceId, 'gone');
   }
 
   // ── What the plugin wrapper drives ──────────────────────────
@@ -193,7 +221,7 @@ export class ConnectionOwnership implements ConnectionGuard {
   }
 
   private refuseWhileDraining(instanceId: string): void {
-    if (this.draining) throw connectionNotOwned(instanceId, 'This Omni process is shutting down. Try again.');
+    if (this.draining) throw connectionNotOwned(instanceId, 'This Omni process is shutting down.');
   }
 
   /** From here nothing new may open for this instance; what is open may still be used and closed. */
@@ -230,7 +258,7 @@ export class ConnectionOwnership implements ConnectionGuard {
     } catch {
       return this.isOwned(instanceId);
     }
-    if (!answer && this.held.get(instanceId) === held) void this.lose(instanceId, 'taken over');
+    if (!answer && this.held.get(instanceId) === held) void this.lose(instanceId, 'gone');
     return answer && this.isOwned(instanceId);
   }
 
@@ -300,7 +328,7 @@ export class ConnectionOwnership implements ConnectionGuard {
       // Released or taken again while the statement ran: this answer is about the past.
       if (this.held.get(instanceId) !== held) continue;
       if (kept.has(instanceId)) held.since = since;
-      else void this.lose(instanceId, 'taken over');
+      else void this.lose(instanceId, 'gone');
     }
     this.closeRunOut();
   }
@@ -311,20 +339,14 @@ export class ConnectionOwnership implements ConnectionGuard {
     }
   }
 
-  /** Stop using the connection now, then close it. */
-  private lose(instanceId: string, reason: 'taken over' | 'ran out'): Promise<void> {
+  /** Stop using the connection now, then close it. `gone`: the database says the lease is not ours any more. */
+  private lose(instanceId: string, reason: 'gone' | 'ran out'): Promise<void> {
     const held = this.held.get(instanceId);
     if (!held) return Promise.resolve();
     this.held.delete(instanceId);
-    if (this.shared) {
-      log.warn('Lost a connection lease, closing the connection', { instanceId, reason });
-    } else {
-      this.takenOver.add(instanceId);
-      log.error(
-        'Another Omni process uses this database and took this connection; closing it here. Run one process per database. Normal only for a moment during a restart.',
-        { instanceId },
-      );
-    }
+    if (!this.shared) this.takenOver.add(instanceId);
+    if (reason === 'gone') void this.logWhoTookIt(instanceId);
+    else log.warn('Could not renew a connection lease in time, closing the connection', { instanceId });
     const closed = held
       .close()
       .catch((error) => log.error('Could not close a lost connection', { instanceId, error: String(error) }))
@@ -333,6 +355,21 @@ export class ConnectionOwnership implements ConnectionGuard {
       });
     this.closing.set(instanceId, closed);
     return closed;
+  }
+
+  private async logWhoTookIt(instanceId: string): Promise<void> {
+    const holder = await this.bounded(this.store.elsewhere(instanceId), this.answerMs).catch(() => undefined);
+    if (holder === null) {
+      log.error('The lease of this connection was removed from the database; closing the connection', { instanceId });
+    } else if (this.shared || holder === undefined) {
+      log.warn('This process does not hold this connection any more; closing it', { instanceId });
+    } else {
+      const by = typeof holder === 'object' ? { takenBy: holder.name } : {};
+      log.error(
+        'Another Omni process uses this database and took this connection; closing it here. Run one process per database. Normal only for a moment during a restart.',
+        { instanceId, ...by },
+      );
+    }
   }
 
   // ── Shutdown ────────────────────────────────────────────────

@@ -26,7 +26,7 @@ import { ERROR_CODES, type Logger, OmniError, createLogger } from '@omni/core';
 import type { Database, ScheduledMessage, ScheduledMessageDeliveryMode } from '@omni/db';
 import { instances, resolveEnforcementMode, scheduledMessages } from '@omni/db';
 import { type SQL, and, asc, eq, inArray, lte, or, sql } from 'drizzle-orm';
-import { isConnectionNotOwned } from '../connection-ownership';
+import { isUntriedRefusal } from '../connection-ownership';
 import { isMultitenancyEnabled } from '../tenancy/feature-flag';
 import { enumerateActiveWorkTenants } from '../tenancy/periodic-tenant-work';
 
@@ -463,9 +463,9 @@ export class ScheduledMessageService {
   }
 }
 
-/** When another process has the connection nothing was tried: a later sweep, there, can still send it. */
+/** Refused because another process has the connection, nothing was tried: a later sweep, there, can still send it. */
 function attemptsAfter(row: ScheduledMessage, error: unknown): number {
-  return row.attemptCount + (isConnectionNotOwned(error) ? 0 : 1);
+  return row.attemptCount + (isUntriedRefusal(error) ? 0 : 1);
 }
 
 /** Convenience resolver bound to the instances table + a plugin registry lookup. */

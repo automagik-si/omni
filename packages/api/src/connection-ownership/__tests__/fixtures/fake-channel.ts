@@ -81,6 +81,10 @@ export class FakeSocketPlugin extends BaseChannelPlugin {
   readonly sessions = new Map<string, ReturnType<FakeSocketPlugin['connectionStorage']>>();
   /** Delay before the socket opens: the window where a disconnect finds nothing to close. */
   openDelayMs = 0;
+  /** How long the socket stays open after the plugin was told to close it. */
+  closeDelayMs = 0;
+  /** A channel that forgets to ask again after a slow start. */
+  forgetsToAsk = false;
   failConnect: string | null = null;
 
   constructor(
@@ -102,7 +106,7 @@ export class FakeSocketPlugin extends BaseChannelPlugin {
     this.assertMayOpenConnection(instanceId);
     this.sessions.set(instanceId, this.connectionStorage(instanceId));
     if (this.openDelayMs) await Bun.sleep(this.openDelayMs);
-    this.assertMayOpenConnection(instanceId);
+    if (!this.forgetsToAsk) this.assertMayOpenConnection(instanceId);
     const socket = new WebSocket(`${this.platformUrl}/?instance=${instanceId}&copy=${this.copy}`);
     await new Promise<void>((resolve, reject) => {
       socket.onopen = () => resolve();
@@ -118,6 +122,7 @@ export class FakeSocketPlugin extends BaseChannelPlugin {
     if (config) this.instances.setInstance(instanceId, config, { state: 'disconnected', since: new Date() });
     if (!socket) return;
     this.sockets.delete(instanceId);
+    if (this.closeDelayMs) await Bun.sleep(this.closeDelayMs);
     await new Promise<void>((resolve) => {
       socket.onclose = () => resolve();
       socket.close();

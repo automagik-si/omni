@@ -8,6 +8,8 @@ import type { WASocket } from 'baileys';
 import { type SQL, getTableColumns, getTableName, sql } from 'drizzle-orm';
 import { type PgColumn, PgDialect, type PgTable } from 'drizzle-orm/pg-core';
 import { Hono } from 'hono';
+import { connectionNotOwned } from '../connection-ownership/ownership';
+import { errorHandler } from '../middleware/error';
 import { scopeEnforcerMiddleware } from '../middleware/scope-enforcer';
 import { setupEventPersistence } from '../plugins/event-persistence';
 import { setupMessagePersistence } from '../plugins/message-persistence';
@@ -79,6 +81,19 @@ describe('closed native self API', () => {
     expect((await request(generic.hono, '/messages/send-self', input)).status).toBe(403);
     expect((await request(f.hono, '/messages/send-self', input)).status).toBe(201);
     expect(f.sendSelf).toHaveBeenCalledTimes(1);
+  });
+  test('send-self tells a connection in another process, where nothing was sent, from an unconfirmed send', async () => {
+    const input = { instanceId: ID, ...expected, operationKey: 'fictional-operation', text: 'Fictional reply' };
+    const f = app();
+    f.hono.onError(errorHandler);
+    f.sendSelf.mockRejectedValueOnce(connectionNotOwned(ID));
+    const refused = await request(f.hono, '/messages/send-self', input);
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ error: { code: 'CONNECTION_NOT_OWNED' } });
+    f.sendSelf.mockRejectedValueOnce(new Error('a detail'));
+    const unconfirmed = await request(f.hono, '/messages/send-self', input);
+    expect(unconfirmed.status).toBe(409);
+    expect(await unconfirmed.json()).toEqual({ error: { code: 'SELF_SEND_UNCONFIRMED' } });
   });
   test('strict bounded producer and history window schemas', () => {
     expect(

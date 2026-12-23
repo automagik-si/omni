@@ -51,6 +51,10 @@ interface Receiver {
   clientForBotToken(token: string): { auth: { test(): Promise<unknown> } };
 }
 
+interface UserClient {
+  search: { messages(query: object): Promise<unknown> };
+}
+
 describe('Slack Socket Mode with one owner per connection', () => {
   let plugin: SlackPlugin;
   let id: string;
@@ -143,6 +147,19 @@ describe('Slack Socket Mode with one owner per connection', () => {
     const before = calls.length;
     lost.add(id);
     await expect(client.auth.test()).rejects.toThrow('not ours');
+    expect(calls).toHaveLength(before);
+  });
+
+  test('user mode: the client that acts as the person is refused like the others', async () => {
+    const asUser = { authMode: 'user', userToken: `xoxp-${id}`, botToken: undefined };
+    await plugin.connect(id, { ...config(), options: { ...config().options, ...asUser } });
+    expect((await send()).success).toBe(true);
+    const { attachments } = plugin as unknown as { attachments: Map<string, { userClient: UserClient }> };
+    const { userClient } = attachments.get(id) ?? {};
+    const before = calls.length;
+    lost.add(id);
+    expect((await send()).success).toBe(false);
+    await expect(userClient?.search.messages({ query: 'x' }) as Promise<unknown>).rejects.toThrow('not ours');
     expect(calls).toHaveLength(before);
   });
 

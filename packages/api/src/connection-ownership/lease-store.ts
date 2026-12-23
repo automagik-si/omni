@@ -8,7 +8,10 @@
  * lost or shared behind a transaction pooler, survives for as long as TCP takes to notice a dead
  * host, and gives no number that a late write can be checked against.
  *
- * All expiry arithmetic uses this database's `now()`. No process clock is compared with another.
+ * All expiry arithmetic uses this database's clock. No process clock is compared with another. That clock
+ * can be set back, which leaves rows from its future. Those are told apart with `clock_timestamp()`: a
+ * statement that waited for a row lock still has the `now()` from before it waited, and to that a row
+ * written meanwhile looks like the future too.
  */
 
 import type { Database } from '@omni/db';
@@ -54,6 +57,7 @@ export class LeaseStore {
    * A copy that runs alone (`shared` false) also takes it from an OLDER process that ran alone: that
    * is a restart, and waiting for the lease of a dead process would slow down every start after a
    * crash. It never takes a live lease from a shared copy, and an older process never takes it back.
+   * A process that started in the clock's future is from before the clock was set back: older too.
    *
    * With `connectionKey`, all instances under the key have one holder.
    */
@@ -62,7 +66,8 @@ export class LeaseStore {
     const { id, name, shared } = this.holder;
     const mayTake = sql`(
       l.holder_id IS NULL OR l.expires_at <= now() OR l.holder_id = ${id}::uuid
-      OR (NOT ${shared}::boolean AND NOT l.holder_shared AND l.holder_started_at < ${startedAt}::timestamptz)
+      OR (NOT ${shared}::boolean AND NOT l.holder_shared
+        AND (l.holder_started_at < ${startedAt}::timestamptz OR l.holder_started_at > clock_timestamp()))
     )`;
 
     const take = async (db: Pick<Database, 'execute'>): Promise<AcquireResult | null> => {
@@ -98,6 +103,7 @@ export class LeaseStore {
     const taken = await (connectionKey ? takeWithKey(connectionKey) : take(this.db));
     if (taken) return taken;
 
+    await this.shortenFutureLeases();
     const heldBy = await this.elsewhere(instanceId);
     if (heldBy && heldBy !== 'free') return { heldBy };
     // It was freed between the two statements. The caller retries; one refusal is cheaper than a loop here.
@@ -169,10 +175,21 @@ export class LeaseStore {
 
   /** Connections that should be up and have no live owner: handed back, or their owner stopped renewing. */
   async claimable(): Promise<string[]> {
+    await this.shortenFutureLeases();
     const rows = await this.db.execute<{ instance_id: string }>(sql`
       SELECT instance_id FROM instance_connection_leases WHERE ${this.free()} AND ${this.recent()}
       ORDER BY expires_at`);
     return rows.map((row) => row.instance_id);
+  }
+
+  /**
+   * After the clock was set back a lease would last as long as the jump. It gets one normal lease time from
+   * now instead of being free at once: its owner may be alive, and is only sure to have noticed by then.
+   */
+  private async shortenFutureLeases(): Promise<void> {
+    const longest = sql`clock_timestamp() + ${this.ttlMs}::double precision * interval '1 millisecond'`;
+    await this.db.execute(sql`
+      UPDATE instance_connection_leases SET expires_at = ${longest} WHERE expires_at > ${longest}`);
   }
 
   private free() {

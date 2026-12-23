@@ -17,6 +17,7 @@ import { DrizzleQueryError } from 'drizzle-orm';
 import type { Context, ErrorHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
+import { isUntriedRefusal } from '../connection-ownership/ownership';
 import type { ApiErrorResponse, AppVariables } from '../types';
 
 const log = createLogger('api:error');
@@ -151,8 +152,13 @@ function handleHTTPException(c: Context, error: HTTPException): Response {
  * Handle OmniError (our typed errors)
  */
 export function handleOmniError(c: Context, error: OmniError): Response {
-  const status = ERROR_STATUS_MAP[error.code] ?? 500;
-  if (error.code === ERROR_CODES.CONNECTION_NOT_OWNED) c.header('Retry-After', '1');
+  let status = ERROR_STATUS_MAP[error.code] ?? 500;
+  if (error.code === ERROR_CODES.CONNECTION_NOT_OWNED) {
+    // Clients and proxies repeat a 503 by themselves, which is only right while nothing was sent.
+    const untried = isUntriedRefusal(error);
+    c.header('Retry-After', untried ? '1' : undefined);
+    if (!untried) status = 500;
+  }
   const response: ApiErrorResponse = {
     error: {
       code: error.code,

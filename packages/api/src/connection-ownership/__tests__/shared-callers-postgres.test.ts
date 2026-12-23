@@ -9,6 +9,7 @@ import { assertPgTestRole, pgRoleUrl, provisionMigratedDatabase } from '@omni/db
 import { dropDatabaseOrThrow } from '@omni/db/pg-testing';
 import { eq } from 'drizzle-orm';
 import { Hono } from 'hono';
+import { createApp } from '../../app';
 import { connectionRefusalMiddleware } from '../../middleware/connection-refusal';
 import { errorHandler } from '../../middleware/error';
 import { InstanceMonitor, reconnectWithPool } from '../../plugins/instance-monitor';
@@ -121,12 +122,13 @@ postgresDescribe('callers of a connection that another copy has (real PostgreSQL
   describe('the routes', () => {
     let id: string;
     let a: Copy;
+    let b: Copy;
     let app: Hono<{ Variables: AppVariables }>;
 
     beforeEach(async () => {
       id = await instance();
       a = await copy('a');
-      const b = await copy('b');
+      b = await copy('b');
       await a.connect(id);
       app = new Hono<{ Variables: AppVariables }>();
       app.onError(errorHandler);
@@ -166,6 +168,35 @@ postgresDescribe('callers of a connection that another copy has (real PostgreSQL
         expect(platform.mostAtOnce(id)).toBe(1);
       });
     }
+
+    test('the real app answers 503 too where the route made an error of its own out of the refusal', async () => {
+      const { app: real, services } = createApp(b.db, null, b.registry, null);
+      const { plainTextKey } = await services.apiKeys.create({ name: `k-${id}`, scopes: ['*'] });
+      const response = await real.request(`/api/v2/instances/${id}/blocklist`, {
+        headers: { 'x-api-key': plainTextKey },
+      });
+      expect(await response.json()).toMatchObject({
+        error: { code: 'CONNECTION_NOT_OWNED', details: { instanceId: id, retryable: true } },
+      });
+      expect(response.status).toBe(503);
+      expect(response.headers.get('retry-after')).toBe('1');
+    });
+
+    test('POST /instances: created here but not connected is still created, and any copy can connect it', async () => {
+      b.ownership.drain();
+      const name = `new-${crypto.randomUUID()}`;
+      const headers = { 'content-type': 'application/json' };
+      const body = JSON.stringify({ name, channel: 'discord', token: 'local-test' });
+      const response = await app.request('/instances', { method: 'POST', body, headers });
+      // An error would invite a second try, and that one fails for ever: the name is taken.
+      expect(response.status).toBe(201);
+      const created = ((await response.json()) as { data: { id: string } }).data.id;
+      const rows = await admin.db.select().from(instances).where(eq(instances.name, name));
+      expect(rows.map((row) => row.id)).toEqual([created]);
+      expect(platform.sockets(created)).toEqual([]);
+      await a.connect(created);
+      expect(platform.sockets(created)).toEqual(['a']);
+    });
 
     test('GET /instances/:id/qr does not say "no code" for a copy that cannot know it', async () => {
       await admin.db.update(instances).set({ channel: 'whatsapp-baileys' }).where(eq(instances.id, id));

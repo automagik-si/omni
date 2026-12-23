@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { ChannelPlugin } from '@omni/channel-sdk';
 import type { Database, ScheduledMessage } from '@omni/db';
-import { connectionNotOwned } from '../../connection-ownership/ownership';
+import { connectionLostInUse, connectionNotOwned } from '../../connection-ownership/ownership';
 import { ScheduledMessageService } from '../scheduled-messages';
 
 const IN_ONE_HOUR = () => new Date(Date.now() + 60 * 60 * 1000);
@@ -336,6 +336,8 @@ describe('ScheduledMessageService.sweep', () => {
       return capture.updated;
     };
     expect(await sweepWith(connectionNotOwned('i1'))).toMatchObject({ status: 'pending', attemptCount: 2 });
+    // Lost halfway, part of it may be out: without counting, it would be repeated for ever.
+    expect(await sweepWith(connectionLostInUse('i1'))).toMatchObject({ attemptCount: 3 });
     expect(await sweepWith(new Error('network down'))).toMatchObject({ attemptCount: 3 });
   });
 

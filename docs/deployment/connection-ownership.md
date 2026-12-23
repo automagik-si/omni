@@ -1,7 +1,7 @@
 ---
 title: "One Owner per Channel Connection"
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-23
 tags: [deployment, operations, channels]
 status: current
 ---
@@ -19,10 +19,26 @@ The protocol is described in `packages/api/src/connection-ownership/ownership.ts
 
 Nothing to set. A restart takes its connections over at once, and a database outage does not close them.
 
-If a second process starts on the same database, as in a rolling update, it takes the connections, and the
-older process closes them within about 5 seconds and logs an error. For those seconds both can be open, so
-stop the old process first where you can. Two processes left side by side like this are a mistake: requests
-that need a connection fail in the older one.
+**Stop the old process before you start the new one.** A second process on the same database takes the
+connections before its own port opens. The older process closes a connection when it next asks the database,
+at the latest after about 5 seconds, or at once when a WhatsApp session key it tries to save is refused, and
+logs an error. Until then both can be open. From then until the new process is ready, requests that need a
+connection fail in both.
+
+## Upgrades with the Helm chart
+
+The chart runs one replica and refuses to render more than one, or an autoscaler that could add one, unless
+`config.OMNI_MULTI_COPY` is `experimental`. An empty `strategy.type` means:
+
+- **Recreate** with one process: the old pod stops, then the new one starts. Omni is down in between, API and
+  webhooks included. That is the time the old pod takes to stop (15 seconds at most), plus pulling the image,
+  the migrations, the first attempt to connect every active instance, and 10 to 20 seconds of probes. A
+  release that does not start stays down until you roll back.
+- **RollingUpdate** with `experimental`: the new pod gets ready without connections and takes each one when
+  the old pod hands it back.
+
+There is no PodDisruptionBudget with one replica: it would block every node drain. A drain stops Omni for the
+same time as an upgrade.
 
 ## Several processes
 
@@ -41,18 +57,25 @@ With `experimental`:
   to connect. After a crash that is about 35 seconds.
 - A process that cannot reach the database closes its connections after about 25 seconds, before
   another one may open them.
+- When the clock of the database server is set back, replacing a crashed process takes up to about 70
+  seconds. When it is set forward by more than about 25 seconds, two processes can have a connection open for
+  up to 5 seconds; session keys are then accepted from the new one only.
 
 ## A request that reaches another process
 
-It fails with HTTP 503, `Retry-After: 1` and this body:
+It fails with this body:
 
 ```json
 {"error": {"code": "CONNECTION_NOT_OWNED", "message": "…", "details": {"instanceId": "…", "retryable": true}}}
 ```
 
-A process that does not hold the connection refuses before it sends anything, so trying again is safe. The
-exception is a connection that moves while a call is running: part of that call may already have gone out,
-as with a timeout.
+| `retryable` | Status | Meaning |
+|-------------|--------|---------|
+| `true` | 503 with `Retry-After: 1` | Refused before anything was sent. Trying again is safe. |
+| `false` | 500 | The connection was lost while the request used it, or after an earlier part of the request was sent. Check what arrived before you try again, as with a timeout. |
+
+`POST /instances` answers 201 also when the new instance could not be connected here. Connect it with
+`POST /instances/{id}/connect`.
 
 ## Start and stop
 

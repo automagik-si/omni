@@ -29,7 +29,7 @@ export async function startCopy(options: CopyOptions) {
   const raw = new FakeSocketPlugin(platformUrl, name);
   await raw.initialize(
     fakeContext({
-      storage: __createPluginStorageForTest(handle.db, 'fake', (instanceId) => ownership.fenceOf(instanceId)),
+      storage: __createPluginStorageForTest(handle.db, 'fake', ownership),
       connectionGuard: ownership,
     }),
   );

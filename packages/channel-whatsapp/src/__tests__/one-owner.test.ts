@@ -6,15 +6,16 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, tes
 import { EventEmitter } from 'node:events';
 import type { InstanceConfig, PluginStorage } from '@omni/channel-sdk';
 import { ERROR_CODES, OmniError } from '@omni/core';
+import type { AuthenticationState } from 'baileys';
 import type { ServerWebSocket } from 'bun';
 
 /** `mock.module` is process-wide: the real Baileys stays in place unless a test here sets a fake. */
 const realBaileys = await import('baileys');
 const { default: makeRealSocket, fetchLatestBaileysVersion, initAuthCreds } = realBaileys;
-let fakeSocket: (() => unknown) | null = null;
+let fakeSocket: ((config: { auth: AuthenticationState }) => unknown) | null = null;
 mock.module('baileys', () => ({
   ...realBaileys,
-  default: (...args: Parameters<typeof makeRealSocket>) => (fakeSocket ? fakeSocket() : makeRealSocket(...args)),
+  default: (...args: Parameters<typeof makeRealSocket>) => (fakeSocket ? fakeSocket(args[0]) : makeRealSocket(...args)),
   fetchLatestBaileysVersion: async () =>
     fakeSocket ? { version: [2, 3000, 0], isLatest: true } : fetchLatestBaileysVersion(),
 }));
@@ -101,11 +102,14 @@ describe('the frames of the real Baileys', () => {
   });
 });
 
-/** Storage the way the host binds it to a lease: writes through an ended connection are refused. */
+/**
+ * Storage the way the host binds it to a lease: a store made for a connection writes only while that
+ * lease lasts. The store itself, not made for a connection, writes always.
+ */
 class LeasedStorage implements PluginStorage {
-  readonly data = new Map<string, unknown>();
   bound = true;
   writes: Promise<void> = Promise.resolve();
+  constructor(readonly data = new Map<string, unknown>()) {}
   get = async <T>(key: string) => (this.data.get(key) as T) ?? null;
   set = async <T>(key: string, value: T) => {
     await this.writes;
@@ -115,7 +119,17 @@ class LeasedStorage implements PluginStorage {
   delete = async (key: string) => this.data.delete(key);
   has = async (key: string) => this.data.has(key);
   keys = async () => [...this.data.keys()];
-  forConnection = () => this;
+  readonly made: LeasedStorage[] = [];
+  forConnection = () => {
+    const store = new LeasedStorage(this.data);
+    store.writes = this.writes;
+    this.made.push(store);
+    return store;
+  };
+  /** Another process has the lease: every store made so far is refused. */
+  endLease() {
+    for (const store of this.made) store.bound = false;
+  }
 }
 
 class FakeSocket {
@@ -131,6 +145,7 @@ describe('the plugin', () => {
   let id: string;
   let lease: { owned: boolean; mayOpen: boolean };
   let made: FakeSocket[];
+  let auth: AuthenticationState;
   let whileMaking: () => void;
   const config = (): InstanceConfig => ({ instanceId: id, credentials: {} });
 
@@ -140,7 +155,8 @@ describe('the plugin', () => {
     storage = new LeasedStorage();
     made = [];
     whileMaking = () => {};
-    fakeSocket = () => {
+    fakeSocket = (options) => {
+      auth = options.auth;
       const sock = new FakeSocket();
       made.push(sock);
       whileMaking();
@@ -159,7 +175,6 @@ describe('the plugin', () => {
     });
   });
   afterEach(async () => {
-    storage.bound = true;
     await plugin.disconnect(id);
     fakeSocket = null;
   });
@@ -235,9 +250,27 @@ describe('the plugin', () => {
 
   test('credentials that arrive after the lease is lost are dropped, without an unhandled error', async () => {
     await plugin.connect(id, config());
-    storage.bound = false;
+    storage.endLease();
     const [save] = made[0]?.ev.listeners('creds.update') ?? [];
     await (save as (update: object) => Promise<void>)({ registered: true });
     expect(storage.data.size).toBe(0);
+  });
+
+  test('a session key that Baileys writes after the lease is lost does not replace the new owner’s', async () => {
+    const key = `auth:${id}:keys:session:551199.0`;
+    await plugin.connect(id, config());
+    await auth.keys.set({ session: { '551199.0': new Uint8Array([1]) } });
+    await until('the key was stored', () => storage.data.has(key));
+    storage.endLease();
+    storage.data.set(key, 'written by the new owner');
+    await auth.keys.set({ session: { '551199.0': new Uint8Array([2]) } });
+    await Bun.sleep(50);
+    expect(storage.data.get(key)).toBe('written by the new owner');
+
+    // A connection made under a new lease writes again.
+    await plugin.disconnect(id);
+    await plugin.connect(id, config());
+    await auth.keys.set({ session: { '551199.0': new Uint8Array([3]) } });
+    await until('the key was stored', () => storage.data.get(key) !== 'written by the new owner');
   });
 });

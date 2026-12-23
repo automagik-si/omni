@@ -35,10 +35,11 @@
  */
 
 import type { PluginStorage } from '@omni/channel-sdk';
-import { ERROR_CODES, OmniError, createLogger } from '@omni/core';
+import { createLogger } from '@omni/core';
 import type { Database } from '@omni/db';
 import { pluginStorage } from '@omni/db';
 import { type SQL, and, eq, gt, isNotNull, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { connectionLostInUse } from '../connection-ownership/ownership';
 import { lookupInstanceOwner } from '../tenancy/instance-owner-registry';
 import { openCredentialField, sealCredentialField } from '../tenancy/sealed-credentials';
 
@@ -68,8 +69,8 @@ class DatabasePluginStorage implements PluginStorage {
   constructor(
     private readonly db: Database,
     private readonly pluginId: string,
-    /** Reads the lease this process holds for an instance; absent = connections have no owner to check. */
-    private readonly fenceOf?: ConnectionFence,
+    /** The leases this process holds; absent = connections have no owner to check. */
+    private readonly leases?: ConnectionLeases,
     /** Set on a store made by {@link forConnection}: its writes apply only under this lease. */
     private readonly bound?: { instanceId: string; fence: number | null },
   ) {
@@ -77,9 +78,9 @@ class DatabasePluginStorage implements PluginStorage {
   }
 
   forConnection(instanceId: string): PluginStorage {
-    const fence = this.fenceOf?.(instanceId);
+    const fence = this.leases?.fenceOf(instanceId);
     if (fence === undefined) return this;
-    return new DatabasePluginStorage(this.db, this.pluginId, this.fenceOf, { instanceId, fence });
+    return new DatabasePluginStorage(this.db, this.pluginId, this.leases, { instanceId, fence });
   }
 
   /**
@@ -92,13 +93,9 @@ class DatabasePluginStorage implements PluginStorage {
     return sql`SELECT 1 FROM instance_connection_leases WHERE fence = ${bound.fence}::bigint FOR KEY SHARE`;
   }
 
-  private refuse(instanceId: string): never {
-    throw new OmniError({
-      code: ERROR_CODES.CONNECTION_NOT_OWNED,
-      message: 'Refused to write connection state: another process may own this connection now.',
-      context: { instanceId, pluginId: this.pluginId },
-      recoverable: true,
-    });
+  private refuse({ instanceId, fence }: { instanceId: string; fence: number | null }): never {
+    this.leases?.writeRefused(instanceId, fence);
+    throw connectionLostInUse(instanceId, 'The connection state was not saved: this process lost the connection.');
   }
 
   private getFullKey(key: string): string {
@@ -163,7 +160,7 @@ class DatabasePluginStorage implements PluginStorage {
         ON CONFLICT (plugin_id, key) DO UPDATE
         SET value = excluded.value, expires_at = excluded.expires_at, updated_at = excluded.updated_at
         RETURNING id`);
-      if (written.length === 0) this.refuse(this.bound.instanceId);
+      if (written.length === 0) this.refuse(this.bound);
       return;
     }
 
@@ -197,7 +194,7 @@ class DatabasePluginStorage implements PluginStorage {
           RETURNING id
         )
         SELECT EXISTS (SELECT 1 FROM lease) AS allowed, EXISTS (SELECT 1 FROM gone) AS deleted`);
-      if (!answer?.allowed) this.refuse(this.bound.instanceId);
+      if (!answer?.allowed) this.refuse(this.bound);
       return answer?.deleted ?? false;
     }
 
@@ -343,25 +340,30 @@ class InMemoryPluginStorage implements PluginStorage {
   }
 }
 
-/** The fence of the lease this process holds for a connection; null = holds none, undefined = needs none. */
-export type ConnectionFence = (instanceId: string) => number | null | undefined;
+/** What a store asks about, and reports on, the leases behind its connections. */
+export interface ConnectionLeases {
+  /** The fence of the lease this process holds for a connection; null = holds none, undefined = needs none. */
+  fenceOf(instanceId: string): number | null | undefined;
+  /** A write under this fence was refused. */
+  writeRefused(instanceId: string, fence: number | null): void;
+}
 
 /**
  * Storage factory - creates appropriate storage based on available resources
  */
 let globalDb: Database | null = null;
-let globalFenceOf: ConnectionFence | undefined;
+let globalLeases: ConnectionLeases | undefined;
 const storageInstances = new Map<string, PluginStorage>();
 
 /** Set before the plugins initialize: they keep the store they are given. */
-export function setStorageDatabase(db: Database, fenceOf?: ConnectionFence): void {
+export function setStorageDatabase(db: Database, leases?: ConnectionLeases): void {
   globalDb = db;
-  globalFenceOf = fenceOf;
+  globalLeases = leases;
 
   // Upgrade previously-created in-memory stores once DB becomes available.
   for (const [pluginId, storage] of storageInstances.entries()) {
     if (storage instanceof InMemoryPluginStorage) {
-      storageInstances.set(pluginId, new DatabasePluginStorage(db, pluginId, fenceOf));
+      storageInstances.set(pluginId, new DatabasePluginStorage(db, pluginId, leases));
     }
   }
 }
@@ -379,15 +381,15 @@ export function setStorageDatabase(db: Database, fenceOf?: ConnectionFence): voi
  * table stand-in. This exposes the class without widening the production API —
  * `getPluginStorage` remains the only way production code obtains a store.
  */
-export function __createPluginStorageForTest(db: Database, pluginId: string, fenceOf?: ConnectionFence): PluginStorage {
-  return new DatabasePluginStorage(db, pluginId, fenceOf);
+export function __createPluginStorageForTest(db: Database, pluginId: string, leases?: ConnectionLeases): PluginStorage {
+  return new DatabasePluginStorage(db, pluginId, leases);
 }
 
 export function getPluginStorage(pluginId: string): PluginStorage {
   let storage = storageInstances.get(pluginId);
   if (!storage) {
     if (globalDb) {
-      storage = new DatabasePluginStorage(globalDb, pluginId, globalFenceOf);
+      storage = new DatabasePluginStorage(globalDb, pluginId, globalLeases);
     } else {
       log.warn('Database not available, using in-memory storage', { pluginId });
       storage = new InMemoryPluginStorage(pluginId);
