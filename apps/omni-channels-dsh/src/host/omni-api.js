@@ -497,7 +497,7 @@ export function install(rt) {
           // The card shows the whole call, or nothing runs.
           const shown = body === undefined ? undefined : JSON.stringify(body, null, 2)
           if (shown !== undefined && shown.length > CARD_BODY_MAX) return fitted({ status: 0, error: `This call's body is too long to show the user on a card (${shown.length} characters, at most ${CARD_BODY_MAX}). Split it into smaller calls.` })
-          const channelId = body?.instanceId ?? /^\/instances\/([^/]+)/.exec(path)?.[1]
+          const channelId = body?.instanceId ?? /^\/instances\/([^/]+)/.exec(decoded(path))?.[1]
           const channel = channelId ? (await channelOf(channelId)).name : undefined
           const asked = await rt.omniPermit(exec, {
             action: act, force: 'confirm',

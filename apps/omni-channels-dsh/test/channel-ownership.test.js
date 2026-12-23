@@ -5,7 +5,7 @@ import { boot, CHAT, ELSEWHERE, GROUP, homeFor, INSTANCE, OTHER_INSTANCE, watche
 async function bench(t) {
   const omni = watchedOmni(t, { instanceIds: [INSTANCE, OTHER_INSTANCE] })
   const fetchOmni = globalThis.fetch
-  globalThis.fetch = (address, init) => String(address).includes('/openapi.json') ? Promise.resolve(new Response(JSON.stringify({ paths: { '/automations': { post: { summary: 'Create automation' } } } }), { status: 200 })) : fetchOmni(address, init)
+  globalThis.fetch = (address, init) => String(address).includes('/openapi.json') ? Promise.resolve(new Response(JSON.stringify({ paths: { '/automations': { post: { summary: 'Create automation' } }, '/instances/{id}/disconnect': { post: { summary: 'Disconnect' } } } }), { status: 200 })) : fetchOmni(address, init)
   const home = homeFor(t, omni)
   const presets = new Map()
   const run = await boot(t, home, { services: { permissionPresets: { catalog: () => ({ options: [{ value: 'read-only' }], defaultPreset: 'read-only' }), current: session => presets.get(session.id) ?? 'read-only', set: (session, preset) => presets.set(session.id, preset) } } })
@@ -110,6 +110,9 @@ test('SC1 a channel id names the same channel however it is written', async t =>
     assert.match(await b.channels.omniRawOwnership('m1', 'POST', `/instances/${encodeURIComponent(id)}/connect`, {}), /another bot/, id)
     assert.equal(await b.channels.omniRawOwnership(botId, 'POST', `/instances/${encodeURIComponent(id)}/connect`, {}), undefined, id)
     assert.match(b.channels.omniOwnershipRefusal('m1', { type: 'channel', id }, 'send'), /no authority/, id)
+    const disconnect = { method: 'POST', path: `/instances/${encodeURIComponent(id)}/disconnect` }
+    assert.match(await b.tool('omni_call', disconnect), /belongs to another bot/, id)
+    assert.match(await b.tool('omni_call', disconnect, botId), /confirmation_required/, id)
   }
   assert.equal(b.omni.sent.length, 0)
 })
