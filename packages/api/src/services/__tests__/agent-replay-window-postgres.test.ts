@@ -10,7 +10,7 @@
  * does that for you. No ambient `DATABASE_URL` is read.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
 import type { ChannelRegistry } from '@omni/channel-sdk';
 import type { EventBus } from '@omni/core';
 import { type Database, agents, chats, createDbHandle, instances, messages } from '@omni/db';
@@ -99,6 +99,17 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
     await new InstanceMonitor(db, registry, { autoReconnect: false }).runHealthCheck();
   }
 
+  /** The database, losing its connection once the instance is read and the messages are not. */
+  function failingPage(): Database {
+    let reads = 0;
+    return new Proxy(db, {
+      get(target, key) {
+        if (key === 'select' && ++reads === 2) throw new Error('connection lost');
+        return Reflect.get(target, key);
+      },
+    });
+  }
+
   const lastSeen = async () =>
     (await db.select({ at: instances.lastSeenAt }).from(instances).where(eq(instances.id, instanceId)))[0]?.at;
 
@@ -125,15 +136,7 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
   test('an outage whose replay failed stays in the window for the next connect', async () => {
     await unanswered('during-outage', ago(60));
 
-    let reads = 0;
-    const failing = new Proxy(db, {
-      get(target, key) {
-        // The first read is the instance, the second one page of messages.
-        if (key === 'select' && ++reads === 2) throw new Error('connection lost');
-        return Reflect.get(target, key);
-      },
-    });
-    await new AgentReplayService(failing, bus).onInstanceConnect(instanceId);
+    await new AgentReplayService(failingPage(), bus).onInstanceConnect(instanceId);
     expect(replayed).toEqual([]);
     await healthCheck('connected', ago(11));
     await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
@@ -147,6 +150,48 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
       .where(eq(instances.id, instanceId));
     await healthCheck('connected', ago(60));
     expect((await lastSeen())?.getTime()).toBeGreaterThan(ago(11).getTime());
+  });
+
+  test('an older replay that ends late does not hide that the latest one failed', async () => {
+    const start = Date.now();
+    const at = (ms: number) => new Date(start + ms);
+    let resume = () => {};
+    let paused = () => {};
+    const isPaused = new Promise<void>((resolve) => {
+      paused = resolve;
+    });
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const slowBus = {
+      publish: async () => {
+        paused();
+        await resumed;
+        return { id: crypto.randomUUID() };
+      },
+    } as unknown as EventBus;
+    try {
+      setSystemTime(at(0));
+      await unanswered('older', ago(60));
+      const older = new AgentReplayService(db, slowBus).onInstanceConnect(instanceId);
+      await isPaused;
+
+      setSystemTime(at(1000));
+      await new AgentReplayService(db, bus).updateLastSeenAt(instanceId); // the disconnect
+      await unanswered('during-outage', at(2000));
+      setSystemTime(at(3000));
+      await new AgentReplayService(failingPage(), bus).onInstanceConnect(instanceId);
+      resume();
+      await older;
+      expect((await lastSeen())?.getTime()).toBe(at(1000).getTime());
+
+      setSystemTime(at(3000 + 11 * MINUTE));
+      await healthCheck('connected', at(3000));
+      await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
+      expect(replayed).toEqual(['during-outage']);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test('the write runs as the tenant on the row, not the one the owner registry may have dropped', async () => {

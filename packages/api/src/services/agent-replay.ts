@@ -65,10 +65,10 @@ export function loadReplayMaxAgeMs(env: Record<string, string | undefined> = pro
 }
 
 /**
- * Instances whose replay after the latest connect has not succeeded in this
- * process. Their `last_seen_at` still marks where the next one must start.
+ * The latest reconnect replay of each instance in this process, until it
+ * succeeds. Till then `last_seen_at` marks where the next one must start.
  */
-const awaitingReplay = new Set<string>();
+const awaitingReplay = new Map<string, symbol>();
 
 export function isAwaitingReplay(instanceId: string): boolean {
   return awaitingReplay.has(instanceId);
@@ -85,11 +85,10 @@ export interface ReplayOptions {
   since?: Date;
   maxAgeMs?: number;
   /**
-   * The id of the `instance.connected` event. Every API process hears that
-   * event and replays on its own; the same id makes the event bus keep one
-   * copy (#1789). Not `since`: another process may move it between two reads.
+   * Every API process replays on its own after a connect. With this, the event
+   * bus keeps one copy of a message they publish at about the same time (#1789).
    */
-  dedupeId?: string;
+  dropCopies?: boolean;
 }
 
 export interface ReplayResult {
@@ -129,10 +128,16 @@ export class AgentReplayService {
    *   `trustedEnvelopeTenant` — never from a payload claim. A request caller
    *   omits it and keeps the edge transaction; a legacy envelope passes
    *   `undefined` and every block below stays ambient.
-   * @param connectEventId - the event's id, see {@link ReplayOptions.dedupeId}.
    */
-  async onInstanceConnect(instanceId: string, trustedTenantId?: string | null, connectEventId?: string): Promise<void> {
-    awaitingReplay.add(instanceId);
+  async onInstanceConnect(instanceId: string, trustedTenantId?: string | null): Promise<void> {
+    const replay = Symbol(instanceId);
+    awaitingReplay.set(instanceId, replay);
+    // A replay that ends after a newer connect began leaves the window to that one.
+    const succeeded = async (until?: Date) => {
+      if (awaitingReplay.get(instanceId) !== replay) return;
+      await this.updateLastSeenAt(instanceId, until, trustedTenantId);
+      if (awaitingReplay.get(instanceId) === replay) awaitingReplay.delete(instanceId);
+    };
 
     // Discrete DB block: the instance read. Its own short worker scope, closed
     // before anything else happens.
@@ -157,13 +162,13 @@ export class AgentReplayService {
 
     if (!instance.agentId) {
       log.debug('Instance has no agent, skipping replay', { instanceId });
-      await this.updateLastSeenAt(instanceId, undefined, trustedTenantId);
+      await succeeded();
       return;
     }
 
     if (!instance.replayEnabled) {
       log.debug('Replay disabled for instance', { instanceId });
-      await this.updateLastSeenAt(instanceId, undefined, trustedTenantId);
+      await succeeded();
       return;
     }
 
@@ -171,7 +176,7 @@ export class AgentReplayService {
 
     if (!since) {
       log.debug('No lastSeenAt recorded, skipping replay (first connect)', { instanceId });
-      await this.updateLastSeenAt(instanceId, undefined, trustedTenantId);
+      await succeeded();
       return;
     }
 
@@ -183,7 +188,7 @@ export class AgentReplayService {
 
     try {
       const result = await this.replayMissedMessages(
-        { instanceId, since, maxAgeMs: this.reconnectMaxAgeMs, dedupeId: connectEventId },
+        { instanceId, since, maxAgeMs: this.reconnectMaxAgeMs, dropCopies: true },
         trustedTenantId,
       );
       log.info('Replay complete', {
@@ -192,7 +197,7 @@ export class AgentReplayService {
         skipped: result.skipped,
         since: result.since.toISOString(),
       });
-      await this.updateLastSeenAt(instanceId, result.until, trustedTenantId);
+      await succeeded(result.until);
     } catch (error) {
       log.error('Replay failed', { instanceId, error: String(error) });
     }
@@ -303,7 +308,7 @@ export class AgentReplayService {
         });
       }
 
-      const counts = await this.redispatchRows(instanceId, rows, options.dedupeId);
+      const counts = await this.redispatchRows(instanceId, rows, options.dropCopies);
       totalReplayed += counts.replayed;
       totalSkipped += counts.skipped;
 
@@ -331,19 +336,18 @@ export class AgentReplayService {
         .set({ lastSeenAt: timestamp ?? new Date() })
         .where(eq(instances.id, instanceId)),
     );
-    awaitingReplay.delete(instanceId);
   }
 
   private async redispatchRows(
     instanceId: string,
     rows: { id: string; [k: string]: unknown }[],
-    dedupeId?: string,
+    dropCopies?: boolean,
   ): Promise<{ replayed: number; skipped: number }> {
     let replayed = 0;
     let skipped = 0;
     for (const row of rows) {
       try {
-        await this.redispatchMessage(instanceId, row as Parameters<typeof this.redispatchMessage>[1], dedupeId);
+        await this.redispatchMessage(instanceId, row as Parameters<typeof this.redispatchMessage>[1], dropCopies);
         replayed++;
       } catch (error) {
         log.warn('Failed to redispatch message during replay', {
@@ -378,7 +382,7 @@ export class AgentReplayService {
       chatExternalId: string;
       chatInstanceId: string | null;
     },
-    dedupeId?: string,
+    dropCopies?: boolean,
   ): Promise<void> {
     // Map stored message type to ContentType
     const contentType = mapMessageTypeToContentType(row.messageType);
@@ -408,7 +412,7 @@ export class AgentReplayService {
         // The replay service ensures we only re-dispatch messages that were missed,
         // not historical messages the agent already handled.
         ingestMode: 'realtime',
-        ...(dedupeId ? { publishDedupeId: `agent-replay:${dedupeId}:${row.id}` } : {}),
+        ...(dropCopies ? { publishDedupeId: `agent-replay:${row.id}` } : {}),
       },
     );
   }
