@@ -12,13 +12,18 @@ const log = createLogger('telegram:client');
 /** Active bot instances keyed by instance ID */
 const bots = new Map<string, TelegramBotLike>();
 
+/** How long stopping waits for the last `getUpdates`, which confirms the updates already handled. */
+const STOP_TIMEOUT_MS = 5_000;
+
 /**
  * Create a new grammy Bot instance
+ *
+ * @param beforeCall - Called before every Bot API call, polling included; throws to keep it from leaving
  */
-export async function createBot(instanceId: string, token: string): Promise<TelegramBotLike> {
+export async function createBot(instanceId: string, token: string, beforeCall?: () => void): Promise<TelegramBotLike> {
   if (bots.has(instanceId)) {
     log.warn('Bot already exists for instance, destroying old one', { instanceId });
-    destroyBot(instanceId);
+    await destroyBot(instanceId);
   }
 
   // Lazy-load grammy to keep modules importable in tests without loading grammy.
@@ -63,6 +68,13 @@ export async function createBot(instanceId: string, token: string): Promise<Tele
       signal?.removeEventListener('abort', abort);
     }
   });
+  if (beforeCall) {
+    // The last one installed runs first.
+    bot.api.config.use((prev, method, payload, signal) => {
+      beforeCall();
+      return prev(method, payload, signal);
+    });
+  }
   const wrapped = bot as unknown as TelegramBotLike;
   bots.set(instanceId, wrapped);
 
@@ -78,14 +90,29 @@ export function getBot(instanceId: string): TelegramBotLike | undefined {
 }
 
 /**
- * Destroy a bot instance and clean up
+ * Destroy a bot instance and clean up. Resolves once it stopped polling: Telegram answers a second
+ * poller with 409, so nobody else may start before that.
  */
-export function destroyBot(instanceId: string): void {
+export async function destroyBot(instanceId: string): Promise<void> {
   const bot = bots.get(instanceId);
-  if (bot) {
-    bot.stop();
-    bots.delete(instanceId);
-    log.info('Destroyed grammy Bot', { instanceId });
+  if (!bot) return;
+  bots.delete(instanceId);
+  const stopped = bot.stop();
+  if (stopped instanceof Promise) await settled(stopped, instanceId);
+  log.info('Destroyed grammy Bot', { instanceId });
+}
+
+async function settled(stopped: Promise<unknown>, instanceId: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, STOP_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([stopped, late]);
+  } catch (error) {
+    log.warn('Bot stopped without confirming its last updates', { instanceId, error: String(error) });
+  } finally {
+    clearTimeout(timer);
   }
 }
 

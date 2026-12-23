@@ -4,7 +4,21 @@
  * Creates a Discord client with all necessary intents for full capability.
  */
 
-import { Client, GatewayIntentBits, Partials } from 'discord.js';
+import { Client, DefaultRestOptions, GatewayIntentBits, Partials, REST, type RESTOptions } from 'discord.js';
+
+/** discord.js runs this for every attempt and does not retry what it throws, unless it is a network error. */
+function guardRequests(beforeRequest: () => void): RESTOptions['makeRequest'] {
+  return async (url, init) => {
+    beforeRequest();
+    return DefaultRestOptions.makeRequest(url, init);
+  };
+}
+
+/** A REST client for application commands that leaves through the same guard as `client`. */
+export function commandRest(client: Client, token: string): REST {
+  const { makeRequest } = client.rest?.options ?? DefaultRestOptions;
+  return new REST({ version: '10', makeRequest }).setToken(token);
+}
 
 /**
  * Create a new Discord.js client with all required intents
@@ -18,10 +32,12 @@ import { Client, GatewayIntentBits, Partials } from 'discord.js';
  * - Voice states (join/leave/mute)
  * - Polls
  *
+ * @param beforeRequest - Called before every REST request; throws to keep it from leaving
  * @returns Configured Discord.js Client
  */
-export function createClient(): Client {
+export function createClient(beforeRequest?: () => void): Client {
   return new Client({
+    ...(beforeRequest ? { rest: { makeRequest: guardRequests(beforeRequest) } } : {}),
     intents: [
       // Core - required for basic bot functionality
       GatewayIntentBits.Guilds,
