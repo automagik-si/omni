@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { boot, CHAT, ELSEWHERE, GROUP, homeFor, INSTANCE, OTHER_INSTANCE, watchedOmni, flush, saved } from './thread-fixture.js'
+import { boot, CHAT, ELSEWHERE, GROUP, homeFor, INSTANCE, OTHER_INSTANCE, until, watchedOmni, flush, saved } from './thread-fixture.js'
 
 async function bench(t) {
   const omni = watchedOmni(t, { instanceIds: [INSTANCE, OTHER_INSTANCE] })
   const fetchOmni = globalThis.fetch
-  globalThis.fetch = (address, init) => String(address).includes('/openapi.json') ? Promise.resolve(new Response(JSON.stringify({ paths: { '/automations': { post: { summary: 'Create automation' } } } }), { status: 200 })) : fetchOmni(address, init)
+  globalThis.fetch = (address, init) => String(address).includes('/openapi.json') ? Promise.resolve(new Response(JSON.stringify({ paths: { '/automations': { post: { summary: 'Create automation' } }, '/instances/{id}/disconnect': { post: { summary: 'Disconnect' } } } }), { status: 200 })) : fetchOmni(address, init)
   const home = homeFor(t, omni)
   const presets = new Map()
   const run = await boot(t, home, { services: { permissionPresets: { catalog: () => ({ options: [{ value: 'read-only' }], defaultPreset: 'read-only' }), current: session => presets.get(session.id) ?? 'read-only', set: (session, preset) => presets.set(session.id, preset) } } })
@@ -96,6 +96,87 @@ test('SC1 raw-call quiet writes, encoded paths, global changes and pending appro
   assert.match(await b.channels.omniRawOwnership('m1', 'POST', `/instances/%2e%2e/instances/${OTHER_INSTANCE}/connect`, {}), /another bot/)
   assert.match(await b.channels.omniRawOwnership(botId, 'POST', `/instances/${INSTANCE}/connect`, {}), /another bot/)
   assert.equal(b.omni.sent.length, 0)
+})
+
+test('SC1 a channel id names the same channel however it is written', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  const spellings = [OTHER_INSTANCE.toUpperCase(), OTHER_INSTANCE.replaceAll('-', ''), `{${OTHER_INSTANCE}}`]
+  for (const id of [OTHER_INSTANCE, ...spellings]) {
+    assert.equal(b.channels.channelOwner(id), botId, id)
+    assert.equal(b.channels.canChannel('m1', id, 'write'), false, id)
+    assert.equal(b.channels.canChannel(botId, id, 'write'), true, id)
+    assert.match(await b.tool('omni_call', { method: 'POST', path: '/messages/send', body: JSON.stringify({ instanceId: id, to: 'x@g.us', text: 'wrong' }) }), /belongs to another bot/, id)
+    assert.match(await b.channels.omniRawOwnership('m1', 'POST', `/instances/${encodeURIComponent(id)}/connect`, {}), /another bot/, id)
+    assert.equal(await b.channels.omniRawOwnership(botId, 'POST', `/instances/${encodeURIComponent(id)}/connect`, {}), undefined, id)
+    assert.match(b.channels.omniOwnershipRefusal('m1', { type: 'channel', id }, 'send'), /no authority/, id)
+    const disconnect = { method: 'POST', path: `/instances/${encodeURIComponent(id)}/disconnect` }
+    assert.match(await b.tool('omni_call', disconnect), /belongs to another bot/, id)
+    assert.match(await b.tool('omni_call', disconnect, botId), /confirmation_required/, id)
+  }
+  assert.equal(b.omni.sent.length, 0)
+})
+
+test('#1966 a confirmed channel bot takes another folder and a fresh conversation, as any bot of the team', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  assert.equal(b.team.botOf(botId).sessionPinned, undefined)
+  assert.equal(saved(b.home).bots[botId].sessionPinned, undefined)
+  await b.team.updateBot(botId, { workDir: import.meta.dirname })
+  assert.equal(b.team.botOf(botId).workDir, import.meta.dirname)
+  // A change between model families asks for this, and the pin refused it. The move itself is the team's.
+  assert.deepEqual(await b.team.startFresh(botId), { id: botId })
+})
+
+test('#1966 a channel bot confirmed before is let go at the next start; a bot its own host pinned is not', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  const { botId: main } = await b.call('confirm_answer_bot', await b.propose('Omni', [INSTANCE]))
+  assert.equal(main, 'm1')
+  for (const id of [botId, 'm1']) b.team.state.bots[id].sessionPinned = true
+  for (const proposal of Object.values(b.team.state.omniBotProposals)) delete proposal.released
+  await b.team.save()
+  await b.stop()
+  const again = await boot(t, b.home)
+  await until(() => saved(b.home).bots[botId].sessionPinned === undefined)
+  assert.equal(again.team.botOf(botId).sessionPinned, undefined)
+  assert.equal(again.team.botOf('m1').sessionPinned, true)
+})
+
+test('#1966 a disk that fills right after the bot is saved leaves the bot and its channel, let go at the next start', async t => {
+  const b = await bench(t)
+  const proposal = await b.propose()
+  const save = b.team.save
+  let created = false
+  const create = b.channels.createBot
+  b.channels.createBot = async (...args) => {
+    const bot = await create(...args)
+    created = true
+    return bot
+  }
+  b.channels.save = async () => { if (created) throw new Error('disk full'); return save() }
+  const { botId } = await b.call('confirm_answer_bot', proposal)
+  assert.equal(b.channels.channelOwner(OTHER_INSTANCE), botId)
+  assert.equal(saved(b.home).bots[botId].sessionPinned, true)
+  await b.stop()
+  const again = await boot(t, b.home)
+  await until(() => saved(b.home).bots[botId].sessionPinned === undefined)
+  assert.equal(again.channels.channelOwner(OTHER_INSTANCE), botId)
+})
+
+test('#1966 a bot its host keeps in place later stays so when another is confirmed, and after a restart', async t => {
+  const b = await bench(t)
+  const { botId } = await b.call('confirm_answer_bot', await b.propose())
+  await b.team.keepAdoptedSession(botId)
+  assert.equal(b.team.botOf(botId).sessionPinned, true)
+  const { botId: other } = await b.call('confirm_answer_bot', await b.propose('Other', [INSTANCE]))
+  assert.equal(b.team.botOf(other).sessionPinned, undefined)
+  assert.equal(b.team.botOf(botId).sessionPinned, true)
+  await b.stop()
+  const again = await boot(t, b.home)
+  await flush()
+  assert.equal(await again.channels.pauseStrandedThreads(), false)
+  assert.equal(again.team.botOf(botId).sessionPinned, true)
 })
 
 test('SC2 transfers reject split multi-channel threads and support handing a channel to an existing dedicated bot', async t => {

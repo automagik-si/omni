@@ -101,6 +101,13 @@ export function sentenceOf(sub, nameOfWorker) {
   return `when ${trigger}${own} in ${where} → ${nameOfWorker(sub.worker, sub)}${then.length ? ` (${then.join(', ')})` : ''}${sub.on ? '' : ' [paused]'}`
 }
 
+// A channel id the way Omni stores it. Omni's database reads a UUID in capitals, without its
+// hyphens or in braces as the same channel, so ids are compared in this one spelling.
+const channelKey = (id) => {
+  const hex = String(id).toLowerCase().replace(/[{}-]/g, '')
+  return /^[0-9a-f]{32}$/.test(hex) ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5') : id
+}
+
 export function install(rt) {
   const { ctx, state } = rt
   const subs = () => (state.subscriptions ??= {})
@@ -120,11 +127,11 @@ export function install(rt) {
   const transferring = new Set()
   let ownershipSettled = Promise.resolve()
   let settleOwnership
-  rt.waitChannelOwnership = async channelId => { if (transferring.has(channelId)) await ownershipSettled }
-  rt.channelOwner = channelId => state.omniOwnership?.channels?.[channelId] ?? eventsBotId()
+  rt.waitChannelOwnership = async channelId => { if (transferring.has(channelKey(channelId))) await ownershipSettled }
+  rt.channelOwner = channelId => state.omniOwnership?.channels?.[channelKey(channelId)] ?? eventsBotId()
   rt.canChannel = (botId, channelId, action) => {
     if (!botId || !channelId || !rt.botOf(botId)) return false
-    if (transferring.has(channelId)) return false
+    if (transferring.has(channelKey(channelId))) return false
     if (!state.omniOwnership && operatesOmni(rt, botId)) return true
     const owner = rt.channelOwner(channelId)
     if (action === 'read') return botId === owner || botId === eventsBotId()
@@ -227,6 +234,12 @@ export function install(rt) {
       const bot = proposal.targetBotId ? rt.botOf(proposal.targetBotId) : await rt.createBot({ name: proposal.name, kind: 'omni', role: 'Channels', instructions: '', existingSessionId: sessionId })
       if (!bot) throw refused('The selected bot no longer exists.')
       if (proposal.targetBotId) await rt.save()
+      else {
+        // The bot and its channels are saved by now: a failure here undoes nothing, and the
+        // next start lets the bot go.
+        releaseBot(proposal)
+        await rt.save().catch(error => rt.warn('omni-channels: letting the channel bot %s go was not saved: %s', bot.id, error?.message ?? error))
+      }
       rt.indexSessions()
       ctx.emit('omni/channel-ownership', { botId: bot.id, channelIds: [...proposal.channelIds], previousOwners: proposal.owners })
       rt.syncOmniEvents?.()
@@ -242,6 +255,7 @@ export function install(rt) {
       for (const [run, value] of previousRuns) { for (const key of Object.keys(run)) delete run[key]; Object.assign(run, value) }
       proposal.status = 'pending'
       delete proposal.botId
+      delete proposal.released
       if (!proposal.targetBotId) delete state.bots[sessionId]
       rt.indexSessions()
       await rt.save().catch(() => {})
@@ -448,6 +462,20 @@ export function install(rt) {
     rt.syncOmniEvents?.()
     return paused
   }
+  // The team pins a bot made on an existing Session to it, for a host that runs that Session
+  // itself. confirm makes a plain Session only to save the channel move before the bot is
+  // published, so its bot is let go: it changes model, folder and conversation as any bot of
+  // the team (#1966). Once per proposal (`released`), so a pin set later stays.
+  function releaseBot(proposal) {
+    proposal.released = true
+    delete state.bots[proposal.botId]?.sessionPinned
+  }
+  // At start: the bots confirmed before that, or whose release was not saved. True when any was.
+  function releaseChannelBots() {
+    const held = Object.values(proposals()).filter(proposal => proposal.status === 'confirmed' && proposal.targetBotId === undefined && proposal.released !== true)
+    held.forEach(releaseBot)
+    return held.length > 0
+  }
   // Saved automations whose worker was retired, or named one chat's thread, run each event in
   // the thread of its chat now (WORKER_MOVED): moved in memory at once, each with its one line
   // for the board (kept until it is saved again), its one ongoing Session's id dropped (the
@@ -528,7 +556,8 @@ export function install(rt) {
   rt.pauseStrandedThreads = async () => {
     if (rt.readOnly?.() !== undefined) return false
     const retired = await retireRows()
-    const moved = moveRetiredWorkers() || retired
+    const released = releaseChannelBots()
+    const moved = moveRetiredWorkers() || retired || released
     const paused = await rt.pauseAutomations(sub => workerProblem(sub.worker) !== null, sub => workerProblem(sub.worker))
     if (moved && paused.length === 0) {
       await rt.save()

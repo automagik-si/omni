@@ -246,6 +246,13 @@ export interface EventMetadata {
    * hop by the same id its children's `causation_id` points at.
    */
   publishEventId?: string;
+  /**
+   * Publish-time DIRECTIVE, not envelope data: two publishes with the same value
+   * inside the stream's duplicate window (two minutes by default) are stored
+   * once. For work that several processes may start for the same reason, such as
+   * the reconnect replay (#1789).
+   */
+  publishDedupeId?: string;
   instanceId?: string;
   channelType?: ChannelType;
   personId?: string;

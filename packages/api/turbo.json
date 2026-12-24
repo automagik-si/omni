@@ -3,7 +3,11 @@
   "extends": ["//"],
   "tasks": {
     "test": {
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/channel-*/src/**"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/channel-*/src/**",
+        "$TURBO_ROOT$/packages/channel-*/vendor/**"
+      ]
     }
   }
 }
