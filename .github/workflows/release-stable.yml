@@ -20,7 +20,7 @@ jobs:
   publish:
     name: Verify candidate and publish stable software
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     environment: release
     permissions:
       contents: read
@@ -255,7 +255,9 @@ jobs:
               exit 1
             }
             require_single_run "${release_run_id}" release.yml
-            gh run watch "${release_run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status
+            # GitHub drops a macOS build after about 50 minutes without a free
+            # runner. Three tries and the npm job fit in this job's 240 minutes.
+            scripts/release/wait-for-run.sh "${release_run_id}" --retry-unstarted 2
           fi
 
           scripts/release/verify-remote-tag.sh \
@@ -377,7 +379,7 @@ jobs:
               exit 1
             }
             require_single_run "${npm_run_id}" version.yml
-            if gh run watch "${npm_run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status; then
+            if scripts/release/wait-for-run.sh "${npm_run_id}"; then
               exit 0
             fi
             gh run view "${npm_run_id}" --repo "${GITHUB_REPOSITORY}" --log-failed \

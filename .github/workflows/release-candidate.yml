@@ -61,7 +61,7 @@ jobs:
     name: Publish candidate software
     needs: cut
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: read
       actions: write
@@ -113,7 +113,9 @@ jobs:
             }
           fi
           echo "Software release run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${run_id}" >> "${GITHUB_STEP_SUMMARY}"
-          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status
+          # Once a minute: the default of 3 seconds uses up the token's API limit
+          # when a build waits long for a runner (#2002).
+          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status --interval 60
 
       # The software pin follows a stable release, regardless of npm's outcome.
       # It verifies tag/release without an image. Cancelled runs pin nothing;
