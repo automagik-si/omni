@@ -94,6 +94,7 @@ scenario "an older attempt shows again" 0 2 "${gone};${gone};2 completed failure
 RERUN="HTTP 502;ok" scenario "refused once" 0 2 "$(times 3 "${gone}")2 completed success" --retry-unstarted 1
 RERUN="HTTP 502" scenario "taken, answer lost" 0 1 "${gone};${gone};2 queued;2 completed success" --retry-unstarted 1
 RERUN="ok;HTTP 502" scenario "refused, then an older attempt shows" 0 2 "${gone};${gone};2 completed failure;2 completed failure;${gone};3 completed success" --retry-unstarted 2
+JOBS_2="${broken}" RERUN="HTTP 502" scenario "answer lost, new attempt seen, then the old one again" 1 1 "${gone};${gone};2 in_progress;${gone};2 completed failure" --retry-unstarted 2
 RERUN="HTTP 403" scenario "always refused" 1 75 "${gone}" --retry-unstarted 1
 RERUN="HTTP 502" scenario "the last request was taken" 0 75 "$(times 76 "${gone}")2 completed success" --retry-unstarted 1
 RERUN="$(times 74 "HTTP 502")ok;HTTP 502;ok" scenario "refusals of one attempt do not count for the next" 0 77 \

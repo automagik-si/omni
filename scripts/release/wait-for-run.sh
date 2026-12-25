@@ -55,12 +55,19 @@ unstarted='[.jobs[] | select(.conclusion != "success" and .conclusion != "skippe
     then "yes" else "no" end'
 
 last=""
+newest=0    # the newest attempt GitHub has shown
 repeating=0 # the ended attempt a repeat was decided for
 accepted=no
 tries=0
 while true; do
   state=$(look)
   read -r attempt status conclusion <<<"${state}"
+  # GitHub can show an older attempt again. It says nothing about the newest one.
+  if ((attempt < newest)); then
+    sleep "${wait_seconds}"
+    continue
+  fi
+  newest="${attempt}"
   if [[ "${state}" != "${last}" ]]; then
     echo "run ${run_id}, attempt ${attempt}: ${status} ${conclusion}"
     last="${state}"
@@ -93,8 +100,7 @@ while true; do
       exit 1
     fi
     tries=$((tries + 1))
-    if [[ "${accepted}" == "no" ]] && ((attempt == repeating)) &&
-      gh run rerun "${run_id}" --repo "${GITHUB_REPOSITORY}" --failed; then
+    if [[ "${accepted}" == "no" ]] && gh run rerun "${run_id}" --repo "${GITHUB_REPOSITORY}" --failed; then
       accepted=yes
     fi
   fi
