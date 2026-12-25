@@ -61,7 +61,7 @@ jobs:
     name: Publish candidate software
     needs: cut
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     permissions:
       contents: read
       actions: write

@@ -20,7 +20,7 @@ jobs:
   publish:
     name: Verify candidate and publish stable software
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     environment: release
     permissions:
       contents: read
@@ -256,7 +256,7 @@ jobs:
             }
             require_single_run "${release_run_id}" release.yml
             # GitHub drops a macOS build after about 50 minutes without a free
-            # runner. Three tries fit in this job's 180 minutes.
+            # runner. Three tries and the npm job fit in this job's 240 minutes.
             scripts/release/wait-for-run.sh "${release_run_id}" --retry-unstarted 2
           fi
 

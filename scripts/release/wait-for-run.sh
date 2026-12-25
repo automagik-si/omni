@@ -11,8 +11,7 @@
 # failed, or a run somebody cancelled, is never repeated.
 #
 # Usage: wait-for-run.sh <run-id> [--retry-unstarted N]
-# Env: GITHUB_REPOSITORY, GH_TOKEN (actions: read, or write to repeat),
-#      WAIT_SECONDS between questions (60), MAX_FAILED_CALLS in a row (75).
+# Env: GITHUB_REPOSITORY, GH_TOKEN (actions: read, or write to repeat).
 set -euo pipefail
 
 run_id="${1:-}"
@@ -28,26 +27,27 @@ fi
   exit 2
 }
 : "${GITHUB_REPOSITORY:?}"
-wait_seconds="${WAIT_SECONDS:-60}"
+wait_seconds=60
 # The API limit resets within the hour, so 75 one-minute tries outlast it.
-max_failed_calls="${MAX_FAILED_CALLS:-75}"
+max_tries=75
 api="repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
 
-failed_calls=0
 # Runs a command until it succeeds; its output is the result.
 ask() {
-  local out
+  local out tries=0
   while ! out=$("$@"); do
-    failed_calls=$((failed_calls + 1))
-    if ((failed_calls >= max_failed_calls)); then
-      echo "::error::GitHub did not answer ${failed_calls} times in a row" >&2
+    tries=$((tries + 1))
+    if ((tries >= max_tries)); then
+      echo "::error::GitHub did not answer ${tries} times in a row" >&2
       return 1
     fi
-    echo "GitHub did not answer (${failed_calls}/${max_failed_calls}); asking again in ${wait_seconds}s" >&2
+    echo "GitHub did not answer (${tries}/${max_tries}); asking again in ${wait_seconds}s" >&2
     sleep "${wait_seconds}"
   done
   printf '%s' "${out}"
 }
+
+look() { ask gh api "${api}" --jq '"\(.run_attempt) \(.status) \(.conclusion)"'; }
 
 # "yes" when every job that did not succeed was skipped or never got a runner.
 unstarted='[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
@@ -55,10 +55,11 @@ unstarted='[.jobs[] | select(.conclusion != "success" and .conclusion != "skippe
     then "yes" else "no" end'
 
 last=""
-ended_attempt=0
-repeats_refused=0
+repeating=0 # the ended attempt a repeat was decided for
+accepted=no
+tries=0
 while true; do
-  state=$(ask gh api "${api}" --jq '"\(.run_attempt) \(.status) \(.conclusion)"')
+  state=$(look)
   read -r attempt status conclusion <<<"${state}"
   if [[ "${state}" != "${last}" ]]; then
     echo "run ${run_id}, attempt ${attempt}: ${status} ${conclusion}"
@@ -66,8 +67,7 @@ while true; do
   fi
   if [[ "${status}" == "completed" ]]; then
     [[ "${conclusion}" != "success" ]] || exit 0
-    if ((attempt > ended_attempt)); then
-      ended_attempt="${attempt}"
+    if ((attempt > repeating)); then
       never_started=no
       if [[ "${conclusion}" == "failure" ]] && ((retries > 0)); then
         never_started=$(ask gh api "${api}/attempts/${attempt}/jobs?per_page=100" --jq "${unstarted}")
@@ -76,18 +76,26 @@ while true; do
         echo "::error::run ${run_id} ended as ${conclusion}: ${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
         exit 1
       fi
+      repeating="${attempt}"
+      accepted=no
+      tries=0
       retries=$((retries - 1))
       echo "::warning::GitHub had no free runner for run ${run_id}; repeating the jobs that never started (${retries} more after this)"
+      # Look again before the request: it names only the run, and the jobs of
+      # this attempt can have taken long to read.
+      continue
     fi
-    # Still the attempt that ended: ask for the repeat. When GitHub took an
-    # earlier request but its answer was lost, this one is refused and the next
-    # look shows the new attempt, so a refusal alone decides nothing.
-    if ! gh run rerun "${run_id}" --repo "${GITHUB_REPOSITORY}" --failed; then
-      repeats_refused=$((repeats_refused + 1))
-      ((repeats_refused < max_failed_calls)) || {
-        echo "::error::GitHub did not repeat run ${run_id}"
-        exit 1
-      }
+    # The new attempt does not show yet. Once GitHub accepted the repeat, only
+    # wait for it. A refusal can also be a repeat whose answer was lost, so the
+    # next look comes before the next request, and before giving up.
+    if ((tries >= max_tries)); then
+      echo "::error::GitHub did not repeat run ${run_id}"
+      exit 1
+    fi
+    tries=$((tries + 1))
+    if [[ "${accepted}" == "no" ]] && ((attempt == repeating)) &&
+      gh run rerun "${run_id}" --repo "${GITHUB_REPOSITORY}" --failed; then
+      accepted=yes
     fi
   fi
   sleep "${wait_seconds}"

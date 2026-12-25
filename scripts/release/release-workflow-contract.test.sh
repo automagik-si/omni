@@ -258,8 +258,10 @@ require(software, r"gh run list[\s\S]{0,200}--event workflow_dispatch", "publish
 require(software, r"gh workflow run pin-candidate\.yml", "software publication does not hand off its software pin")
 # #2002: gh run watch asks every 3 seconds, which used up the API limit of the
 # token while a macOS build waited for a runner, and the release stopped.
-require(software, r'scripts/release/wait-for-run\.sh "\$\{release_run_id\}" --retry-unstarted 2\n', "software publication does not repeat a build that never got a runner")
-require(software, r'if scripts/release/wait-for-run\.sh "\$\{npm_run_id\}"; then', "software publication does not wait for stable npm with few API calls")
+# Whole lines, so that a comment, a negation or an ignored exit code does not pass.
+require(software, r'^ +scripts/release/wait-for-run\.sh "\$\{release_run_id\}" --retry-unstarted 2\n +fi$', "software publication does not repeat a build that never got a runner")
+require(software, r'^ +if scripts/release/wait-for-run\.sh "\$\{npm_run_id\}"; then\n +exit 0$', "software publication does not wait for stable npm with few API calls")
+require(software, r"^    timeout-minutes: 240$", "software publication cannot outlast three waits for a runner and the npm job")
 forbid(uncommented(software), r"gh run watch", "software publication polls the API every few seconds")
 if not (0 <= software.find("- name: Write candidate receipt") < software.find("- name: Dispatch the candidate pin") < software.find("- name: Install dependencies for stable npm verification")):
     errors.append("software pin must follow the stable release receipt before any npm work")
@@ -758,7 +760,8 @@ else:
     mint_job = "\n".join(rc_jobs.get("mint", []))
     require(mint_job, r"^    needs: cut\n", "candidate pipeline mint does not follow the cut")
     require(mint_job, r'gh workflow run release-stable\.yml --repo "\$\{GITHUB_REPOSITORY\}" \\\n\s+--ref "refs/tags/\$\{tag\}" --field version="\$\{VERSION\}"', "candidate chain does not dispatch software at the exact tag")
-    require(mint_job, r"gh run watch \"\$\{run_id\}\" --repo \"\$\{GITHUB_REPOSITORY\}\" --exit-status --interval 60\n", "candidate pipeline does not wait for the mint to succeed, asking once a minute")
+    require(mint_job, r"^    timeout-minutes: 300$", "candidate pipeline gives up before the software publication does")
+    require(mint_job, r"^ +gh run watch \"\$\{run_id\}\" --repo \"\$\{GITHUB_REPOSITORY\}\" --exit-status --interval 60$", "candidate pipeline does not wait for the mint to succeed, asking once a minute")
     pin_job = "\n".join(rc_jobs.get("pin", []))
     require(pin_job, r"^    needs: mint\n", "candidate pipeline pin does not follow the mint")
     # #1635: the pin runs once the stable release exists at the tag, even when
