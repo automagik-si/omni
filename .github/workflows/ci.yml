@@ -131,6 +131,7 @@ jobs:
           scripts/release/verify-release-source.test.sh
           scripts/release/verify-release-assets.test.sh
           scripts/release/verify-orchestrator-run.test.sh
+          scripts/release/wait-for-run.test.sh
           scripts/release/verify-npm-stable-state.test.sh
           scripts/release/verify-npm-artifact.test.sh
           scripts/release/reconcile-npm-stable.test.sh
