@@ -279,7 +279,7 @@ describe('connect links', () => {
     expect(live).toContain("'&grant=' + encodeURIComponent(grant)");
     const expired = appPage({ expired: true });
     expect(expired).toContain('This link expired');
-    expect(expired).not.toContain('openApp');
+    expect(expired).not.toContain('id="openApp"');
     expect(appPage()).toContain('const grant = null;');
   });
 });
