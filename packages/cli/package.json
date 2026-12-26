@@ -54,7 +54,7 @@
     "postinstall": "node scripts/postinstall-pin-version.cjs",
     "test:integration": "RUN_INTEGRATION_TESTS=1 bun test",
     "clean": "rm -rf dist db",
-    "build:server": "bun build src/bundled-server-entry.ts --outdir dist/server --entry-naming 'index.[ext]' --asset-naming '[name].[ext]' --target bun --external @anthropic-ai/claude-agent-sdk --external @snazzah/davey --external libsodium-wrappers --external opusscript --external pdf-parse --external mammoth --external exceljs --external sharp",
+    "build:server": "bun build src/bundled-server-entry.ts --outdir dist/server --entry-naming 'index.[ext]' --asset-naming '[name].[ext]' --target bun --external @anthropic-ai/claude-agent-sdk --external @snazzah/davey --external libsodium-wrappers --external opusscript --external pdf-parse --external mammoth --external exceljs --external sharp --external baileys-core",
     "build:migrations": "rm -rf db/drizzle && mkdir -p db && cp -r ../db/drizzle db/drizzle",
     "build:market": "bun ../../scripts/pack-market.ts dist/market",
     "prepack": "bun run build && bun run build:server && bun run build:migrations && bun run build:market"
@@ -62,6 +62,7 @@
   "dependencies": {
     "@sentry/bun": "^10.43.0",
     "@snazzah/davey": "^0.1.11",
+    "baileys-core": "0.6.1",
     "chalk": "^5.4.0",
     "commander": "^13.1.0",
     "exceljs": "^4.4.0",

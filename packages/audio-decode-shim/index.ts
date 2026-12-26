@@ -35,7 +35,7 @@ interface AudioBuffer {
 }
 
 /** Write input to a temp file, returning the path. */
-async function writeToTempFile(data: Buffer): Promise<string> {
+async function writeToTempFile(data: Uint8Array): Promise<string> {
   const path = join(tmpdir(), `audio-decode-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`);
   await fs.writeFile(path, data);
   return path;
@@ -54,12 +54,15 @@ async function streamToBuffer(stream: ReadableStream): Promise<Buffer> {
 }
 
 /** Resolve input to a file path, writing to temp if needed. */
-async function resolveInputPath(input: Buffer | string | ReadableStream): Promise<{ path: string; cleanup: boolean }> {
+async function resolveInputPath(
+  input: Uint8Array | string | ReadableStream,
+): Promise<{ path: string; cleanup: boolean }> {
   if (typeof input === 'string') {
     return { path: input, cleanup: false };
   }
-  const buf = Buffer.isBuffer(input) ? input : await streamToBuffer(input as ReadableStream);
-  return { path: await writeToTempFile(buf), cleanup: true };
+  // Baileys passes a plain Uint8Array; a Buffer is one too, and neither needs a copy.
+  const bytes = input instanceof Uint8Array ? input : await streamToBuffer(input);
+  return { path: await writeToTempFile(bytes), cleanup: true };
 }
 
 /** Convert raw PCM s16le bytes to Float32Array in [-1.0, 1.0] range. */
@@ -79,7 +82,7 @@ function pcmToFloat32(pcmData: Buffer): Float32Array {
  * Decode audio buffer/path to PCM samples using ffmpeg.
  * Returns an AudioBuffer-like object compatible with Baileys' getAudioWaveform.
  */
-async function decode(input: Buffer | string | ReadableStream): Promise<AudioBuffer> {
+async function decode(input: Uint8Array | string | ReadableStream): Promise<AudioBuffer> {
   const { path: inputPath, cleanup } = await resolveInputPath(input);
   try {
     const sampleRate = 8000;
