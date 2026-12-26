@@ -117,6 +117,8 @@ export async function createStorageAuthState(
 ): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
+  /** Resolves once every key write started so far has landed or failed. */
+  flush: () => Promise<void>;
 }> {
   const credsKey = `auth:${instanceId}:creds`;
   const keyPrefix = `auth:${instanceId}:keys`;
@@ -313,6 +315,10 @@ export async function createStorageAuthState(
 
     saveCreds: async () => {
       await storage.set(credsKey, serialize(creds));
+    },
+
+    flush: async () => {
+      await Promise.all(persistQueues.values());
     },
   };
 }

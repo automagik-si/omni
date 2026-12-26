@@ -10,7 +10,7 @@ image:
   # Image is built locally into OrbStack's shared store — never pull.
   pullPolicy: Never
 
-# Keep dev light: one replica, HPA off. omni-api is stateless either way.
+# One replica, HPA off: see "replicas + scaling" in values.yaml.
 replicaCount: 1
 autoscaling:
   enabled: false

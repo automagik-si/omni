@@ -8,8 +8,8 @@
  *   #1 double-send — the sweep transaction wrapped ONLY the `SELECT … FOR
  *      UPDATE SKIP LOCKED` and committed (releasing the row locks) before the
  *      delivery loop, while the row stayed `status='pending'` until the
- *      post-send UPDATE. Two overlapping sweeps (prod runs replicaCount:2 with
- *      no leader election) therefore both select the same due row and both
+ *      post-send UPDATE. Two overlapping sweeps (two processes on one database,
+ *      with no leader election) therefore both select the same due row and both
  *      send it. Proving this needs genuine row locks + transaction isolation.
  *
  *   #2 tenant rows never fire — the scheduler built the sweeper without

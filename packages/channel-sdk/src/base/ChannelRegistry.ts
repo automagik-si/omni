@@ -13,6 +13,8 @@ import type { ChannelPlugin, HealthStatus } from '../types/plugin';
  */
 export interface RegistryEntry {
   plugin: ChannelPlugin;
+  /** What `get`/`getAll` hand out when the host decorates plugins. */
+  decorated?: ChannelPlugin;
   initialized: boolean;
   registeredAt: Date;
 }
@@ -23,6 +25,22 @@ export interface RegistryEntry {
 export class ChannelRegistry {
   private plugins = new Map<ChannelType, RegistryEntry>();
   private logger: Logger | null = null;
+  private decorate: ((plugin: ChannelPlugin) => ChannelPlugin) | null = null;
+
+  /**
+   * Hand out plugins through `decorate` from now on. Lifecycle calls made by the
+   * registry itself (initialize, destroy, health) keep using the plugin as is.
+   */
+  setDecorator(decorate: ((plugin: ChannelPlugin) => ChannelPlugin) | null): void {
+    this.decorate = decorate;
+    for (const entry of this.plugins.values()) entry.decorated = undefined;
+  }
+
+  private handOut(entry: RegistryEntry): ChannelPlugin {
+    if (!this.decorate) return entry.plugin;
+    entry.decorated ??= this.decorate(entry.plugin);
+    return entry.decorated;
+  }
 
   /**
    * Set the logger for the registry
@@ -76,7 +94,8 @@ export class ChannelRegistry {
    * Get a plugin by ID
    */
   get(id: ChannelType): ChannelPlugin | undefined {
-    return this.plugins.get(id)?.plugin;
+    const entry = this.plugins.get(id);
+    return entry ? this.handOut(entry) : undefined;
   }
 
   /**
@@ -97,7 +116,7 @@ export class ChannelRegistry {
    * Get all registered plugins
    */
   getAll(): ChannelPlugin[] {
-    return Array.from(this.plugins.values()).map((e) => e.plugin);
+    return Array.from(this.plugins.values()).map((e) => this.handOut(e));
   }
 
   /**
@@ -106,7 +125,7 @@ export class ChannelRegistry {
   getInitialized(): ChannelPlugin[] {
     return Array.from(this.plugins.values())
       .filter((e) => e.initialized)
-      .map((e) => e.plugin);
+      .map((e) => this.handOut(e));
   }
 
   /**

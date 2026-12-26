@@ -49,9 +49,13 @@ import {
   watchSocketLifecycle,
   withBodyLimit,
 } from './bolt-client';
+import type { RequestInterceptor } from './request-guard';
 
 /** Default port for Bolt's built-in HTTP receiver. */
 const DEFAULT_HTTP_PORT = 3001;
+
+/** How long stopping waits for Slack to confirm that the socket is closed. */
+const SOCKET_CLOSE_TIMEOUT_MS = 3_000;
 
 /**
  * How long one `apps.event.authorizations.list` answer is reused, keyed by
@@ -384,8 +388,15 @@ export class SlackAppReceiver {
   /** Workspaces whose narrowing has already been logged, so it is announced once per workspace. */
   private readonly narrowedTeams = new Set<string>();
   private running = false;
+  private stopping: Promise<void> | undefined;
 
-  constructor(opts: SlackConnectionOptions, registerHandlers: RegisterHandlers, logger: Logger) {
+  constructor(
+    opts: SlackConnectionOptions,
+    registerHandlers: RegisterHandlers,
+    logger: Logger,
+    /** Called before every request of this receiver, the ones that reopen its socket included. */
+    private readonly requestInterceptor?: RequestInterceptor,
+  ) {
     this.key = receiverKeyFor(opts);
     this.logger = logger;
     this.mode = opts.mode ?? 'socket';
@@ -395,7 +406,9 @@ export class SlackAppReceiver {
     const { app, socketClient, httpHandler } = this.buildApp(opts);
     this.app = app;
     this.httpHandler = httpHandler;
-    this.appLevelClient = opts.appToken ? new WebClient(opts.appToken, { retryConfig: this.retryConfig }) : undefined;
+    this.appLevelClient = opts.appToken
+      ? new WebClient(opts.appToken, { retryConfig: this.retryConfig, requestInterceptor })
+      : undefined;
     this.connection = {
       app,
       client: app.client,
@@ -455,7 +468,10 @@ export class SlackAppReceiver {
   clientForBotToken(botToken: string): WebClient {
     const existing = this.clientsByToken.get(botToken);
     if (existing) return existing;
-    const client = new WebClient(botToken, { retryConfig: this.retryConfig });
+    const client = new WebClient(botToken, {
+      retryConfig: this.retryConfig,
+      requestInterceptor: this.requestInterceptor,
+    });
     this.clientsByToken.set(botToken, client);
     return client;
   }
@@ -551,6 +567,19 @@ export class SlackAppReceiver {
       void this.stop();
     }
     return true;
+  }
+
+  /** Bolt's own `stop()` resolves as soon as the close was asked for. */
+  private async socketClosed(): Promise<void> {
+    const { socketClient } = this.connection;
+    if (!socketClient || !isSocketOpen(this.connection)) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, SOCKET_CLOSE_TIMEOUT_MS);
+      socketClient.once('disconnected', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 
   /**
@@ -736,8 +765,18 @@ export class SlackAppReceiver {
   /**
    * Stop the shared App and forget every attachment and client. Never
    * rejects: a failing `app.stop()` is logged, the maps are cleared anyway.
+   *
+   * Resolves once the socket is closed. A stop already under way, such as the
+   * one the last {@link detach} starts, is awaited rather than skipped.
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.stopping ??= this.stopOnce().finally(() => {
+      this.stopping = undefined;
+    });
+    return this.stopping;
+  }
+
+  private async stopOnce(): Promise<void> {
     // A deliberate stop must not be reported as a lost socket (#941).
     this.connection.onSocketStateChange = undefined;
     this.connection.lastSocketActivityAt = undefined;
@@ -745,7 +784,9 @@ export class SlackAppReceiver {
     if (this.running) {
       this.running = false;
       try {
+        const closed = this.socketClosed();
         await this.app.stop();
+        await closed;
         this.logger.info('Shared Slack receiver stopped', { receiver: this.key });
       } catch (error) {
         this.logger.warn('Error stopping shared Slack receiver', { receiver: this.key, error: String(error) });
@@ -975,7 +1016,8 @@ export class SlackAppReceiver {
     httpHandler?: (req: IncomingMessage, res: ServerResponse) => void;
   } {
     const authorize = (source: AuthorizeSourceData<boolean>): Promise<AuthorizeResult> => this.authorize(source);
-    const clientOptions: AppOptions['clientOptions'] = { retryConfig: this.retryConfig };
+    const { requestInterceptor } = this;
+    const clientOptions: AppOptions['clientOptions'] = { retryConfig: this.retryConfig, requestInterceptor };
 
     if (this.mode === 'http') {
       const { signingSecret } = opts;
@@ -994,7 +1036,12 @@ export class SlackAppReceiver {
     // Construct the receiver explicitly so the SocketModeClient is reachable
     // in a typed way: the startup assertion and the watchdog need its real
     // WebSocket state (#941).
-    const receiver = new SocketModeReceiver({ appToken: opts.appToken });
+    // `installerOptions` is the only way to reach the client that asks Slack for a new socket URL. The
+    // retries are Socket Mode's own; without a client id no OAuth installer is created.
+    const receiver = new SocketModeReceiver({
+      appToken: opts.appToken,
+      ...(requestInterceptor ? { installerOptions: { clientOptions: { requestInterceptor } } } : {}),
+    });
     const app = new App({ authorize, clientOptions, receiver, socketMode: true });
     return { app, socketClient: receiver.client };
   }

@@ -17,6 +17,7 @@ import { DrizzleQueryError } from 'drizzle-orm';
 import type { Context, ErrorHandler } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError } from 'zod';
+import { isUntriedRefusal } from '../connection-ownership/ownership';
 import type { ApiErrorResponse, AppVariables } from '../types';
 
 const log = createLogger('api:error');
@@ -77,6 +78,7 @@ const ERROR_STATUS_MAP: Record<string, 400 | 401 | 403 | 404 | 409 | 413 | 422 |
   [ERROR_CODES.CONFLICT]: 409,
   [ERROR_CODES.PAYLOAD_TOO_LARGE]: 413,
   [ERROR_CODES.CHANNEL_NOT_CONNECTED]: 503,
+  [ERROR_CODES.CONNECTION_NOT_OWNED]: 503,
   [ERROR_CODES.CHANNEL_CONNECTION_FAILED]: 503,
   [ERROR_CODES.CHANNEL_SEND_FAILED]: 502,
   [ERROR_CODES.CHANNEL_SEND_REJECTED]: 422,
@@ -149,8 +151,14 @@ function handleHTTPException(c: Context, error: HTTPException): Response {
 /**
  * Handle OmniError (our typed errors)
  */
-function handleOmniError(c: Context, error: OmniError): Response {
-  const status = ERROR_STATUS_MAP[error.code] ?? 500;
+export function handleOmniError(c: Context, error: OmniError): Response {
+  let status = ERROR_STATUS_MAP[error.code] ?? 500;
+  if (error.code === ERROR_CODES.CONNECTION_NOT_OWNED) {
+    // Clients and proxies repeat a 503 by themselves, which is only right while nothing was sent.
+    const untried = isUntriedRefusal(error);
+    c.header('Retry-After', untried ? '1' : undefined);
+    if (!untried) status = 500;
+  }
   const response: ApiErrorResponse = {
     error: {
       code: error.code,

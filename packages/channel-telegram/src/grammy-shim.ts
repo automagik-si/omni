@@ -84,7 +84,8 @@ export interface TelegramBotLike {
   on: (event: string, handler: (ctx: unknown) => unknown | Promise<unknown>) => void;
   catch: (handler: (err: unknown) => unknown | Promise<unknown>) => void;
   init: () => Promise<void>;
-  stop: () => void;
+  /** A promise when polling runs: it settles with the last `getUpdates`. */
+  stop: () => unknown;
   start: (options: Record<string, unknown>) => Promise<void>;
   isRunning?: () => boolean;
 

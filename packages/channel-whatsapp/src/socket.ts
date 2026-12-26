@@ -88,6 +88,12 @@ export interface SocketConfig {
    * the message was lost. Return undefined when the body isn't cached.
    */
   getMessage?: (key: WAMessageKey) => Promise<proto.IMessage | undefined>;
+
+  /**
+   * Called right before every frame leaves, including the receipts, acks and
+   * retries Baileys sends by itself. Throws to keep the frame from leaving.
+   */
+  beforeSend?: () => void;
 }
 
 /**
@@ -99,6 +105,7 @@ export const DEFAULT_SOCKET_CONFIG: Omit<
   | 'cachedGroupMetadata'
   | 'shouldIgnoreJid'
   | 'getMessage'
+  | 'beforeSend'
   | 'browser'
   | 'supportGroupHistory'
   | 'historyIdentity'
@@ -227,7 +234,7 @@ export async function createSocket(config: SocketConfig): Promise<WASocket> {
   // per-key mutexes and transaction-level caching, so the extra global mutex is
   // unnecessary and actively harmful with network-backed stores.
 
-  return makeWASocket({
+  const sock = makeWASocket({
     version,
     logger,
     auth: {
@@ -259,13 +266,46 @@ export async function createSocket(config: SocketConfig): Promise<WASocket> {
     // silently no-ops and the caller is never told the original was lost.
     ...(config.getMessage ? { getMessage: config.getMessage } : {}),
   });
+  if (config.beforeSend) {
+    try {
+      guardFrames(sock, config.beforeSend);
+    } catch (error) {
+      await endSocket(sock);
+      throw error;
+    }
+  }
+  return sock;
 }
+
+/**
+ * Run `beforeSend` in front of every outgoing frame.
+ *
+ * It has to sit on the transport under Baileys' own client: Baileys keeps a reference to `ws.send`
+ * from the moment the socket is made, so replacing that method would guard nothing.
+ */
+export function guardFrames(sock: Pick<WASocket, 'ws'>, beforeSend: () => void): void {
+  const { socket: transport } = sock.ws as unknown as { socket?: { send(...args: unknown[]): unknown } | null };
+  if (typeof transport?.send !== 'function') {
+    throw new Error('Baileys no longer exposes its transport: outgoing frames cannot be guarded');
+  }
+  const send = transport.send.bind(transport);
+  transport.send = (...args) => {
+    beforeSend();
+    return send(...args);
+  };
+}
+
+/** How long a close waits for the other side before the socket is cut. */
+const CLOSE_TIMEOUT_MS = 3_000;
 
 /**
  * Gracefully close a socket connection
  *
  * @param sock - WASocket to close
  * @param logout - Whether to logout before closing
+ *
+ * Resolves once the socket is closed, so that another one may open.
+ *
  * @returns true when the logout was sent (the device is unlinked on WhatsApp's side)
  */
 export async function closeSocket(sock: WASocket, logout = false): Promise<boolean> {
@@ -279,8 +319,20 @@ export async function closeSocket(sock: WASocket, logout = false): Promise<boole
     }
   }
 
-  sock.end(undefined);
+  await endSocket(sock);
   return loggedOut;
+}
+
+async function endSocket(sock: WASocket): Promise<void> {
+  const transport = (sock.ws as unknown as { socket?: { terminate?(): void } | null } | undefined)?.socket;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'late'>((resolve) => {
+    timer = setTimeout(() => resolve('late'), CLOSE_TIMEOUT_MS);
+  });
+  // `end` is async in Baileys although some of its types say void.
+  const ended = Promise.resolve(sock.end(undefined) as unknown).catch(() => {});
+  if ((await Promise.race([ended, late])) === 'late') transport?.terminate?.();
+  clearTimeout(timer);
 }
 
 export type StoredSessionLogout = 'unlinked' | 'already-logged-out' | 'unreachable';
@@ -327,7 +379,7 @@ export async function logoutStoredSession(
     return 'unreachable';
   } finally {
     sock?.ev.removeAllListeners('connection.update');
-    sock?.end(undefined);
+    if (sock) await endSocket(sock);
   }
 }
 

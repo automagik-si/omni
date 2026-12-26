@@ -9,6 +9,7 @@ import { BaseChannelPlugin, createInboundDedupeCache } from '@omni/channel-sdk';
 import type {
   ChannelCapabilities,
   DedupeCache,
+  ExclusiveConnection,
   FetchHistoryOptions,
   FetchHistoryResult,
   HistorySyncMessage,
@@ -526,6 +527,11 @@ export class DiscordPlugin extends BaseChannelPlugin {
     }
   }
 
+  /** One gateway session per bot token: with two, every event is handled twice. */
+  exclusiveConnection(): ExclusiveConnection {
+    return {};
+  }
+
   /**
    * Connect a Discord instance
    *
@@ -584,7 +590,7 @@ export class DiscordPlugin extends BaseChannelPlugin {
    * Create a new Discord client connection
    */
   private async createConnection(instanceId: string, config: InstanceConfig, token: string): Promise<void> {
-    const client = createClient();
+    const client = createClient(() => this.assertConnectionOwned(instanceId));
 
     // Setup handlers
     setupConnectionHandlers(client, this, instanceId, async () => {
@@ -604,6 +610,13 @@ export class DiscordPlugin extends BaseChannelPlugin {
     setupInteractionHandlers(client, this, instanceId);
     setupAllEventHandlers(client, this, instanceId);
 
+    // A reconnect replaces a client that gave up; it must not come back beside the new one.
+    const previous = this.clients.get(instanceId);
+    if (previous) await destroyClient(previous);
+
+    // Reconnect timers come straight here, not through connect(): ask again whether we may.
+    this.assertMayOpenConnection(instanceId);
+
     // Store client before login (so handlers can access it)
     this.clients.set(instanceId, client);
 
@@ -617,6 +630,15 @@ export class DiscordPlugin extends BaseChannelPlugin {
     } catch (error) {
       await this.cleanupInstanceResources(instanceId);
       throw mapDiscordError(error);
+    }
+
+    // A disconnect during the login can be overtaken by it: discord.js still opens the socket.
+    try {
+      this.assertMayOpenConnection(instanceId);
+    } catch (error) {
+      if (this.clients.get(instanceId) === client) await this.cleanupInstanceResources(instanceId);
+      await destroyClient(client);
+      throw error;
     }
   }
 

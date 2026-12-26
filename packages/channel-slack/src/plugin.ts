@@ -18,6 +18,7 @@ import type {
   ChannelCapabilities,
   ConnectionStatus,
   DedupeCache,
+  ExclusiveConnection,
   FetchHistoryOptions,
   FetchHistoryResult,
   HistorySyncMessage,
@@ -40,6 +41,7 @@ import type { SlackAttachment, SlackEventBody, SlackRevocation, SlackRoutingFiel
 import { SlackAppReceiver, receiverKeyFor } from './connection/app-receiver';
 import type { SocketConnectionState } from './connection/bolt-client';
 import { buildActingClients, resolveActingUserName, resolveWorkspaceIdentity } from './connection/bolt-client';
+import { interceptRequests } from './connection/request-guard';
 import type { AgentSessionStoppedArgs } from './handlers/agent-sessions';
 import type { CommandPayload, SlackCommandEvent } from './handlers/commands';
 import { setupCommandHandlers } from './handlers/commands';
@@ -374,6 +376,12 @@ export class SlackPlugin extends BaseChannelPlugin {
    */
   private receivers = new Map<string, SlackAppReceiver>();
 
+  /**
+   * Every instance that ever used a receiver. A detached one stays in: requests it left behind (the Web
+   * API client retries for minutes) must still be refused once its lease is gone.
+   */
+  private receiverUsers = new WeakMap<SlackAppReceiver, Set<string>>();
+
   /** Plugin-specific config per instance */
   private slackConfigs = new Map<string, SlackConfig>();
 
@@ -481,6 +489,18 @@ export class SlackPlugin extends BaseChannelPlugin {
   }
 
   /**
+   * Socket Mode opens one WebSocket per app token, and Slack spreads the app's events over all sockets
+   * it finds: the instances behind one token belong in one process. HTTP mode opens nothing.
+   */
+  exclusiveConnection(_instanceId: string, config: InstanceConfig): ExclusiveConnection | null {
+    const options = (config.options ?? {}) as SlackConfig;
+    if ((options.mode ?? 'socket') === 'http') return null;
+    const appToken = options.appToken ?? (config.credentials?.appToken as string | undefined);
+    // Without a token connect() itself explains what is missing.
+    return appToken ? { key: receiverKeyFor({ mode: 'socket', appToken }) } : {};
+  }
+
+  /**
    * Connect a Slack instance.
    *
    * Instances behind the SAME Slack app share one {@link SlackAppReceiver} —
@@ -555,6 +575,7 @@ export class SlackPlugin extends BaseChannelPlugin {
       const taken = this.obtainReceiver(options, slackConfig);
       receiverKey = taken.key;
       const receiver = taken.receiver;
+      this.receiverUsers.get(receiver)?.add(instanceId);
 
       // Phase 2: identity, acting clients and the user-mode invariant. Nothing
       // is attached and nothing is started until all three hold.
@@ -575,7 +596,15 @@ export class SlackPlugin extends BaseChannelPlugin {
       // Phase 4: start, but only if nothing started this receiver already — a
       // second instance on the same app token joins the open socket.
       if (!receiver.isRunning) {
+        this.assertMayOpenConnection(instanceId);
         await receiver.start();
+      }
+      try {
+        this.assertMayOpenConnection(instanceId);
+      } catch (error) {
+        // A disconnect during the start forgot this receiver before there was a socket to close.
+        if (receiver.attachments.size === 0) await receiver.stop();
+        throw error;
       }
 
       // User mode presents the authorizing human, bot mode the bot (#889).
@@ -646,9 +675,30 @@ export class SlackPlugin extends BaseChannelPlugin {
     const existing = this.receivers.get(key);
     if (existing) return { key, receiver: existing };
 
-    const receiver = new SlackAppReceiver(options, (app, own) => this.setupHandlers(app, own, config), this.logger);
+    const users = new Set<string>();
+    const receiver = new SlackAppReceiver(
+      options,
+      (app, own) => this.setupHandlers(app, own, config),
+      this.logger,
+      interceptRequests(() => this.assertReceiverOwned(users)),
+    );
+    this.receiverUsers.set(receiver, users);
     this.receivers.set(key, receiver);
     return { key, receiver };
+  }
+
+  /** The instances behind one socket are leased together, so one that is still ours speaks for all. */
+  private assertReceiverOwned(users: ReadonlySet<string>): void {
+    let refusal: unknown;
+    for (const instanceId of users) {
+      try {
+        this.assertConnectionOwned(instanceId);
+        return;
+      } catch (error) {
+        refusal = error;
+      }
+    }
+    if (refusal) throw refusal;
   }
 
   /**
@@ -673,7 +723,11 @@ export class SlackPlugin extends BaseChannelPlugin {
     // all: its identity, workspace included, comes from the user token.
     const botClient = options.botToken ? receiver.clientForBotToken(options.botToken) : undefined;
     const identity = botClient ? await resolveWorkspaceIdentity(botClient) : undefined;
-    const { actingClient, userClient } = buildActingClients(options, botClient);
+    const { actingClient, userClient } = buildActingClients(
+      options,
+      botClient,
+      interceptRequests(() => this.assertConnectionOwned(instanceId)),
+    );
 
     // User mode (#889) MUST NOT attach or start without a resolved acting-user
     // id. Self-filtering compares the human's own typing against it; when it is

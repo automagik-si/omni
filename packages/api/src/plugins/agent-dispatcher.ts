@@ -81,6 +81,7 @@ import { SpanStatusCode, trace } from '@opentelemetry/api';
 import * as Sentry from '@sentry/bun';
 import { and, eq, ne } from 'drizzle-orm';
 import { z } from 'zod';
+import { connectionIsHere } from '../connection-ownership';
 import { agentKeyNameCandidates } from '../lib/agent-key-name';
 import { withIdempotency } from '../lib/idempotency';
 import { sentryEnabled } from '../lib/sentry-scrub';
@@ -2622,6 +2623,11 @@ async function resolveStreamingCapabilities(
       canStream: plugin?.capabilities?.canStreamResponse,
       chatId,
     });
+    return null;
+  }
+
+  if (!connectionIsHere(plugin, instance.id)) {
+    log.debug('Stream guard: another process holds the connection', { instanceId: instance.id, chatId });
     return null;
   }
 

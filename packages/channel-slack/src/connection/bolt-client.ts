@@ -8,6 +8,7 @@ import type { App, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
 import type { SlackConnectionOptions } from '../types';
 import { SlackError, SlackErrorCode } from '../types';
+import type { RequestInterceptor } from './request-guard';
 
 /** Maximum body size for HTTP mode (1 MB) */
 const HTTP_MAX_BODY_BYTES = 1024 * 1024;
@@ -48,6 +49,7 @@ export type SocketConnectionState = 'pending' | 'connected' | 'reconnecting' | '
 export function buildActingClients(
   options: SlackConnectionOptions,
   botClient?: WebClient,
+  requestInterceptor?: RequestInterceptor,
 ): { actingClient: WebClient; userClient?: WebClient } {
   if (options.authMode !== 'user') {
     if (!botClient) {
@@ -58,7 +60,7 @@ export function buildActingClients(
   if (!options.userToken) {
     throw new SlackError(SlackErrorCode.CONNECTION_FAILED, "userToken is required when authMode is 'user'");
   }
-  const userClient = new WebClient(options.userToken);
+  const userClient = new WebClient(options.userToken, { requestInterceptor });
   return { actingClient: userClient, userClient };
 }
 

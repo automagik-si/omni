@@ -58,6 +58,12 @@ const shutdownLog = createLogger('api:shutdown');
 import packageJson from '../package.json';
 import { runStartupAgentKeyRepair } from './agent-key-repair-state';
 import { type App, createApp } from './app';
+import {
+  type StartedOwnership,
+  multiCopyWarning,
+  readMultiCopy,
+  startConnectionOwnership,
+} from './connection-ownership';
 import { type Login, announceClaim } from './login';
 import { resolveLoginDefaults } from './login/secret';
 import { connectToNats } from './nats-bootstrap';
@@ -111,6 +117,7 @@ export { voiceStreamRegistry };
 let globalEventBus: EventBus | null = null;
 let globalChannelRegistry: ChannelRegistry | null = null;
 let globalInstanceMonitor: InstanceMonitor | null = null;
+let globalOwnership: StartedOwnership | null = null;
 let globalDispatcherCleanup: (() => Promise<void>) | null = null;
 let globalTurnMonitor: TurnMonitor | null = null;
 
@@ -138,9 +145,16 @@ export function getInstanceMonitor(): InstanceMonitor | null {
 /**
  * Load channel plugins and reconnect active instances
  */
-async function initializeChannelPlugins(db: Database, eventBus: EventBus): Promise<void> {
+async function initializeChannelPlugins(
+  db: Database,
+  eventBus: EventBus,
+  databaseUrl: string,
+  multiCopy: boolean,
+): Promise<void> {
   pluginLog.info('Loading channel plugins');
-  const result = await loadChannelPlugins({ eventBus, db });
+  globalOwnership = startConnectionOwnership(db, databaseUrl, multiCopy);
+  const { ownership } = globalOwnership;
+  const result = await loadChannelPlugins({ eventBus, db, ownership });
   globalChannelRegistry = result.registry;
 
   // Wire voice stream registry to voice-capable plugins for WS audio forwarding
@@ -205,6 +219,7 @@ async function initializeChannelPlugins(db: Database, eventBus: EventBus): Promi
       succeeded: reconnectResult.succeeded,
       attempted: reconnectResult.attempted,
       failed: reconnectResult.failed,
+      ...(reconnectResult.heldElsewhere ? { heldElsewhere: reconnectResult.heldElsewhere } : {}),
     });
   }
 
@@ -215,6 +230,7 @@ async function initializeChannelPlugins(db: Database, eventBus: EventBus): Promi
     autoReconnect: true,
   });
   globalInstanceMonitor.start();
+  globalInstanceMonitor.followOwnership(ownership);
   pluginLog.info('Instance monitor started');
 }
 
@@ -480,6 +496,18 @@ function voiceUpgradeDeps(): VoiceUpgradeDeps {
 }
 
 /**
+ * Close every channel connection, then let the next process have them at once. In this order: a
+ * connection handed back while it is still open would be open twice.
+ */
+async function releaseConnections(): Promise<void> {
+  globalOwnership?.ownership.drain();
+  await globalChannelRegistry?.destroyAll();
+  await globalOwnership?.ownership.handBack();
+  await globalOwnership?.close();
+  globalOwnership = null;
+}
+
+/**
  * Set up graceful shutdown handlers
  */
 function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdown?: () => Promise<void>): void {
@@ -495,6 +523,7 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
     isShuttingDown = true;
 
     shutdownLog.info('Shutting down gracefully');
+    globalOwnership?.ownership.drain();
 
     const forceExitTimer = setTimeout(() => {
       shutdownLog.warn('Force exiting (timeout)');
@@ -542,10 +571,8 @@ function setupShutdownHandlers(server: ReturnType<typeof Bun.serve>, earlyShutdo
         globalInstanceMonitor.stop();
       }
 
-      if (globalChannelRegistry) {
-        shutdownLog.info('Disconnecting all channel instances');
-        await globalChannelRegistry.destroyAll();
-      }
+      shutdownLog.info('Disconnecting all channel instances');
+      await releaseConnections();
 
       if (globalEventBus) {
         shutdownLog.info('Closing NATS connection');
@@ -801,6 +828,13 @@ function warnPairedAgentConsumerFlag(): void {
   }
 }
 
+/** Refuses to start on "true" while several copies are not safe: see connection-ownership/multi-copy.ts. */
+function multiCopySetting(): boolean {
+  const multiCopy = readMultiCopy();
+  if (multiCopy) log.warn(multiCopyWarning());
+  return multiCopy;
+}
+
 /**
  * Main entry point
  */
@@ -808,6 +842,8 @@ async function main() {
   log.info('Starting Omni API v2');
 
   warnPairedAgentConsumerFlag();
+
+  const multiCopy = multiCopySetting();
 
   // Enable default Node.js metrics (CPU, memory, event loop)
   enableDefaultMetrics();
@@ -862,6 +898,8 @@ async function main() {
   const earlyShutdown = async () => {
     log.info('Shutdown during startup — cleaning up');
     try {
+      // Bounded: this path used to exit at once, and a connection that will not close must not change that.
+      await Promise.race([releaseConnections(), Bun.sleep(10_000)]);
       await closeDb();
     } catch (err) {
       log.error('Cleanup failed during early shutdown', { error: String(err) });
@@ -937,7 +975,7 @@ async function main() {
   // Load channel plugins (if NATS is available)
   if (eventBus) {
     try {
-      await initializeChannelPlugins(db, eventBus);
+      await initializeChannelPlugins(db, eventBus, databaseUrl, multiCopy);
     } catch (error) {
       const reason = String(error);
       pluginLog.error('Failed to load channel plugins', { error: reason });

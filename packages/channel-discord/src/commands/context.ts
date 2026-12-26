@@ -4,13 +4,8 @@
  * Handles registering right-click context menu commands.
  */
 
-import {
-  ApplicationCommandType,
-  type Client,
-  REST,
-  type RESTPostAPIApplicationCommandsJSONBody,
-  Routes,
-} from 'discord.js';
+import { ApplicationCommandType, type Client, type RESTPostAPIApplicationCommandsJSONBody, Routes } from 'discord.js';
+import { commandRest } from '../client';
 import type { ContextMenuDefinition } from '../types';
 
 /**
@@ -54,7 +49,7 @@ export async function registerGlobalContextMenus(client: Client, commands: Conte
     throw new Error('Client must be logged in before registering commands');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   const commandData = commands.filter((cmd) => !cmd.guildId).map(buildContextMenuCommand);
 
   // Get existing commands to merge with
@@ -92,7 +87,7 @@ export async function registerGuildContextMenus(
     throw new Error('Client must be logged in before registering commands');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   const commandData = commands.map(buildContextMenuCommand);
 
   // Get existing guild commands to merge with
