@@ -315,6 +315,70 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect(await message('just-now')).toMatchObject({ isFromMe: false });
   });
 
+  test("the account's edit of an older message does not hide a contact who waits", async () => {
+    const chat = (
+      await db
+        .select()
+        .from(chats)
+        .where(eq(chats.externalId, `${CONTACT}@s.whatsapp.net`))
+    )[0];
+    if (!chat) throw new Error('missing chat fixture');
+    const row = { chatId: chat.id, source: 'realtime' as const, messageType: 'text' as const };
+    await db.insert(messages).values([
+      { ...row, externalId: 'question', platformTimestamp: at(600), rawPayload: { key: { fromMe: false } } },
+      // How Omni stores a live edit: a row of its own that moves the chat's time, but not its side.
+      {
+        ...row,
+        externalId: 'sent-wrong-edit-1',
+        platformTimestamp: at(700),
+        isFromMe: true,
+        rawPayload: { editedMessageId: 'sent-wrong', isFromMe: true },
+      },
+    ]);
+    await db
+      .update(chats)
+      .set({ lastMessageAt: at(700) })
+      .where(eq(chats.id, chat.id));
+
+    expect(run([]).out).toContain('chats whose last message shows the wrong side: 0');
+    expect(run(['--apply', '--keep', keep]).code).toBe(0);
+    expect(await message('sent-wrong')).toMatchObject({ isFromMe: true });
+    expect((await db.select().from(chats).where(eq(chats.id, chat.id)))[0]).toMatchObject({ lastMessageFromMe: false });
+  });
+
+  test('when it and Omni wait for each other, it tries again, and --undo is still exact', async () => {
+    const before = await snapshot();
+    const chat = before.chats.find((row) => row.externalId === `${CONTACT}@s.whatsapp.net`);
+    const target = await message('sent-wrong');
+    if (!chat || !target) throw new Error('missing fixtures');
+    let command: ReturnType<typeof Bun.spawn> | undefined;
+    await db.transaction(async (tx) => {
+      // PostgreSQL ends the one that notices first: here always the repair.
+      await tx.execute(sql`SET LOCAL deadlock_timeout = '20s'`);
+      await tx.update(chats).set({ name: 'changed by Omni' }).where(eq(chats.id, chat.id));
+      command = Bun.spawn({
+        cmd: [process.execPath, script, '--database', named, '--apply', '--keep', keep],
+        cwd: folder,
+        env: { ...process.env, DATABASE_URL: url },
+      });
+      for (let waits = false; !waits; await Bun.sleep(20)) {
+        if (command.exitCode !== null) throw new Error('the repair did not wait for the chat');
+        const [row] = await db.execute<{ waits: boolean }>(
+          sql`SELECT count(*) > 0 AS waits FROM pg_stat_activity WHERE datname = ${database} AND wait_event_type = 'Lock'`,
+        );
+        waits = row?.waits === true;
+      }
+      await tx.update(messages).set({ senderDisplayName: 'New name' }).where(eq(messages.id, target.id));
+    });
+    expect(await command?.exited).toBe(0);
+    expect(await message('sent-wrong')).toMatchObject({ isFromMe: true });
+    // The file holds the first try too, with the name from before Omni's change.
+    expect(run(['--undo', keep]).code).toBe(0);
+    expect((await snapshot()).messages).toEqual(
+      before.messages.map((row) => (row.id === target.id ? { ...row, senderDisplayName: 'New name' } : row)),
+    );
+  }, 40_000);
+
   test('it refuses, and changes nothing, when it cannot keep the old values or does not know the database', async () => {
     const before = await snapshot();
     writeFileSync(keep, 'an earlier repair\n');

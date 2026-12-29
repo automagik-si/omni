@@ -23,7 +23,7 @@
  */
 import { closeSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { type SQL, and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   type Database,
@@ -78,16 +78,16 @@ const wrongEvent = and(
 /** The account's name as WhatsApp put it in the message; without one, the stored name was the contact's. */
 const ownName = sql<string | null>`left(${messages.rawPayload}->>'pushName', 255)`;
 /**
- * `mine` holds for the message the chat shows last and for every newer one. Old history could move a chat back in
- * time, so a contact may be waiting behind it.
+ * WhatsApp's record says "sent by the account" for the message the chat shows last and for every newer one. Old history
+ * could move a chat back in time, so a contact may be waiting behind it. The account's edit of an older message is
+ * stored as a row of its own, without that record: it answers nobody, so such a chat stays as it is.
  */
-const shownLast = (mine: SQL) =>
-  and(
-    sql`${chats.lastMessageFromMe} IS NOT TRUE`,
-    isNotNull(chats.lastMessageAt),
-    sql`(SELECT bool_and(${mine}) FROM ${messages}
-         WHERE ${messages.chatId} = ${chats.id} AND ${messages.platformTimestamp} >= ${chats.lastMessageAt})`,
-  );
+const shownLast = and(
+  sql`${chats.lastMessageFromMe} IS NOT TRUE`,
+  isNotNull(chats.lastMessageAt),
+  sql`(SELECT bool_and(coalesce(${messages.rawPayload}->'key'->>'fromMe' = 'true', false)) FROM ${messages}
+       WHERE ${messages.chatId} = ${chats.id} AND ${messages.platformTimestamp} >= ${chats.lastMessageAt})`,
+);
 
 const tally = sql<number>`count(*)`.mapWith(Number);
 
@@ -117,7 +117,7 @@ async function count(db: Database) {
                 .from(messages)
                 .where(and(eq(messages.isFromMe, false), sql`${messages.rawPayload}->'key'->>'fromMe' = 'true'`)),
             ),
-            shownLast(sql`${messages.isFromMe} OR coalesce(${messages.rawPayload}->'key'->>'fromMe' = 'true', false)`),
+            shownLast,
           ),
         );
       console.log('Sent by the account, but stored as received:');
@@ -172,7 +172,7 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
   const shown = await tx
     .select({ id: chats.id, old: chats.lastMessageFromMe, lastMessageAt: chats.lastMessageAt })
     .from(chats)
-    .where(and(inArray(chats.id, [...new Set(rows.map((row) => row.chatId))]), shownLast(sql`${messages.isFromMe}`)))
+    .where(and(inArray(chats.id, [...new Set(rows.map((row) => row.chatId))]), shownLast))
     .for('no key update');
   const kept = shown.flatMap(({ id, old, lastMessageAt }) =>
     lastMessageAt ? [{ table: 'chats' as const, id, old, lastMessageAt }] : [],
@@ -200,6 +200,18 @@ async function repairEvents(tx: Tx, after: string, keep: (rows: Kept[]) => void)
   return { last: rows.at(-1)?.id ?? null, events: rows.length };
 }
 
+/** One batch. When it and a running Omni wait for each other, PostgreSQL ends one of the two; the batch starts again. */
+async function inBatch<T>(db: Database, work: (tx: Tx) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await db.transaction(work);
+    } catch (error) {
+      const { code, cause } = error as { code?: string; cause?: { code?: string } };
+      if ((code ?? cause?.code) !== '40P01' || attempt === 10) throw error;
+    }
+  }
+}
+
 async function apply(db: Database, file: string) {
   const handle = openSync(file, 'wx', 0o600);
   const keep = (rows: Kept[]) => {
@@ -217,14 +229,14 @@ async function apply(db: Database, file: string) {
   try {
     for (let after: string | null = start; after; ) {
       const from: string = after;
-      const batch = await db.transaction((tx) => repairMessages(tx, from, keep));
+      const batch = await inBatch(db, (tx) => repairMessages(tx, from, keep));
       done.messages += batch.messages;
       done.chats += batch.chats;
       after = batch.last;
     }
     for (let after: string | null = start; after; ) {
       const from: string = after;
-      const batch = await db.transaction((tx) => repairEvents(tx, from, keep));
+      const batch = await inBatch(db, (tx) => repairEvents(tx, from, keep));
       done.events += batch.events;
       after = batch.last;
     }
@@ -279,12 +291,14 @@ async function undo(db: Database, file: string) {
   // The whole file is read and checked before the first change. Only a stopped repair leaves a last line without its
   // end, and what that line stood for was never changed.
   const lines = readFileSync(file, 'utf8').split('\n').slice(0, -1);
-  const rows = lines.map((line) => Kept.parse(JSON.parse(line)));
+  // A batch that started again kept its rows twice; the later line holds what the repair really replaced.
+  const kept = lines.map((line) => Kept.parse(JSON.parse(line)));
+  const rows = [...new Map(kept.map((row) => [`${row.table} ${row.id}`, row])).values()];
   if (rows.length === 0) throw new Error(`${file} holds no old values.`);
   const back = { rows: 0, senderGone: 0 };
   // Stopped halfway, it can simply run again: what is back already is left alone.
   for (let from = 0; from < rows.length; from += BATCH) {
-    const batch = await db.transaction(async (tx) => {
+    const batch = await inBatch(db, async (tx) => {
       const done = { rows: 0, senderGone: 0 };
       for (const row of rows.slice(from, from + BATCH)) {
         const [result] = await putBack(tx, row);

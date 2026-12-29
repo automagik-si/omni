@@ -78,7 +78,10 @@ maybe('history repair while Omni writes (real PostgreSQL)', () => {
       SELECT c.id, 'old-' || n, 'sync', 'text', 'old ' || n, to_timestamp(${START}::int + n),
              'contact', false, jsonb_build_object('key', jsonb_build_object('fromMe', n % 2 = 0))
       FROM generate_series(1, ${OLD}::int) n
-      JOIN (SELECT id, row_number() OVER (ORDER BY external_id) - 1 AS i FROM chats) c ON c.i = (n / 2) % ${CHATS}::int`);
+      JOIN (SELECT id, row_number() OVER (ORDER BY external_id) - 1 AS i FROM chats) c ON c.i = ((n + 1) / 2) % ${CHATS}::int`);
+    // Every chat shows a message of the account as the contact's.
+    await db.execute(sql`
+      UPDATE chats SET last_message_at = (SELECT max(platform_timestamp) FROM messages WHERE chat_id = chats.id)`);
 
     services = createServices(db, null);
     await setupMessagePersistence(
@@ -114,13 +117,26 @@ maybe('history repair while Omni writes (real PostgreSQL)', () => {
     const quiet = BUSY + n / 6;
     if (Number.isInteger(quiet) && quiet < CHATS) {
       waiting.add(jid(quiet));
-      return receive(`told-${n}`, jid(quiet), false, START + OLD + n);
+      await receive(`told-${n}`, jid(quiet), false, START + OLD + n);
+      // Then the account edits an older message there, which answers nobody.
+      const target = `old-${2 * quiet}`;
+      const text = `edited ${n}`;
+      await fire('message.received', {
+        externalId: `${target}-edit-${n}`,
+        chatId: jid(quiet),
+        from: '5511900000000',
+        content: { type: 'edit', text },
+        rawPayload: { editedMessageId: target, isFromMe: true, messageTimestamp: START + OLD + n + 1 },
+      });
+      told.set(`${target}-edit-${n}`, true);
+      edited.set(target, text);
+      return;
     }
     const chatId = jid(n % BUSY);
     const id = `told-${n}`;
     const kind = Math.floor(n / BUSY) % 5;
     if (kind === 0) {
-      const target = `old-${1 + ((n * 7919) % OLD)}`;
+      const target = `old-${1001 + ((n * 7919) % (OLD - 1000))}`;
       const row = await db.query.messages.findFirst({ where: (m, { eq }) => eq(m.externalId, target) });
       if (!row) throw new Error(`missing ${target}`);
       await services.messages.recordEdit(row.id, `edited ${n}`, new Date());
@@ -177,7 +193,7 @@ maybe('history repair while Omni writes (real PostgreSQL)', () => {
       err: await new Response(command.stderr).text(),
     };
     // The chat's last message is updated after the event is done.
-    await Bun.sleep(500);
+    await Bun.sleep(2000);
     return { ...said, writes: serial - before };
   }
 
@@ -202,24 +218,24 @@ maybe('history repair while Omni writes (real PostgreSQL)', () => {
 
     const repaired = await checkWhatOmniWasTold();
     const turned = repaired.filter(
-      (row) => row.externalId.startsWith('old-') && row.isFromMe !== (Number(row.externalId.slice(4)) % 2 === 0),
+      (row) => /^old-\d+$/.test(row.externalId) && row.isFromMe !== (Number(row.externalId.slice(4)) % 2 === 0),
     );
     expect(turned).toEqual([]);
-    // Every chat shows the side of the message it shows as its last; nobody who waits for an answer is hidden.
+    // Nobody who waits for an answer is hidden; every other chat shows the side of its last message.
     for (const chat of await db.select().from(chats)) {
       const shown = repaired.filter(
         (row) => row.chatId === chat.id && row.platformTimestamp.getTime() === chat.lastMessageAt?.getTime(),
       );
-      if (shown.length > 0) expect(shown.map((row) => row.isFromMe)).toContain(chat.lastMessageFromMe ?? false);
       if (waiting.has(chat.externalId))
         expect([chat.externalId, chat.lastMessageFromMe]).toEqual([chat.externalId, false]);
+      else if (shown.length > 0) expect(shown.map((row) => row.isFromMe)).toContain(chat.lastMessageFromMe ?? false);
     }
 
     const undone = await runWhileWriting('--undo', keep);
     expect(undone.err).toBe('');
     expect(undone.code).toBe(0);
     expect(undone.writes).toBeGreaterThan(100);
-    const back = (await checkWhatOmniWasTold()).filter((row) => row.externalId.startsWith('old-'));
+    const back = (await checkWhatOmniWasTold()).filter((row) => /^old-\d+$/.test(row.externalId));
     expect(back.filter((row) => row.isFromMe || row.senderPlatformUserId !== 'contact')).toEqual([]);
   }, 120_000);
 });
