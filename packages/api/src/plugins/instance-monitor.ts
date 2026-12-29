@@ -42,7 +42,7 @@ import type { Database, GupshupHandoffOptions, ZenviaHandoffRouting } from '@omn
 import { instances } from '@omni/db';
 import { and, eq, isNull, lt, or } from 'drizzle-orm';
 
-import { applyInboundReplyContextOption } from '../lib/inbound-reply-context';
+import { applyWhatsAppBaileysOptions } from '../lib/whatsapp-baileys-connection';
 import { applyWhatsAppBusinessConnectionOptions } from '../lib/whatsapp-business-connection';
 import { isAwaitingReplay } from '../services/agent-replay';
 import { openInstanceCredentials } from '../services/instances';
@@ -272,10 +272,11 @@ export function buildInstanceConnectOptions(instance: {
   ascFlowHandoffServico?: number | null;
   downloadMediaOnSync?: boolean | null;
   inboundReplyContext?: boolean | null;
+  markOnlineOnConnect?: boolean | null;
+  historyIdentity?: 'desktop' | 'web' | null;
+  syncFullHistory?: boolean | null;
 }): Record<string, unknown> {
   const options: Record<string, unknown> = {};
-  // A reconnect can receive more pushed history; same media rule as connect (#1280).
-  if (instance.channel === 'whatsapp-baileys') options.downloadMediaOnSync = instance.downloadMediaOnSync === true;
   if (instance.telegramBotToken) options.token = instance.telegramBotToken;
   if (instance.channel === 'telegram') options.telegramReactionLevel = instance.telegramReactionLevel;
   if (instance.discordBotToken) options.token = instance.discordBotToken;
@@ -304,7 +305,7 @@ export function buildInstanceConnectOptions(instance: {
   if (instance.channel === 'harness') {
     applyHarnessMetadata(options, instance.profileMetadata);
   }
-  applyInboundReplyContextOption(options, instance);
+  applyWhatsAppBaileysOptions(options, instance);
   return options;
 }
 

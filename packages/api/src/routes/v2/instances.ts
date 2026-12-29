@@ -19,9 +19,9 @@ import { type Context, Hono } from 'hono';
 import { z } from 'zod';
 import { accessCache } from '../../cache/cache-keys';
 import { agentKeyNameCandidates } from '../../lib/agent-key-name';
-import { applyInboundReplyContextOption } from '../../lib/inbound-reply-context';
 import { runOutsideProducerScope } from '../../lib/producer-scope';
 import { readSignedHostScopeContext } from '../../lib/signed-host-scope-context';
+import { applyWhatsAppBaileysOptions } from '../../lib/whatsapp-baileys-connection';
 import { applyWhatsAppBusinessConnectionOptions } from '../../lib/whatsapp-business-connection';
 import { filterByInstanceAccess, requireInstanceAccess } from '../../middleware/auth';
 import { safeErrorMessage } from '../../middleware/error';
@@ -1466,7 +1466,7 @@ instancesRoutes.post('/', zValidator('json', createInstanceSchema), async (c) =>
     );
   }
 
-  applyInboundReplyContextOption(connectionOptions, instance);
+  applyWhatsAppBaileysOptions(connectionOptions, instance);
   await triggerCreateConnection(channelRegistry, data.channel, instance.id, connectionOptions);
 
   return c.json({ data: sanitizeInstance(instance) }, 201);
@@ -2278,31 +2278,6 @@ function hydrateConnectionOptionsForInstance(
   }
 
   applyWhatsAppBaileysOptions(options, instance);
-}
-
-/** Persisted Baileys socket settings; a connect body's `whatsapp` still overrides them. */
-function applyWhatsAppBaileysOptions(
-  options: Record<string, unknown>,
-  instance: Pick<
-    InstanceRecord,
-    | 'channel'
-    | 'markOnlineOnConnect'
-    | 'historyIdentity'
-    | 'syncFullHistory'
-    | 'downloadMediaOnSync'
-    | 'inboundReplyContext'
-  >,
-): void {
-  if (instance.channel !== 'whatsapp-baileys') return;
-  // Decides media download for the history WhatsApp pushes after pairing (#1280).
-  options.downloadMediaOnSync = instance.downloadMediaOnSync;
-  applyInboundReplyContextOption(options, instance);
-  options.whatsapp = {
-    historyIdentity: instance.historyIdentity,
-    syncFullHistory: instance.syncFullHistory,
-    markOnlineOnConnect: instance.markOnlineOnConnect,
-    ...(options.whatsapp as Record<string, unknown> | undefined),
-  };
 }
 
 function buildConnectPersistUpdates(instance: InstanceRecord, body: ConnectInstanceBody): Record<string, unknown> {
