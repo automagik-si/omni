@@ -155,7 +155,7 @@ describe('TTSService', () => {
       }
 
       // Default voice ID
-      expect(capturedUrl).toContain('JBFqnCBsd6RMkjVDRZzb');
+      expect(capturedUrl).toContain('6WwXjDDEMyNmFG95zycZ');
       // Default model
       expect(capturedBody.model_id).toBe('eleven_v3');
       // Default settings
@@ -211,6 +211,45 @@ describe('TTSService', () => {
       } else {
         Reflect.deleteProperty(process.env, 'ELEVENLABS_DEFAULT_VOICE');
       }
+    });
+
+    /** Runs one synthesize against a fake ElevenLabs that answers `status`; returns the voice asked for and the error. */
+    async function askedVoice(settings: Record<string, string>, voiceId?: string, status = 402) {
+      const originalFetch = globalThis.fetch;
+      let voice = '';
+      globalThis.fetch = mock(async (url: string | URL | Request) => {
+        voice = url.toString().split('/').pop() ?? '';
+        return new Response('refused', { status });
+      }) as unknown as typeof fetch;
+      try {
+        const service = new TTSService(createMockSettings({ 'elevenlabs.api_key': 'test-key', ...settings }));
+        const error = await service.synthesize('Test', { voiceId }).then(
+          () => undefined,
+          (err: Error) => err,
+        );
+        return { voice, message: error?.message ?? '' };
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    }
+
+    test('an install that stored the expired default voice gets the new default', async () => {
+      const { voice } = await askedVoice({ 'elevenlabs.default_voice': 'JBFqnCBsd6RMkjVDRZzb' });
+      expect(voice).toBe('6WwXjDDEMyNmFG95zycZ');
+    });
+
+    test('a voice somebody chose is used as it is', async () => {
+      expect((await askedVoice({ 'elevenlabs.default_voice': 'my-voice' })).voice).toBe('my-voice');
+      expect((await askedVoice({}, 'JBFqnCBsd6RMkjVDRZzb')).voice).toBe('JBFqnCBsd6RMkjVDRZzb');
+    });
+
+    test('says how to choose a voice when ElevenLabs refuses the built-in one', async () => {
+      const hint = 'elevenlabs.default_voice';
+      expect((await askedVoice({})).message).toContain(hint);
+      expect((await askedVoice({}, undefined, 404)).message).toContain(hint);
+      expect((await askedVoice({}, undefined, 401)).message).not.toContain(hint);
+      expect((await askedVoice({}, undefined, 500)).message).not.toContain(hint);
+      expect((await askedVoice({}, 'my-voice')).message).not.toContain(hint);
     });
 
     test('marks 5xx errors as recoverable', async () => {
