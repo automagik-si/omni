@@ -219,6 +219,8 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     await db.update(chats).set({ channel: 'whatsapp-baileys' }).where(eq(chats.id, chat.id));
     await db.insert(messages).values(
       Array.from({ length: 1200 }, (_, i) => ({
+        // They come before every other message, so the first two batches hold nothing else.
+        id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
         chatId: chat.id,
         externalId: `many-${i}`,
         source: 'sync' as const,
@@ -300,6 +302,23 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect(unnamed.err).not.toContain(new URL(url).password || 'no password in the test address');
     expect(readFileSync(keep, 'utf8')).toBe('an earlier repair\n');
     expect(await snapshot()).toEqual(before);
+  });
+
+  test('an incomplete or malformed address is refused before connecting, and never shown', () => {
+    for (const databaseUrl of [
+      'bob:hunter2@h/x',
+      'postgres://bob:123/hunter2@host/x',
+      'https://bob:hunter2@host:5432/x',
+      'postgres://bob:hunter2@host/x',
+      'postgres://bob:hunter2@host:5432',
+      'postgres://bob:hunter2@host:5432/',
+      'postgres://bob:hunter2@host:none/x',
+    ]) {
+      const result = run([], { databaseUrl, name: 'host/x' });
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain('postgres://USER:PASSWORD@HOST:PORT/NAME');
+      expect(result.out + result.err).not.toMatch(/hunter2|bob/);
+    }
   });
 
   test('it refuses to count for a login that row security hides messages from', async () => {

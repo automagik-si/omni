@@ -15,8 +15,8 @@
  * `chats.last_message_from_me` where the chat's last message, and every newer one, is the account's. Everything else
  * stays, `raw_payload` and `updated_at` included.
  *
- * FILE must not exist yet. It gets the old values before they change. It holds ids and phone numbers, no texts:
- * only its owner can read it; delete it when the repair stands.
+ * FILE must not exist yet. It gets the old values before they change. It holds ids, phone numbers and
+ * senders' names, no texts: only its owner can read it; delete it when the repair stands.
  *
  * Run it after the Omni that writes to this database has the fix for new messages. Use a login that sees every
  * tenant: where row security hides rows it refuses, because the count would be wrong.
@@ -297,6 +297,18 @@ async function undo(db: Database, file: string) {
   console.log(`  left alone, not repaired or changed since: ${rows.length - back.rows}`);
 }
 
+/**
+ * HOST:PORT/NAME of the address. An address without one of them is refused, because the driver would fill it in from
+ * elsewhere; a malformed one too, and it is not shown, because its password can sit anywhere in it.
+ */
+function targetOf(address: string): string {
+  const url = URL.canParse(address) ? new URL(address) : null;
+  const target = url ? `${url.host}${url.pathname}` : '';
+  if (!url || !/^postgres(ql)?:$/.test(url.protocol) || !/^(\[[\da-f:.]+\]|[\w.-]+):\d+\/[\w.-]+$/i.test(target))
+    throw new Error('DATABASE_URL must look like postgres://USER:PASSWORD@HOST:PORT/NAME.');
+  return target;
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -313,11 +325,9 @@ async function main() {
     );
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error('Set DATABASE_URL to the database you mean. There is no default.');
-  const { host, pathname } = new URL(url);
-  if (values.database !== `${host}${pathname}`)
-    throw new Error(
-      `DATABASE_URL points to ${host}${pathname}. If you mean that one, add --database ${host}${pathname}`,
-    );
+  const target = targetOf(url);
+  if (values.database !== target)
+    throw new Error(`DATABASE_URL points to ${target}. If you mean that one, add --database ${target}`);
 
   const { db, close } = createDbHandle({ url, maxConnections: 1 });
   try {
