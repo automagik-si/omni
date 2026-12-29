@@ -158,4 +158,36 @@ maybe('direction of WhatsApp history (real PostgreSQL)', () => {
     const waiting = await services.chats.list({ instanceId, attentionOnly: true });
     expect(waiting.items.map((c) => c.externalId)).not.toContain(remoteJid);
   });
+
+  test('a sent message with the same second as an older one stays the last message', async () => {
+    const remoteJid = '5511900005679@s.whatsapp.net';
+    await send(remoteJid, 'answer', true, 100);
+    await send(remoteJid, 'question', false, 100);
+    const chat = await settledChat(remoteJid);
+    expect(chat.lastMessagePreview).toContain('answer');
+    expect(chat.lastMessageFromMe).toBe(true);
+  });
+
+  test('a sync job moves the direction of the last message together with its time and text', async () => {
+    const { chat } = await services.chats.findOrCreate(instanceId, '5511900005680@s.whatsapp.net', {
+      chatType: 'dm',
+      channel: 'whatsapp-baileys',
+    });
+    const store = (externalId: string, isFromMe: boolean, seconds: number) =>
+      services.messages.create({
+        chatId: chat.id,
+        externalId,
+        source: 'sync',
+        messageType: 'text',
+        textContent: externalId,
+        platformTimestamp: new Date((START + seconds) * 1000),
+        isFromMe,
+      });
+    await store('question', false, 100);
+    await store('answer', true, 200);
+    await store('older question', false, 50);
+    const after = await services.chats.getById(chat.id);
+    expect(after.lastMessagePreview).toBe('You: answer');
+    expect(after.lastMessageFromMe).toBe(true);
+  });
 });

@@ -21,7 +21,7 @@ import {
   omniGroups,
   unwrapDbError,
 } from '@omni/db';
-import { type SQL, and, asc, desc, eq, gt, ilike, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { type SQL, and, asc, desc, eq, gt, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { changedRecordKeys, publishRecordChange } from '../lib/record-change-events';
 import { scopedHandle } from '../tenancy/tenant-scope';
 import { sanitizeText } from '../utils/utf8';
@@ -841,16 +841,9 @@ export class ChatService {
   }
 
   /**
-   * Update last message preview. With `unlessNewer` (history, which arrives backwards) a chat
-   * whose last message is newer stays as it is.
+   * Update last message preview
    */
-  async updateLastMessage(
-    chatId: string,
-    preview: string,
-    timestamp: Date,
-    isFromMe?: boolean,
-    unlessNewer = false,
-  ): Promise<void> {
+  async updateLastMessage(chatId: string, preview: string, timestamp: Date, isFromMe?: boolean): Promise<void> {
     const safePreview = sanitizeText(preview) ?? preview;
     await this.db
       .update(chats)
@@ -861,12 +854,7 @@ export class ChatService {
         ...(isFromMe !== undefined && { lastMessageFromMe: isFromMe }),
         updatedAt: new Date(),
       })
-      .where(
-        and(
-          eq(chats.id, chatId),
-          unlessNewer ? or(isNull(chats.lastMessageAt), lte(chats.lastMessageAt, timestamp)) : undefined,
-        ),
-      );
+      .where(eq(chats.id, chatId));
   }
 
   /**

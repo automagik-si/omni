@@ -768,6 +768,9 @@ export class MessageService {
             options.source === 'sync'
               ? sql`CASE WHEN ${newer} THEN ${preview} ELSE ${chats.lastMessagePreview} END`
               : preview,
+          ...(options.source === 'sync' && {
+            lastMessageFromMe: sql`CASE WHEN ${newer} THEN ${options.isFromMe ?? false} ELSE ${chats.lastMessageFromMe} END`,
+          }),
           messageCount: sql`${chats.messageCount} + 1`,
           // Unread count is managed by platform-native events (chat.unread-updated)
           updatedAt: new Date(),

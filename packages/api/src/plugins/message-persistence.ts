@@ -937,15 +937,18 @@ function maybeUpdateRecency(
   // Edits should not bump recency.
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
 
-  const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
-  const isFromMe = rawPayload?.isFromMe === true;
   // Both writes are unawaited and outlive the handler transaction, so each opens
   // its own worker scope rather than inheriting one that is about to commit.
-  runTenantWorkDb(services.db, trustedTenantId, () =>
-    services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe, isHistorySync),
-  ).catch((error) => {
-    log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
-  });
+  // History arrives backwards: storing the message already moved the chat, if it is the newest (#1901).
+  if (!isHistorySync) {
+    const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
+    const isFromMe = rawPayload?.isFromMe === true;
+    runTenantWorkDb(services.db, trustedTenantId, () =>
+      services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe),
+    ).catch((error) => {
+      log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
+    });
+  }
 
   runTenantWorkDb(services.db, trustedTenantId, () =>
     services.instances.updateLastMessageAt(instanceId, platformTimestamp),

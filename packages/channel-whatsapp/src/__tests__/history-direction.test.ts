@@ -46,10 +46,17 @@ for (const chat of [CONTACT, GROUP]) {
     expect(f.emitted[0]).toMatchObject({
       from: '5511900000000:7',
       isHistorySync: true,
-      rawPayload: { isFromMe: true, isHistorySync: true },
+      rawPayload: { isFromMe: true, isHistorySync: true, noAgentDispatch: true },
     });
   });
 }
+
+test('what the owner wrote to their own chat, or received, may still reach an agent', async () => {
+  const f = await fixture();
+  await f.internals.processHistoryMessage('line', message({ remoteJid: '5511900000000@s.whatsapp.net', fromMe: true }));
+  await f.internals.processHistoryMessage('line', message({ remoteJid: CONTACT, fromMe: false }));
+  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([false, false]);
+});
 
 test('a received message keeps its sender and is not from me', async () => {
   const f = await fixture();

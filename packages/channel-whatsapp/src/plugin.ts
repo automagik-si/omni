@@ -651,6 +651,12 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     });
   }
 
+  /** Whether the chat is the account's chat with itself, by phone number or LID. */
+  private isOwnChat(instanceId: string, chatId: string): boolean {
+    const ownJid = this.getMeJid(instanceId);
+    return !!ownJid && this.isMentioningOwner([chatId], ownJid, this.getLidMappingCache(instanceId));
+  }
+
   /**
    * Check if LID-first identity resolution is enabled for an instance.
    * When false, falls back to legacy phone-based resolution (DEC-8 rollback).
@@ -4749,6 +4755,8 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         ...(msg as unknown as Record<string, unknown>),
         isFromMe, // The direction every consumer reads, as in live messages
         isHistorySync: true, // Old messages never approve a login or act for the owner
+        // What the account wrote to somebody else is a record, never a turn for an agent. Its own chat stays one.
+        noAgentDispatch: isFromMe && !this.isOwnChat(instanceId, chatId),
       };
       if (content.localPath) rawPayload.mediaLocalPath = content.localPath;
       this.enrichPayloadWithChatName(rawPayload, instanceId, chatId);
