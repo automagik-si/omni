@@ -280,45 +280,14 @@ bunx husky init
 
 This creates `.husky/` and adds `"prepare": "husky"` to package.json.
 
-### .husky/pre-commit
+Keep hooks fast: no build, no services, no test suite. CI runs those. The hooks in this repository are the
+example to copy:
 
-Runs biome lint before every commit. Fast (<1s).
-
-```bash
-make lint
-```
-
-### .husky/commit-msg
-
-Validates conventional commit format.
-
-```bash
-bunx commitlint --edit "$1"
-```
-
-### .husky/pre-push
-
-Runs full typecheck before push. Blocks pushes to main.
-
-```bash
-# Block pushes to main/master
-remote="$1"
-while read local_ref local_oid remote_ref remote_oid; do
-  if echo "$remote_ref" | grep -qE 'refs/heads/(main|master)$'; then
-    echo "BLOCKED: push to $remote_ref is forbidden."
-    echo "Main is production — use PRs."
-    exit 1
-  fi
-done
-
-# Build SDK dist if missing (typecheck depends on .d.ts outputs)
-if [ ! -d packages/sdk/dist ]; then
-  echo "Building SDK (dist/ missing)..."
-  cd packages/sdk && bun run build && cd ../..
-fi
-
-make typecheck
-```
+| Hook | What it does |
+|------|--------------|
+| [`.husky/pre-commit`](../.husky/pre-commit) | `git diff --cached --check`: refuses conflict markers and trailing spaces |
+| [`.husky/commit-msg`](../.husky/commit-msg) | Checks the commit message with commitlint |
+| [`.husky/pre-push`](../.husky/pre-push) | Refuses a push to `main` or `master` |
 
 ### Commitlint Config
 
@@ -799,9 +768,9 @@ bun add -d @biomejs/biome typescript bun-types turbo \
 
 # 4. Setup husky
 bunx husky init
-# Create: .husky/pre-commit (make lint)
-# Create: .husky/commit-msg (bunx commitlint --edit "$1")
-# Create: .husky/pre-push (make typecheck + block main push)
+# Create: .husky/pre-commit (git diff --cached --check)
+# Create: .husky/commit-msg (commitlint --edit "$1")
+# Create: .husky/pre-push (block pushes to main)
 
 # 5. Create Makefile
 # Targets: setup, dev, check, typecheck, lint, test, lint-fix

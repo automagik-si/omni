@@ -66,11 +66,11 @@ and 404 means the id is wrong or does not exist there.
 ```bash
 omni automations create --name "Comment on done tasks" \
   --trigger connector.event \
-  --action-json '[{"type":"connector.call","config":{
+  --action connector.call --action-config '{
     "connectorId":"<connector-id>",
     "action":"add_comment",
     "input":{"taskId":"{{payload.task_id}}","comment":"Done: {{payload.status}}"}
-  }}]'
+  }'
 ```
 
 The trigger is always the single literal `connector.event`; the subscription
