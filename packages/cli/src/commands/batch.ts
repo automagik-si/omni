@@ -368,7 +368,8 @@ export function createBatchCommand(): Command {
     .action(async (options: CreateOptions) => {
       const client = getClient();
       try {
-        const somebodyThere = process.stdin.isTTY && process.stdout.isTTY;
+        // The question goes to stderr, so it also works when stdout is piped to a file.
+        const somebodyThere = process.stdin.isTTY && process.stderr.isTTY;
         await handleCreate(client, options, somebodyThere ? promptLine : undefined);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';

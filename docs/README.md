@@ -118,6 +118,7 @@ Release/upgrade runbooks (`upgrade-*.md`, `public-launch-readiness.md`) also liv
 
 | Document | Description | Status |
 |----------|-------------|--------|
+| [[openai-compatible-server\|OpenAI-Compatible Media Server]] | Transcription and image description on a server of your own, and pairing with it | ✅ current |
 | [[processing\|Media Processing]] | Audio transcription, image/video description, document extraction | 🗄️ historical |
 
 ### SDK

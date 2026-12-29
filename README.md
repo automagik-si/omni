@@ -417,7 +417,7 @@ await omni.messages.send({
 ```
 
 - **TypeScript (`@omni/sdk`)** is the primary maintained SDK.
-- **Go and Python** generated clients live in `packages/sdk-go` and `packages/sdk-python`. Regenerate after API changes with `make sdk-generate`.
+- **Go and Python** generated clients live in `packages/sdk-go` and `packages/sdk-python`. After API changes, regenerate the TypeScript types with `make sdk-generate`, and these two with `bun run generate:sdk-go` and `bun run generate:sdk-python`.
 
 <details>
 <summary>Channel SDK — build custom channel plugins</summary>
