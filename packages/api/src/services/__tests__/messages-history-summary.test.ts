@@ -76,7 +76,7 @@ describe('history message chat summaries', () => {
       await f.create('sync', '2026-01-01', 'first');
       expect(f.summary()).toEqual({ at: '2026-01-01T00:00:00.000Z', preview: 'first', mine: 0, count: 1 });
       await f.create('sync', '2026-02-01', 'later', true);
-      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'You: later', mine: 1, count: 2 });
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'later', mine: 1, count: 2 });
     } finally {
       f.sqlite.close();
     }

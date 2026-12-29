@@ -25,7 +25,7 @@ async function fixture() {
     emitMessageReceived: (message: (typeof emitted)[number]) => Promise<void>;
     processHistoryMessage: (instanceId: string, message: WAMessage, state?: unknown) => Promise<void>;
   };
-  internals.sockets.set('line', { user: { id: OWNER } });
+  internals.sockets.set('line', { user: { id: OWNER, lid: '178590000000000:7@lid' } });
   internals.emitMessageReceived = async (message) => {
     emitted.push(message);
   };
@@ -54,8 +54,9 @@ for (const chat of [CONTACT, GROUP]) {
 test('what the owner wrote to their own chat, or received, may still reach an agent', async () => {
   const f = await fixture();
   await f.internals.processHistoryMessage('line', message({ remoteJid: '5511900000000@s.whatsapp.net', fromMe: true }));
+  await f.internals.processHistoryMessage('line', message({ remoteJid: '178590000000000@lid', fromMe: true }));
   await f.internals.processHistoryMessage('line', message({ remoteJid: CONTACT, fromMe: false }));
-  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([false, false]);
+  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([false, false, false]);
 });
 
 test('a received message keeps its sender and is not from me', async () => {

@@ -653,8 +653,9 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
   /** Whether the chat is the account's chat with itself, by phone number or LID. */
   private isOwnChat(instanceId: string, chatId: string): boolean {
-    const ownJid = this.getMeJid(instanceId);
-    return !!ownJid && this.isMentioningOwner([chatId], ownJid, this.getLidMappingCache(instanceId));
+    const user = this.sockets.get(instanceId)?.user;
+    const lidCache = this.getLidMappingCache(instanceId);
+    return [user?.id, user?.lid].some((ownJid) => !!ownJid && this.isMentioningOwner([chatId], ownJid, lidCache));
   }
 
   /**

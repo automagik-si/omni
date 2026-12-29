@@ -273,6 +273,17 @@ function buildChatPreview(payload: MessageReceivedPayload, rawPayload: Record<st
   return preview.substring(0, 500);
 }
 
+/** History brings the chat list text along; a live message sets it afterwards (`maybeUpdateRecency`). */
+function messageOrigin(
+  isHistorySync: boolean,
+  payload: MessageReceivedPayload,
+  rawPayload: Record<string, unknown> | undefined,
+): { source: 'sync' | 'realtime'; chatPreview?: string } {
+  return isHistorySync
+    ? { source: 'sync', chatPreview: buildChatPreview(payload, rawPayload) }
+    : { source: 'realtime' };
+}
+
 const MEDIA_BADGES: Record<string, string> = {
   image: '[Image]',
   audio: '[Audio]',
@@ -1263,7 +1274,7 @@ async function handleMessageReceived(
   }
 
   const { message, created } = await services.messages.findOrCreate(chat.id, messageExternalId, {
-    source: isHistorySync ? 'sync' : 'realtime',
+    ...messageOrigin(isHistorySync, payload, rawPayload),
     messageType: mapContentType(payload.content.type),
     textContent: sanitizeText(payload.content.text),
     // platformTimestamp is null only for realtime messages without messageTimestamp;

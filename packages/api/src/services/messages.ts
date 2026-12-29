@@ -158,6 +158,8 @@ export interface CreateMessageOptions {
   source: MessageSource;
   messageType: MessageType;
   textContent?: string;
+  /** The chat list text, when the caller knows how the chat shows it; otherwise built from the message. */
+  chatPreview?: string;
   platformTimestamp: Date;
   // Sender info
   senderPersonId?: string;
@@ -211,7 +213,9 @@ const MEDIA_BADGES: Record<string, string> = {
 
 /** Build a rich preview string for the chat's lastMessagePreview */
 function buildMessagePreview(options: CreateMessageOptions): string {
-  const sender = options.isFromMe ? 'You' : (options.senderDisplayName ?? null);
+  // History keeps this text, beside `lastMessageFromMe`, which already says "You" (#1901).
+  const own = options.source === 'sync' ? null : 'You';
+  const sender = options.isFromMe ? own : (options.senderDisplayName ?? null);
 
   // Build content part
   let content: string;
@@ -752,7 +756,10 @@ export class MessageService {
       }
 
       // Update chat stats (in same transaction - ATOMIC)
-      const preview = buildMessagePreview(options);
+      const preview =
+        options.chatPreview === undefined
+          ? buildMessagePreview(options)
+          : sanitizeMessageText(options.chatPreview.substring(0, 500));
       const timestamp = options.platformTimestamp.toISOString();
       const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp}`;
       await tx

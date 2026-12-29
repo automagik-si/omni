@@ -144,6 +144,17 @@ maybe('direction of WhatsApp history (real PostgreSQL)', () => {
     expect(chat.name).not.toBe('Account Owner');
   });
 
+  test('the chat list text is the one a live message gives: a name only in groups, never "You"', async () => {
+    const direct = '5511900005681@s.whatsapp.net';
+    const group = '120363000000000002@g.us';
+    await send(direct, 'question', false, 100);
+    expect((await settledChat(direct)).lastMessagePreview).toBe('question');
+    await send(group, 'hello', false, 100);
+    expect((await settledChat(group)).lastMessagePreview).toBe('Contact: hello');
+    await send(group, 'hi', true, 200);
+    expect((await settledChat(group)).lastMessagePreview).toBe('hi');
+  });
+
   test('older history does not change the last message of a chat', async () => {
     const remoteJid = '5511900005678@s.whatsapp.net';
     await send(remoteJid, 'newest, sent', true, 100);
@@ -152,7 +163,7 @@ maybe('direction of WhatsApp history (real PostgreSQL)', () => {
     const chat = await settledChat(remoteJid);
 
     expect(chat.lastMessageAt).toEqual(new Date((START + 100) * 1000));
-    expect(chat.lastMessagePreview).toContain('newest, sent');
+    expect(chat.lastMessagePreview).toBe('newest, sent');
     expect(chat.lastMessageFromMe).toBe(true);
     // An answered chat does not ask for attention.
     const waiting = await services.chats.list({ instanceId, attentionOnly: true });
@@ -187,7 +198,7 @@ maybe('direction of WhatsApp history (real PostgreSQL)', () => {
     await store('answer', true, 200);
     await store('older question', false, 50);
     const after = await services.chats.getById(chat.id);
-    expect(after.lastMessagePreview).toBe('You: answer');
+    expect(after.lastMessagePreview).toBe('answer');
     expect(after.lastMessageFromMe).toBe(true);
   });
 });
