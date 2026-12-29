@@ -9,6 +9,7 @@ import type { PluginStorage } from '@omni/channel-sdk';
 import { createLogger } from '@omni/core';
 import type { AuthenticationCreds, AuthenticationState, SignalDataTypeMap } from 'baileys';
 import { initAuthCreds } from 'baileys';
+import { z } from 'zod';
 
 const log = createLogger('whatsapp:auth');
 
@@ -24,13 +25,13 @@ const proto: ProtoModule | undefined = undefined;
 
 /**
  * Buffer JSON replacer for serialization
- * Converts Buffer instances to a serializable format
+ * Converts byte arrays to a serializable format
  */
 function bufferReplacer(_key: string, value: unknown): unknown {
-  if (Buffer.isBuffer(value)) {
+  if (value instanceof Uint8Array) {
     return {
       type: 'Buffer',
-      data: value.toString('base64'),
+      data: Buffer.from(value).toString('base64'),
     };
   }
   return value;
@@ -74,10 +75,39 @@ type SignalDataType = keyof SignalDataTypeMap;
 
 const PROTO_MESSAGE_TYPES: SignalDataType[] = ['app-state-sync-key', 'app-state-sync-version'];
 
+const LegacyBinaryRowSchema = z.record(z.number().int().min(0).max(255)).refine((value) => {
+  const keys = Object.keys(value);
+  return keys.length > 0 && keys.every((key, index) => key === String(index));
+});
+
+const StoredAppStateKeySchema = z.object({ keyData: z.string().min(1) }).passthrough();
+
 /**
  * Deserialize a signal data value based on its type
  */
 function deserializeSignalData<T extends SignalDataType>(type: T, data: unknown): SignalDataTypeMap[T] {
+  // rc14 stored Uint8Array identity keys as numeric-index JSON objects. The
+  // Rust core needs bytes; only binary row types can use this legacy shape.
+  if (
+    (type === 'identity-key' || type === 'session' || type === 'sender-key') &&
+    data &&
+    typeof data === 'object' &&
+    !Array.isArray(data) &&
+    !(data instanceof Uint8Array)
+  ) {
+    const parsed = LegacyBinaryRowSchema.safeParse(data);
+    if (parsed.success) {
+      return Buffer.from(Object.values(parsed.data)) as unknown as SignalDataTypeMap[T];
+    }
+  }
+  // Protobuf JSON stores the key bytes as base64 text. Passed on as text, Baileys
+  // derives a wrong app-state key and keeps a re-shared key as a different version.
+  if (type === 'app-state-sync-key') {
+    const parsed = StoredAppStateKeySchema.safeParse(data);
+    if (parsed.success) {
+      return { ...parsed.data, keyData: Buffer.from(parsed.data.keyData, 'base64') } as unknown as SignalDataTypeMap[T];
+    }
+  }
   if (PROTO_MESSAGE_TYPES.includes(type) && data && typeof data === 'object' && proto) {
     // For protobuf types, we need to reconstruct them (proto must be available)
     if (type === 'app-state-sync-key') {

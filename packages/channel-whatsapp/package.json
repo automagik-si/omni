@@ -18,10 +18,11 @@
     "@omni/channel-sdk": "workspace:*",
     "@omni/core": "workspace:*",
     "audio-decode": "workspace:*",
-    "baileys": "file:vendor/baileys-v7.0.0-rc14.tgz",
+    "baileys": "file:vendor/baileys-v7.3.0.tgz",
     "node-cache": "^5.1.2",
     "pino": "^9.6.0",
-    "sharp": "^0.35.4"
+    "sharp": "^0.35.4",
+    "zod": "^3.24.1"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",
