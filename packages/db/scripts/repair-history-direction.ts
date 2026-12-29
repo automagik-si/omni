@@ -36,6 +36,7 @@ import {
   platformIdentities,
 } from '../src';
 
+/** Rows per transaction, so that a running Omni never waits long. The locks let it go on adding messages. */
 const BATCH = 500;
 
 const Sender = z.object({
@@ -148,7 +149,7 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
     .where(and(gt(messages.id, after), wrongMessage))
     .orderBy(asc(messages.id))
     .limit(BATCH)
-    .for('update', { of: messages });
+    .for('no key update', { of: messages });
   if (rows.length === 0) return { last: null, messages: 0, chats: 0 };
 
   keep(
@@ -172,7 +173,7 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
     .select({ id: chats.id, old: chats.lastMessageFromMe, lastMessageAt: chats.lastMessageAt })
     .from(chats)
     .where(and(inArray(chats.id, [...new Set(rows.map((row) => row.chatId))]), shownLast(sql`${messages.isFromMe}`)))
-    .for('update');
+    .for('no key update');
   const kept = shown.flatMap(({ id, old, lastMessageAt }) =>
     lastMessageAt ? [{ table: 'chats' as const, id, old, lastMessageAt }] : [],
   );
@@ -191,7 +192,7 @@ async function repairEvents(tx: Tx, after: string, keep: (rows: Kept[]) => void)
     .where(and(gt(omniEvents.id, after), wrongEvent))
     .orderBy(asc(omniEvents.id))
     .limit(BATCH)
-    .for('update');
+    .for('no key update');
   if (rows.length === 0) return { last: null, events: 0 };
   keep(rows.map(({ id }) => ({ table: 'omni_events', id })));
   const ids = rows.map((row) => row.id);
@@ -280,18 +281,24 @@ async function undo(db: Database, file: string) {
   const lines = readFileSync(file, 'utf8').split('\n').slice(0, -1);
   const rows = lines.map((line) => Kept.parse(JSON.parse(line)));
   if (rows.length === 0) throw new Error(`${file} holds no old values.`);
-  const back = await db.transaction(async (tx) => {
-    const done = { rows: 0, senderGone: 0 };
-    for (const row of rows) {
-      const [result] = await putBack(tx, row);
-      if (!result) continue;
-      done.rows++;
-      if (row.table !== 'messages' || !('person' in result)) continue;
-      const { senderPersonId, senderPlatformIdentityId } = row.old;
-      if (result.person !== senderPersonId || result.identity !== senderPlatformIdentityId) done.senderGone++;
-    }
-    return done;
-  });
+  const back = { rows: 0, senderGone: 0 };
+  // Stopped halfway, it can simply run again: what is back already is left alone.
+  for (let from = 0; from < rows.length; from += BATCH) {
+    const batch = await db.transaction(async (tx) => {
+      const done = { rows: 0, senderGone: 0 };
+      for (const row of rows.slice(from, from + BATCH)) {
+        const [result] = await putBack(tx, row);
+        if (!result) continue;
+        done.rows++;
+        if (row.table !== 'messages' || !('person' in result)) continue;
+        const { senderPersonId, senderPlatformIdentityId } = row.old;
+        if (result.person !== senderPersonId || result.identity !== senderPlatformIdentityId) done.senderGone++;
+      }
+      return done;
+    });
+    back.rows += batch.rows;
+    back.senderGone += batch.senderGone;
+  }
   console.log(`Brought back: ${back.rows}`);
   console.log(`  without their old sender, deleted since: ${back.senderGone}`);
   console.log(`  left alone, not repaired or changed since: ${rows.length - back.rows}`);

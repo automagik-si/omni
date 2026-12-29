@@ -277,6 +277,44 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     });
   });
 
+  test('a contact who writes at the very moment the repair looks at the chat still waits afterwards', async () => {
+    const externalId = `${CONTACT}@s.whatsapp.net`;
+    const chat = (await db.select().from(chats).where(eq(chats.externalId, externalId)))[0];
+    if (!chat) throw new Error('missing chat fixture');
+    let command: ReturnType<typeof Bun.spawn> | undefined;
+    // Omni stores the message and moves the chat in one transaction; the repair arrives before it commits.
+    await db.transaction(async (tx) => {
+      await tx.insert(messages).values({
+        chatId: chat.id,
+        externalId: 'just-now',
+        source: 'realtime',
+        messageType: 'text',
+        platformTimestamp: at(600),
+      });
+      await tx
+        .update(chats)
+        .set({ lastMessageAt: at(600), lastMessageFromMe: false })
+        .where(eq(chats.id, chat.id));
+      command = Bun.spawn({
+        cmd: [process.execPath, script, '--database', named, '--apply', '--keep', keep],
+        cwd: folder,
+        env: { ...process.env, DATABASE_URL: url },
+      });
+      for (let waits = false; !waits; await Bun.sleep(20)) {
+        if (command.exitCode !== null) throw new Error('the repair did not wait for the message');
+        const [row] = await db.execute<{ waits: boolean }>(
+          sql`SELECT count(*) > 0 AS waits FROM pg_stat_activity WHERE datname = ${database} AND wait_event_type = 'Lock'`,
+        );
+        waits = row?.waits === true;
+      }
+    });
+    expect(await command?.exited).toBe(0);
+    const after = (await db.select().from(chats).where(eq(chats.id, chat.id)))[0];
+    expect(after).toMatchObject({ lastMessageAt: at(600), lastMessageFromMe: false });
+    expect(await message('sent-wrong')).toMatchObject({ isFromMe: true });
+    expect(await message('just-now')).toMatchObject({ isFromMe: false });
+  });
+
   test('it refuses, and changes nothing, when it cannot keep the old values or does not know the database', async () => {
     const before = await snapshot();
     writeFileSync(keep, 'an earlier repair\n');
