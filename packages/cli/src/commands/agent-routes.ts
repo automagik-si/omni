@@ -346,8 +346,8 @@ export function createRoutesCommand(): Command {
           return;
         }
 
-        // This would require a dedicated test endpoint in the API
-        // For now, we'll simulate by listing matching routes
+        // The API has no endpoint that runs its own resolver (#1993), so this only compares the saved routes.
+        output.info('This compares the saved routes; the server may choose differently for a real message.');
         const routes = await client.routes.list(instanceId, {});
 
         let matchedRoute = null;

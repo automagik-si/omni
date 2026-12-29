@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
 import { OmniApiError, type OmniClient } from '@omni/sdk';
 import chalk, { Chalk, type ChalkInstance } from 'chalk';
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import { getClient } from '../client.js';
 import { loadConfig } from '../config.js';
@@ -20,6 +20,13 @@ import { type Example, type OptionDef, formatExamples, formatOptionGroup } from 
 import { areColorsEnabled } from '../output.js';
 import * as output from '../output.js';
 import { resolveInstanceId, resolveRecipient } from '../resolve.js';
+
+/** `#00ff00`, `00ff00` or `0x00ff00` as the integer the API takes. */
+function parseHexColor(value: string): number {
+  const hex = /^(?:#|0x)?([0-9a-f]{6})$/i.exec(value)?.[1];
+  if (!hex) throw new InvalidArgumentError('Use six hex digits, for example "#00ff00".');
+  return Number.parseInt(hex, 16);
+}
 
 /** Get media type from file extension */
 function getMediaType(path: string): 'image' | 'audio' | 'video' | 'document' {
@@ -535,7 +542,7 @@ export function createSendCommand(): Command {
     .option('--embed', 'Send embed message')
     .option('--title <title>', 'Embed title')
     .option('--description <desc>', 'Embed description')
-    .option('--color <color>', 'Embed color (hex)', Number.parseInt)
+    .option('--color <color>', 'Embed color (hex, e.g. "#00ff00")', parseHexColor)
     .option('--url <url>', 'Embed URL')
     // Presence
     .option('--presence <type>', 'Send presence indicator (typing, recording, paused)')
@@ -589,4 +596,7 @@ export function createSendCommand(): Command {
 }
 
 /** Test-only surface — not part of the CLI contract. */
-export const __testables = { sentBySchema };
+export const __testables = {
+  parseHexColor,
+  sentBySchema,
+};

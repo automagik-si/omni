@@ -21,3 +21,17 @@ describe('sentBySchema', () => {
     }
   });
 });
+
+describe('--color', () => {
+  test('takes a hex colour with or without its prefix', () => {
+    for (const value of ['#00ff00', '00ff00', '0x00FF00']) {
+      expect(__testables.parseHexColor(value)).toBe(0x00ff00);
+    }
+  });
+
+  test('refuses anything else', () => {
+    for (const value of ['green', '#0f0', '', '65280000']) {
+      expect(() => __testables.parseHexColor(value)).toThrow('six hex digits');
+    }
+  });
+});
