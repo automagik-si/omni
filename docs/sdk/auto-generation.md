@@ -1,12 +1,15 @@
 ---
 title: "SDK Auto-Generation"
 created: 2025-01-29
-updated: 2026-02-09
+updated: 2026-12-29
 tags: [sdk, generation, openapi]
-status: current
+status: historical
 ---
 
 # SDK Auto-Generation
+
+> **Historical.** An early design, kept for its reasoning. Parts of it were built differently or not at all, and
+> some files, endpoints and screens it names do not exist. What Omni does today: [`packages/api/src/schemas/openapi/`](../../packages/api/src/schemas/openapi/) is the source, and `make sdk-generate` writes the clients.
 
 > Define schemas once, generate everything else. Zero maintenance overhead for SDKs.
 

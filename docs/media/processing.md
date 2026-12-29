@@ -1,12 +1,16 @@
 ---
 title: "Media Processing Pipeline"
 created: 2025-01-29
-updated: 2026-02-09
+updated: 2026-12-29
 tags: [media, processing, transcription, vision]
-status: current
+status: historical
 ---
 
 # Media Processing Pipeline
+
+> **Historical.** An early design, kept for its reasoning. Parts of it were built differently or not at all, and
+> some files, endpoints and screens it names do not exist. What Omni does today: [`packages/media-processing/src/`](../../packages/media-processing/src/) and [`packages/api/src/plugins/media-processor.ts`](../../packages/api/src/plugins/media-processor.ts). To process old media again, use
+> `omni batch create --instance <id> --type time_based_batch --days <n> --force`.
 
 > Omni v2 processes media (audio, images, video, documents) to extract text content for LLM consumption. This enables AI agents to understand voice messages, images, and documents.
 

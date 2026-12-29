@@ -1,12 +1,15 @@
 ---
 title: "Agent Provider System"
 created: 2025-01-29
-updated: 2026-02-09
+updated: 2026-12-29
 tags: [architecture, providers, agents]
-status: current
+status: historical
 ---
 
 # Agent Provider System
+
+> **Historical.** An early design, kept for its reasoning. Parts of it were built differently or not at all, and
+> some files, endpoints and screens it names do not exist. What Omni does today: [`packages/core/src/providers/`](../../packages/core/src/providers/), the `/providers` routes in [[endpoints|API Endpoints]], and `omni providers --help`.
 
 > A flexible, multi-schema provider system that enables Omni to communicate with any AI agent backend.
 
