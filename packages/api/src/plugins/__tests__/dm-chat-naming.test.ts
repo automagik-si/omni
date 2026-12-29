@@ -445,39 +445,46 @@ describe('message-persistence DM naming (#1831)', () => {
     expect(chatsById.get('chat-new-1')?.name).toBe('Bob');
   });
 
-  test('history-sync outbound message (key.fromMe=true, no top-level isFromMe) does not stamp owner pushName onto chat, contact participant, or identity', async () => {
-    const { bus, fire } = captureBus();
-    const { services, participantCalls, identityCalls, chatsById } = makePersistenceHarness({});
-    await setupMessagePersistence(bus, services);
+  test.each([
+    ['without isFromMe, as sent before #1901', {}],
+    ['with isFromMe', { isFromMe: true, isHistorySync: true }],
+  ])(
+    'history-sync outbound message %s does not stamp owner pushName onto chat, contact participant, or identity',
+    async (_shape, flags) => {
+      const { bus, fire } = captureBus();
+      const { services, participantCalls, identityCalls, chatsById } = makePersistenceHarness({});
+      await setupMessagePersistence(bus, services);
 
-    await fire('message.received', {
-      id: 'evt-hist-1',
-      timestamp: Date.now(),
-      metadata: { instanceId: INSTANCE_ID, channelType: 'whatsapp-baileys', ingestMode: 'history-sync' },
-      payload: {
-        externalId: 'm-hist-1',
-        chatId: PHONE_JID,
-        from: '5511900001234', // WhatsApp history sync sets from = contactId even on fromMe messages
-        senderName: OWNER_NAME,
-        content: { type: 'text', text: 'my old sent msg' },
-        rawPayload: {
-          key: { remoteJid: PHONE_JID, fromMe: true, id: 'm-hist-1' },
-          pushName: OWNER_NAME,
-          messageTimestamp: 1765000030,
+      await fire('message.received', {
+        id: 'evt-hist-1',
+        timestamp: Date.now(),
+        metadata: { instanceId: INSTANCE_ID, channelType: 'whatsapp-baileys', ingestMode: 'history-sync' },
+        payload: {
+          externalId: 'm-hist-1',
+          chatId: PHONE_JID,
+          from: '5511900001234', // The contact: always before #1901, and still when the own JID is unknown
+          senderName: OWNER_NAME,
+          content: { type: 'text', text: 'my old sent msg' },
+          rawPayload: {
+            ...flags,
+            key: { remoteJid: PHONE_JID, fromMe: true, id: 'm-hist-1' },
+            pushName: OWNER_NAME,
+            messageTimestamp: 1765000030,
+          },
         },
-      },
-    });
+      });
 
-    expect(chatsById.get('chat-new-1')?.name).toBeNull();
-    // Contact's participant and identity must NEVER receive the owner's pushName
-    for (const call of participantCalls) {
-      expect(call.defaults.displayName).not.toBe(OWNER_NAME);
-    }
-    for (const call of identityCalls) {
-      expect(call.opts.displayName).not.toBe(OWNER_NAME);
-      expect(call.data.platformUsername).not.toBe(OWNER_NAME);
-    }
-  });
+      expect(chatsById.get('chat-new-1')?.name).toBeNull();
+      // Contact's participant and identity must NEVER receive the owner's pushName
+      for (const call of participantCalls) {
+        expect(call.defaults.displayName).not.toBe(OWNER_NAME);
+      }
+      for (const call of identityCalls) {
+        expect(call.opts.displayName).not.toBe(OWNER_NAME);
+        expect(call.data.platformUsername).not.toBe(OWNER_NAME);
+      }
+    },
+  );
 
   test('when raw-JID-named @lid DM gets canonicalId via message.received resolvedPhoneJid, its name is replaced by the known contact name', async () => {
     const { bus, fire } = captureBus();

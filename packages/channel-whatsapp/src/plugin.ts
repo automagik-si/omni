@@ -4712,8 +4712,9 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     await this.enrichHistoryMedia(instanceId, msg, content, syncState);
 
     const chatId = msg.key.remoteJid;
-    const { id: senderId } = fromJid(msg.key.fromMe ? chatId : msg.key.participant || chatId);
-    const isFromMe = msg.key.fromMe ?? false;
+    const isFromMe = msg.key.fromMe === true;
+    // As in live messages: the account is the sender of what it sent, not the contact or the group (#1901).
+    const { id: senderId } = fromJid(isFromMe ? this.getMeJid(instanceId) || chatId : msg.key.participant || chatId);
 
     const historyMessage: HistorySyncMessage = {
       externalId: msg.key.id,
@@ -4746,6 +4747,8 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       // Build rawPayload with chatName from cache
       const rawPayload: Record<string, unknown> = {
         ...(msg as unknown as Record<string, unknown>),
+        isFromMe, // The direction every consumer reads, as in live messages
+        isHistorySync: true, // Old messages never approve a login or act for the owner
       };
       if (content.localPath) rawPayload.mediaLocalPath = content.localPath;
       this.enrichPayloadWithChatName(rawPayload, instanceId, chatId);
@@ -4766,6 +4769,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
           mediaUrl: content.mediaUrl,
           mimeType: content.mimeType,
         },
+        senderInstanceId: this.resolveSenderInstanceId(instanceId, senderId, isFromMe),
         rawPayload,
         isHistorySync: true,
       });

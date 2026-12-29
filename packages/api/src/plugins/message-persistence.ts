@@ -143,13 +143,14 @@ function isOutboundRawPayload(rawPayload: Record<string, unknown> | undefined): 
 }
 
 /**
- * True for WhatsApp history-sync outbound messages where Baileys sets `key.fromMe = true`
- * without a top-level `isFromMe`, while `from` carries the contact's JID and `pushName`
- * carries the account owner's name. Stamping that `pushName` onto `from`'s identity or
- * participant row would poison the contact with the owner's name.
+ * True for outbound WhatsApp history-sync messages. Their `pushName` is the account owner's
+ * name, while `from` can be the contact: always before #1901 (no top-level `isFromMe` then),
+ * and still when the account's own JID is unknown. Stamping that name onto `from`'s identity
+ * or participant row would poison the contact with the owner's name.
  */
 function isHistorySyncFromMePayload(rawPayload: Record<string, unknown> | undefined): boolean {
-  return rawPayload?.isFromMe !== true && (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
+  if (rawPayload?.isFromMe === true) return rawPayload.isHistorySync === true;
+  return (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
 }
 
 export function resolveEffectiveChatName(params: {
@@ -931,6 +932,7 @@ function maybeUpdateRecency(
   payload: MessageReceivedPayload,
   platformTimestamp: Date,
   trustedTenantId: string | null,
+  isHistorySync: boolean,
 ): void {
   // Edits should not bump recency.
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
@@ -940,7 +942,7 @@ function maybeUpdateRecency(
   // Both writes are unawaited and outlive the handler transaction, so each opens
   // its own worker scope rather than inheriting one that is about to commit.
   runTenantWorkDb(services.db, trustedTenantId, () =>
-    services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe),
+    services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe, isHistorySync),
   ).catch((error) => {
     log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
   });
@@ -1325,6 +1327,7 @@ async function handleMessageReceived(
     payload,
     platformTimestamp ?? new Date(eventTimestamp),
     trustedTenantId,
+    isHistorySync,
   );
   return { chatUuid: chat.id, canonicalChatId: chat.canonicalId ?? null, personId: personId ?? null };
 }
