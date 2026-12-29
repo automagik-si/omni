@@ -238,6 +238,19 @@ describe('TTSService', () => {
       expect(voice).toBe('6WwXjDDEMyNmFG95zycZ');
     });
 
+    test('a voice from the environment wins over a built-in one stored at first start', async () => {
+      const original = process.env.ELEVENLABS_DEFAULT_VOICE;
+      process.env.ELEVENLABS_DEFAULT_VOICE = 'env-voice';
+      try {
+        for (const stored of ['JBFqnCBsd6RMkjVDRZzb', '6WwXjDDEMyNmFG95zycZ']) {
+          expect((await askedVoice({ 'elevenlabs.default_voice': stored })).voice).toBe('env-voice');
+        }
+        expect((await askedVoice({ 'elevenlabs.default_voice': 'my-voice' })).voice).toBe('my-voice');
+      } finally {
+        process.env.ELEVENLABS_DEFAULT_VOICE = original ?? '';
+      }
+    });
+
     test('a voice somebody chose is used as it is', async () => {
       expect((await askedVoice({ 'elevenlabs.default_voice': 'my-voice' })).voice).toBe('my-voice');
       expect((await askedVoice({}, 'JBFqnCBsd6RMkjVDRZzb')).voice).toBe('JBFqnCBsd6RMkjVDRZzb');
