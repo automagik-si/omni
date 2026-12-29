@@ -10,9 +10,9 @@ import { MessageService } from '../messages';
 function fixture() {
   const sqlite = new SQLite(':memory:');
   sqlite.exec(
-    'create table chats (id text, last_message_at text, last_message_preview text, message_count integer, updated_at text)',
+    'create table chats (id text, last_message_at text, last_message_preview text, last_message_from_me integer, message_count integer, updated_at text)',
   );
-  sqlite.exec("insert into chats values ('chat', null, null, 0, null)");
+  sqlite.exec("insert into chats values ('chat', null, null, null, 0, null)");
   const db = {
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
     insert: () => ({ values: (row: unknown) => ({ returning: async () => [row] }) }),
@@ -35,7 +35,7 @@ function fixture() {
   let id = 0;
   return {
     sqlite,
-    create: (source: MessageSource, at: string, text: string) =>
+    create: (source: MessageSource, at: string, text: string, isFromMe = false) =>
       new MessageService(db as unknown as Database, null).create({
         chatId: 'chat',
         externalId: String(++id),
@@ -43,10 +43,13 @@ function fixture() {
         messageType: 'text',
         textContent: text,
         platformTimestamp: new Date(at),
+        isFromMe,
       }),
     summary: () =>
       sqlite
-        .query('select last_message_at as at, last_message_preview as preview, message_count as count from chats')
+        .query(
+          'select last_message_at as at, last_message_preview as preview, last_message_from_me as mine, message_count as count from chats',
+        )
         .get(),
   };
 }
@@ -56,24 +59,24 @@ describe('history message chat summaries', () => {
     const f = fixture();
     try {
       await f.create('realtime', '2026-02-01', 'newest');
-      await f.create('sync', '2026-01-15', 'older');
+      await f.create('sync', '2026-01-15', 'older', true);
       await f.create('sync', '2026-01-01', 'oldest');
-      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', count: 3 });
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', mine: null, count: 3 });
       await f.create('sync', '2026-02-01', 'equal timestamp');
-      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', count: 4 });
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', mine: null, count: 4 });
       await f.create('realtime', '2026-01-20', 'live arrival');
-      expect(f.summary()).toEqual({ at: '2026-01-20T00:00:00.000Z', preview: 'live arrival', count: 5 });
+      expect(f.summary()).toEqual({ at: '2026-01-20T00:00:00.000Z', preview: 'live arrival', mine: null, count: 5 });
     } finally {
       f.sqlite.close();
     }
   });
-  test('history initializes an empty summary and advances both fields for a newer message', async () => {
+  test('history initializes an empty summary and advances time, text and direction for a newer message', async () => {
     const f = fixture();
     try {
       await f.create('sync', '2026-01-01', 'first');
-      expect(f.summary()).toEqual({ at: '2026-01-01T00:00:00.000Z', preview: 'first', count: 1 });
-      await f.create('sync', '2026-02-01', 'later');
-      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'later', count: 2 });
+      expect(f.summary()).toEqual({ at: '2026-01-01T00:00:00.000Z', preview: 'first', mine: 0, count: 1 });
+      await f.create('sync', '2026-02-01', 'later', true);
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'You: later', mine: 1, count: 2 });
     } finally {
       f.sqlite.close();
     }
