@@ -2,14 +2,18 @@
 /**
  * Repairs WhatsApp messages that a history sync stored as received although the account sent them (#1901).
  *
- *   DATABASE_URL=... bun packages/db/scripts/repair-history-direction.ts                       counts, changes nothing
- *   DATABASE_URL=... bun packages/db/scripts/repair-history-direction.ts --apply --keep FILE   repairs
- *   DATABASE_URL=... bun packages/db/scripts/repair-history-direction.ts --undo FILE           brings the old values back
+ *   export DATABASE_URL=...
+ *   bun packages/db/scripts/repair-history-direction.ts --database HOST:PORT/NAME                       counts only
+ *   bun packages/db/scripts/repair-history-direction.ts --database HOST:PORT/NAME --apply --keep FILE   repairs
+ *   bun packages/db/scripts/repair-history-direction.ts --database HOST:PORT/NAME --undo FILE           goes back
+ *
+ * `--database` must name the database that DATABASE_URL points to, because Bun also takes the address from a `.env`
+ * in the current folder.
  *
  * WhatsApp's own record of the direction is still in `raw_payload.key.fromMe`, so nothing is guessed. Repaired are
  * `messages.is_from_me` and its sender (the account, no longer the contact), `omni_events.direction`, and
- * `chats.last_message_from_me` where the repaired message is the one the chat shows last. Everything else stays,
- * `raw_payload` and `updated_at` included.
+ * `chats.last_message_from_me` where the chat's last message, and every newer one, is the account's. Everything else
+ * stays, `raw_payload` and `updated_at` included.
  *
  * FILE must not exist yet. It gets the old values before they change. It holds ids and phone numbers, no texts:
  * only its owner can read it; delete it when the repair stands.
@@ -21,17 +25,33 @@ import { closeSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs
 import { parseArgs } from 'node:util';
 import { type SQL, and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { type Database, chats, createDbHandle, instances, messages, omniEvents } from '../src';
+import {
+  type Database,
+  chats,
+  createDbHandle,
+  instances,
+  messages,
+  omniEvents,
+  persons,
+  platformIdentities,
+} from '../src';
 
 const BATCH = 500;
 
 const Sender = z.object({
   senderPlatformUserId: z.string().nullable(),
+  senderDisplayName: z.string().nullable(),
   senderPersonId: z.string().uuid().nullable(),
   senderPlatformIdentityId: z.string().uuid().nullable(),
 });
 const Kept = z.discriminatedUnion('table', [
-  z.object({ table: z.literal('messages'), id: z.string().uuid(), old: Sender, newSender: z.string().nullable() }),
+  z.object({
+    table: z.literal('messages'),
+    id: z.string().uuid(),
+    old: Sender,
+    newSender: z.string().nullable(),
+    newName: z.string().nullable(),
+  }),
   z.object({ table: z.literal('omni_events'), id: z.string().uuid() }),
   z.object({
     table: z.literal('chats'),
@@ -54,13 +74,18 @@ const wrongEvent = and(
   eq(omniEvents.direction, 'inbound'),
   sql`${omniEvents.rawPayload}->'key'->>'fromMe' = 'true'`,
 );
-/** The chat shows a message of that second as its last one, and `mine` holds for every message of that second. */
+/** The account's name as WhatsApp put it in the message; without one, the stored name was the contact's. */
+const ownName = sql<string | null>`left(${messages.rawPayload}->>'pushName', 255)`;
+/**
+ * `mine` holds for the message the chat shows last and for every newer one. Old history could move a chat back in
+ * time, so a contact may be waiting behind it.
+ */
 const shownLast = (mine: SQL) =>
   and(
     sql`${chats.lastMessageFromMe} IS NOT TRUE`,
     isNotNull(chats.lastMessageAt),
     sql`(SELECT bool_and(${mine}) FROM ${messages}
-         WHERE ${messages.chatId} = ${chats.id} AND ${messages.platformTimestamp} = ${chats.lastMessageAt})`,
+         WHERE ${messages.chatId} = ${chats.id} AND ${messages.platformTimestamp} >= ${chats.lastMessageAt})`,
   );
 
 const tally = sql<number>`count(*)`.mapWith(Number);
@@ -111,8 +136,10 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
       id: messages.id,
       chatId: messages.chatId,
       senderPlatformUserId: messages.senderPlatformUserId,
+      senderDisplayName: messages.senderDisplayName,
       senderPersonId: messages.senderPersonId,
       senderPlatformIdentityId: messages.senderPlatformIdentityId,
+      newName: ownName,
       newSender: sql<string | null>`split_part(split_part(${instances.ownerIdentifier}, '@', 1), ':', 1)`,
     })
     .from(messages)
@@ -124,12 +151,20 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
     .for('update', { of: messages });
   if (rows.length === 0) return { last: null, messages: 0, chats: 0 };
 
-  keep(rows.map(({ id, chatId: _, newSender, ...old }) => ({ table: 'messages', id, old, newSender })));
+  keep(
+    rows.map(({ id, chatId: _, newSender, newName, ...old }) => ({ table: 'messages', id, old, newSender, newName })),
+  );
   for (const newSender of new Set(rows.map((row) => row.newSender))) {
     const ids = rows.filter((row) => row.newSender === newSender).map((row) => row.id);
     await tx
       .update(messages)
-      .set({ isFromMe: true, senderPlatformUserId: newSender, senderPersonId: null, senderPlatformIdentityId: null })
+      .set({
+        isFromMe: true,
+        senderPlatformUserId: newSender,
+        senderDisplayName: ownName,
+        senderPersonId: null,
+        senderPlatformIdentityId: null,
+      })
       .where(inArray(messages.id, ids));
   }
 
@@ -167,7 +202,13 @@ async function repairEvents(tx: Tx, after: string, keep: (rows: Kept[]) => void)
 async function apply(db: Database, file: string) {
   const handle = openSync(file, 'wx', 0o600);
   const keep = (rows: Kept[]) => {
-    writeSync(handle, rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    const bytes = Buffer.from(rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    // One write may take only a part, for example on a full disk; the next one then throws, before the commit.
+    for (let at = 0; at < bytes.length; ) {
+      const written = writeSync(handle, bytes, at);
+      if (written <= 0) throw new Error(`Could not write the old values to ${file}.`);
+      at += written;
+    }
     fsyncSync(handle);
   };
   const done = { messages: 0, events: 0, chats: 0 };
@@ -201,17 +242,25 @@ function putBack(tx: Tx, row: Kept) {
   if (row.table === 'messages')
     return tx
       .update(messages)
-      .set({ isFromMe: false, ...row.old })
+      .set({
+        isFromMe: false,
+        senderPlatformUserId: row.old.senderPlatformUserId,
+        senderDisplayName: row.old.senderDisplayName,
+        // A person or identity can be deleted since; the rest of the message still comes back.
+        senderPersonId: sql`(SELECT id FROM ${persons} WHERE id = ${row.old.senderPersonId})`,
+        senderPlatformIdentityId: sql`(SELECT id FROM ${platformIdentities} WHERE id = ${row.old.senderPlatformIdentityId})`,
+      })
       .where(
         and(
           eq(messages.id, row.id),
           eq(messages.isFromMe, true),
           sql`${messages.senderPlatformUserId} IS NOT DISTINCT FROM ${row.newSender}`,
+          sql`${messages.senderDisplayName} IS NOT DISTINCT FROM ${row.newName}`,
           sql`${messages.senderPersonId} IS NULL`,
           sql`${messages.senderPlatformIdentityId} IS NULL`,
         ),
       )
-      .returning({ id: messages.id });
+      .returning({ person: messages.senderPersonId, identity: messages.senderPlatformIdentityId });
   if (row.table === 'chats')
     return tx
       .update(chats)
@@ -226,23 +275,36 @@ function putBack(tx: Tx, row: Kept) {
 }
 
 async function undo(db: Database, file: string) {
-  // The whole file is read and checked before the first change.
-  const rows = readFileSync(file, 'utf8')
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => Kept.parse(JSON.parse(line)));
+  // The whole file is read and checked before the first change. Only a stopped repair leaves a last line without its
+  // end, and what that line stood for was never changed.
+  const lines = readFileSync(file, 'utf8').split('\n').slice(0, -1);
+  const rows = lines.map((line) => Kept.parse(JSON.parse(line)));
+  if (rows.length === 0) throw new Error(`${file} holds no old values.`);
   const back = await db.transaction(async (tx) => {
-    let n = 0;
-    for (const row of rows) n += (await putBack(tx, row)).length;
-    return n;
+    const done = { rows: 0, senderGone: 0 };
+    for (const row of rows) {
+      const [result] = await putBack(tx, row);
+      if (!result) continue;
+      done.rows++;
+      if (row.table !== 'messages' || !('person' in result)) continue;
+      const { senderPersonId, senderPlatformIdentityId } = row.old;
+      if (result.person !== senderPersonId || result.identity !== senderPlatformIdentityId) done.senderGone++;
+    }
+    return done;
   });
-  console.log(`Brought back: ${back}`);
-  console.log(`  left alone, changed since: ${rows.length - back}`);
+  console.log(`Brought back: ${back.rows}`);
+  console.log(`  without their old sender, deleted since: ${back.senderGone}`);
+  console.log(`  left alone, not repaired or changed since: ${rows.length - back.rows}`);
 }
 
 async function main() {
   const { values } = parseArgs({
-    options: { apply: { type: 'boolean' }, keep: { type: 'string' }, undo: { type: 'string' } },
+    options: {
+      database: { type: 'string' },
+      apply: { type: 'boolean' },
+      keep: { type: 'string' },
+      undo: { type: 'string' },
+    },
     strict: true,
   });
   if (values.apply ? !values.keep || values.undo : values.keep)
@@ -251,6 +313,11 @@ async function main() {
     );
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error('Set DATABASE_URL to the database you mean. There is no default.');
+  const { host, pathname } = new URL(url);
+  if (values.database !== `${host}${pathname}`)
+    throw new Error(
+      `DATABASE_URL points to ${host}${pathname}. If you mean that one, add --database ${host}${pathname}`,
+    );
 
   const { db, close } = createDbHandle({ url, maxConnections: 1 });
   try {
