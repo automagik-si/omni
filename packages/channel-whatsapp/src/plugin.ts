@@ -2057,6 +2057,11 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       throttleMs: (streamOpts.streamThrottleMs as number) ?? undefined,
       // Streamed replies bypass sendMessage(); without this their echo dispatches the agent again (#1248)
       onSent: (messageId) => this.trackSentMessageId(instanceId, messageId),
+      // ...and without this they are never journaled or stored (#1891)
+      onDelivered: (messageId, text, replyTo) => {
+        const message: OutgoingMessage = { to: chatId, content: { type: 'text', text }, replyTo };
+        return this.emitMessageSent(this.buildSentEventPayload(instanceId, messageId, jid, message, message));
+      },
     });
   }
 
