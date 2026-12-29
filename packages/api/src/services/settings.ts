@@ -29,6 +29,7 @@ import { type GlobalSetting, type SettingValueType, globalSettings, settingChang
 import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm';
 import { openCredentialField, sealCredentialField } from '../tenancy/sealed-credentials';
 import { currentTenantScope } from '../tenancy/tenant-scope';
+import { ELEVENLABS_DEFAULT_VOICE_ID } from './tts';
 
 const log = createLogger('settings');
 
@@ -56,8 +57,8 @@ const DEFAULT_SETTINGS: Array<{
     category: 'tts',
     valueType: 'string',
     isSecret: false,
-    description: 'Default ElevenLabs voice ID',
-    defaultValue: 'JBFqnCBsd6RMkjVDRZzb',
+    description: 'Default ElevenLabs voice ID. The built-in one needs a paid ElevenLabs plan',
+    defaultValue: ELEVENLABS_DEFAULT_VOICE_ID,
   },
   {
     key: 'elevenlabs.default_model',

@@ -67,7 +67,7 @@ export function createSpeakCommand(): Command {
       .argument('<text>', 'Text to convert to speech')
       .option('--provider <name>', 'TTS provider (gemini, openai, elevenlabs). Default: server config.')
       .option('--model <model>', 'TTS model override (provider-specific)')
-      .option('--voice <name>', 'Voice identifier (e.g. Kore for Gemini, JBFqn... for ElevenLabs)')
+      .option('--voice <name>', 'Voice identifier (e.g. Kore for Gemini, 6WwXj... for ElevenLabs)')
       .option('--style <prompt>', 'Style prompt prepended to text (Gemini only, e.g. "Say cheerfully")')
       .option('--instructions <text>', 'Provider-native speaking instructions')
       .option('--tone <text>', 'Tone guidance')

@@ -43,6 +43,11 @@ export interface TTSResult {
 const ELEVENLABS_API_URL = 'https://api.elevenlabs.io/v1/text-to-speech';
 const ELEVENLABS_VOICES_URL = 'https://api.elevenlabs.io/v1/voices';
 
+/** Used when nobody chose a voice: Eldrin, from the Voice Library, which needs a paid ElevenLabs plan over the API. */
+export const ELEVENLABS_DEFAULT_VOICE_ID = '6WwXjDDEMyNmFG95zycZ';
+/** The built-in voice of today and George, who was it until ElevenLabs retired him on 2026-12-31. */
+const BUILT_IN_VOICE_IDS = [ELEVENLABS_DEFAULT_VOICE_ID, 'JBFqnCBsd6RMkjVDRZzb'];
+
 /** Simplified voice info returned from listVoices */
 export interface TTSVoice {
   voiceId: string;
@@ -149,16 +154,15 @@ export class TTSService {
     // `process.env.X = undefined` sets the literal string "undefined", so an absent
     // voice arrives as that string. Treat it as unset, otherwise the request goes to
     // `/text-to-speech/undefined` instead of the default voice.
-    const configuredVoice = await this.settings.getString(
-      'elevenlabs.default_voice',
-      'ELEVENLABS_DEFAULT_VOICE',
-      'JBFqnCBsd6RMkjVDRZzb',
-    );
-    const defaultVoice = !configuredVoice || configuredVoice === 'undefined' ? undefined : configuredVoice;
+    const configuredVoice = await this.settings.getString('elevenlabs.default_voice', 'ELEVENLABS_DEFAULT_VOICE');
+    // First start stores the built-in voice as a setting, so a stored built-in one means nobody chose.
+    const isChosen = (voice?: string) => voice && voice !== 'undefined' && !BUILT_IN_VOICE_IDS.includes(voice);
+    const defaultVoice =
+      [configuredVoice, process.env.ELEVENLABS_DEFAULT_VOICE].find(isChosen) ?? ELEVENLABS_DEFAULT_VOICE_ID;
     const configuredModel = await this.settings.getString('elevenlabs.default_model', undefined, 'eleven_v3');
     const defaultModel = !configuredModel || configuredModel === 'undefined' ? undefined : configuredModel;
 
-    const voiceId = options?.voiceId || defaultVoice || 'JBFqnCBsd6RMkjVDRZzb';
+    const voiceId = options?.voiceId || defaultVoice;
     const modelId = options?.modelId || defaultModel || 'eleven_v3';
     const stability = options?.stability ?? 0.5;
     const similarityBoost = options?.similarityBoost ?? 0.75;
@@ -212,9 +216,13 @@ export class TTSService {
 
     if (!response.ok) {
       const errorBody = await response.text().catch(() => 'Unknown error');
+      const voiceRefused = voiceId === ELEVENLABS_DEFAULT_VOICE_ID && [400, 402, 403, 404].includes(response.status);
+      const hint = voiceRefused
+        ? '. If your plan has no access to this voice (it needs a paid one), choose another, for example in elevenlabs.default_voice.'
+        : '';
       throw new OmniError({
         code: ERROR_CODES.CHANNEL_SEND_FAILED,
-        message: `ElevenLabs API error (${response.status}): ${errorBody}`,
+        message: `ElevenLabs API error (${response.status}): ${errorBody}${hint}`,
         context: { voiceId, modelId: settings.modelId, status: response.status },
         recoverable: response.status >= 500,
       });
