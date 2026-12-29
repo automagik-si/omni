@@ -7,6 +7,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import type { ChannelRegistry } from '@omni/channel-sdk';
 import type { Database } from '@omni/db';
 import { Hono } from 'hono';
+import { applyWhatsAppBaileysOptions } from '../../../lib/whatsapp-baileys-connection';
 import { InstanceMonitor, buildInstanceConnectOptions, reconnectWithPool } from '../../../plugins/instance-monitor';
 import type { AppVariables } from '../../../types';
 import { instancesRoutes } from '../instances';
@@ -80,6 +81,12 @@ describe('saved WhatsApp connection settings (#1683)', () => {
     });
     expect(res.status).toBe(201);
     expect(connect.mock.calls[0]?.[1].options).toMatchObject({ downloadMediaOnSync: true, whatsapp: SAVED });
+  });
+
+  test('what a connect request names itself wins over the saved value', () => {
+    const options: Record<string, unknown> = { whatsapp: { syncFullHistory: false } };
+    applyWhatsAppBaileysOptions(options, row);
+    expect(options.whatsapp).toEqual({ ...SAVED, syncFullHistory: false });
   });
 
   test('other channels do not get them', () => {
