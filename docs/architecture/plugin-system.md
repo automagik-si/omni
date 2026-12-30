@@ -1,12 +1,15 @@
 ---
 title: "Plugin System"
 created: 2025-01-29
-updated: 2026-02-09
+updated: 2026-12-29
 tags: [architecture, plugins, channels]
-status: current
+status: historical
 ---
 
 # Plugin System
+
+> **Historical.** An early design, kept for its reasoning. Parts of it were built differently or not at all, and
+> some files, endpoints and screens it names do not exist. What Omni does today: [`packages/channel-sdk/src/`](../../packages/channel-sdk/src/) and the channel packages beside it.
 
 > The plugin system enables true plug-and-play channel integration. Adding a new messaging platform requires zero changes to core code.
 

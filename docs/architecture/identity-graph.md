@@ -1,12 +1,15 @@
 ---
 title: "Identity Graph (Omnipresence)"
 created: 2025-01-29
-updated: 2026-02-09
+updated: 2026-12-29
 tags: [architecture, identity, persons]
-status: current
+status: historical
 ---
 
 # Identity Graph (Omnipresence)
+
+> **Historical.** An early design, kept for its reasoning. Parts of it were built differently or not at all, and
+> some files, endpoints and screens it names do not exist. What Omni does today: [`packages/api/src/services/persons.ts`](../../packages/api/src/services/persons.ts), the `/persons` routes in [[endpoints|API Endpoints]], and `omni persons --help`.
 
 > The Identity Graph is the foundation of Omni's omnipresence vision - one unified identity for a person across all messaging platforms.
 

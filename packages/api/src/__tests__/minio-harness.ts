@@ -2,7 +2,7 @@
  * Shared MinIO test harness.
  *
  * The remote-media integration tests each need a real `minio/minio` server. Run
- * per-file they can afford one container apiece, but the `pre-push` gate runs the
+ * per-file they can afford one container apiece, but a full test run puts the
  * whole suite in ONE `bun test` process, so four `beforeAll`s racing to start
  * four containers concurrently starve Docker and blow the readiness deadline.
  *
@@ -120,7 +120,7 @@ export function minioIntegrationEnabled(): boolean {
   // Explicit opt-out, honoured anywhere. A dev box whose Docker cannot publish
   // ports (no bridge networking) starts the container fine and then waits out
   // the full 120s readiness budget — once per suite. Six suites is ~12min of
-  // pre-push spent proving the same thing.
+  // a full run spent proving the same thing.
   if (process.env.MINIO_INTEGRATION === '0') return false;
   if (!dockerAvailable()) return false;
   if (process.env.CI === 'true' && process.env.MINIO_INTEGRATION !== '1') return false;
@@ -598,7 +598,7 @@ export class MinioContainerLifecycle {
 /**
  * How old a labeled container must be before another session may reap it.
  * A live suite run holds its container for a few minutes at most (readiness
- * budget is 120s, the suites themselves finish well inside pre-push), so half
+ * budget is 120s, the suites themselves finish well inside a full run), so half
  * an hour of age means the owning process is long gone — while a concurrent
  * agent's freshly started container is never touched. Deliberately KEPT at
  * 30 min after #999: with the afterAll teardown in place, leaks only come

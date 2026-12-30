@@ -7,7 +7,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0 License" /></a>
   <img src="https://img.shields.io/badge/runtime-Bun-f9f1e1?style=flat-square&logo=bun" alt="Bun" />
-  <img src="https://img.shields.io/badge/version-2.261211.2-8b5cf6?style=flat-square" alt="v2.261211.2" />
+  <a href="https://github.com/automagik-si/omni/releases/latest"><img src="https://img.shields.io/github/v/release/automagik-si/omni?style=flat-square&color=8b5cf6" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/event%20bus-NATS%20JetStream-27AAE1?style=flat-square" alt="NATS JetStream" />
   <img src="https://img.shields.io/badge/journal-PostgreSQL-336791?style=flat-square" alt="PostgreSQL" />
 </p>
@@ -115,7 +115,7 @@ omni auth login --api-key <your-api-key>
 
 # WhatsApp (Baileys) — scan QR (use whatsapp-business for Meta Cloud API)
 omni instances create --name "my-whatsapp" --channel whatsapp-baileys
-omni instances qr <id> --watch
+omni instances qr <id>
 
 # Discord — connect bot
 omni instances create --name "my-discord" --channel discord --discord-token <discord-bot-token>
@@ -180,7 +180,7 @@ omni automations create --name "notify" \
 # Route important senders to a dedicated agent
 omni automations create --name "priority-route" \
   --trigger "message.received" \
-  --condition '{"field":"payload.from","op":"in","value":["+15555550100"]}' \
+  --condition '[{"field":"from","operator":"eq","value":"<sender-id>"}]' \
   --action call_agent --agent-id "priority-handler" --provider-id <provider-id>
 ```
 
@@ -254,6 +254,11 @@ packages/
 ├── channel-internal/          # In-process agent-to-agent routing
 ├── media-processing/          # Media sync and extraction
 ├── voice-client/              # Voice transport/codec library
+├── audio-decode-shim/         # Audio decoding for the bundled build
+├── connect/                   # Browser sign-in for an Omni and its owner
+├── connector-sdk/             # Connector building blocks
+├── connector-clickup/         # ClickUp connector
+├── connector-github/          # GitHub connector
 ├── sdk/                       # TypeScript SDK
 ├── sdk-go/                    # Go SDK
 └── sdk-python/                # Python SDK
@@ -280,7 +285,7 @@ omni send --instance <id> --to "+15555550100" --presence typing
 
 # Conversations & search
 omni chats list --unread --sort unread
-omni chats messages <chat-id> --limit 20 --rich
+omni chats messages <chat-id> --limit 20
 omni chats archive <chat-id>
 omni chats participants <chat-id> --add "+15555550100"
 omni messages search "meeting tomorrow" --instance <id> --limit 10
@@ -289,7 +294,7 @@ omni messages read --chat <chat-id> --instance <id>
 # Instances (run `omni instances --help` for channel-specific commands)
 omni instances list
 omni instances create --name "work-whatsapp" --channel whatsapp-baileys
-omni instances qr <id> --watch
+omni instances qr <id>
 omni instances create --name "ops-slack" --channel slack --slack-bot-token <bot-token> --slack-app-token <app-token>
 omni instances connect <id>
 omni instances sync <id> --type all --depth 30
@@ -345,7 +350,7 @@ omni schedule cancel <id>
 # Platform multitenancy (requires OMNI_MULTITENANCY_ENABLED=true and PLATFORM credential)
 omni tenants create --slug acme --name "Acme" --max-key-ttl 7776000 --max-key-rate 100 --max-key-budget 1000 --reason "onboarding"
 omni tenants keys issue-root <tenant-id> --principal <uuid> --membership <uuid> --role tenant-owner \
-  --name root --scopes "tenant:*" --expires 2026-12-01 --rate-limit 100 --budget 1000 --reason "bootstrap"
+  --name root --scopes "tenant:*" --expires <ISO time, at most 90 days ahead> --rate-limit 100 --budget 1000 --reason "bootstrap"
 omni multitenancy status
 ```
 
@@ -377,7 +382,7 @@ omni events replay --start --since 2024-01-01
 omni journey show <correlation-id>              # per-message latency timeline
 omni batch create --instance <id> --type targeted_chat_sync --chat <chat-id>
 omni resync --instance <id>                     # history backfill
-omni logs list --level error --limit 50
+omni logs error --limit 50
 omni dead-letters list --limit 20
 ```
 
@@ -412,7 +417,7 @@ await omni.messages.send({
 ```
 
 - **TypeScript (`@omni/sdk`)** is the primary maintained SDK.
-- **Go and Python** generated clients live in `packages/sdk-go` and `packages/sdk-python`. Regenerate after API changes with `make sdk-generate`.
+- **Go and Python** generated clients live in `packages/sdk-go` and `packages/sdk-python`. After API changes, regenerate the TypeScript types with `make sdk-generate`, and these two with `bun run generate:sdk-go` and `bun run generate:sdk-python`.
 
 <details>
 <summary>Channel SDK — build custom channel plugins</summary>

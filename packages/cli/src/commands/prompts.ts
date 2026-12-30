@@ -58,7 +58,9 @@ export function createPromptsCommand(): Command {
           };
         });
 
-        output.list(items, { emptyMessage: 'No prompt settings found. Run `make restart-api` to seed them.' });
+        output.list(items, {
+          emptyMessage: 'No prompt settings found. Run `omni restart` on the computer that runs Omni to create them.',
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         output.error(`Failed to list prompts: ${message}`);
@@ -120,7 +122,7 @@ export function createPromptsCommand(): Command {
           key: result.key,
           updatedAt: result.updatedAt,
         });
-        output.info('Run `make restart-api` to apply the change.');
+        output.info('Run `omni restart` on the computer that runs Omni to apply the change.');
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         output.error(`Failed to set prompt: ${message}`);
@@ -139,7 +141,7 @@ export function createPromptsCommand(): Command {
         await client.settings.set(key, null, 'Reset to code default');
 
         output.success(`Prompt '${name}' reset to code default`);
-        output.info('Run `make restart-api` to apply the change.');
+        output.info('Run `omni restart` on the computer that runs Omni to apply the change.');
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         output.error(`Failed to reset prompt: ${message}`);

@@ -266,7 +266,7 @@ omni instances update <id> --agent-timeout 90  # Update
 omni instances delete <id>                  # Delete
 omni instances status <id>                  # Connection status
 omni instances qr <id>                     # Show QR code
-omni instances qr <id> --terminal          # Display in terminal
+omni instances qr <id> --no-watch          # Show it once, without refreshing
 omni instances pair <id> --phone +5511999  # Pairing code auth
 omni instances connect <id>                # Connect
 omni instances disconnect <id>             # Disconnect
@@ -656,10 +656,10 @@ omni journey summary                       # Aggregated journey metrics
 ```bash
 omni access list                           # List rules
 omni access list --instance <id>           # Filter by instance
-omni access create deny ...               # Create deny rule
-omni access create allow ...              # Create allow rule
+omni access create --type deny ...        # Create deny rule
+omni access create --type allow ...       # Create allow rule
 omni access delete <id>                   # Delete rule
-omni access check <instance> <user>       # Check access
+omni access check --instance <id> --user <id>  # Check access
 ```
 
 ## Settings
@@ -675,7 +675,7 @@ omni settings set GROQ_API_KEY gsk_...    # Set setting
 
 ```bash
 omni status                                # API health check
-omni auth validate                        # Validate API key
+omni auth status                          # Check the saved API key
 omni start / stop / restart               # Manage local services (API + NATS)
 omni doctor                               # Diagnose/repair embedded runtime
 omni logs                                 # View recent logs

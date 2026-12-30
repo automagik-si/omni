@@ -20,11 +20,11 @@
  * non-echoing path; the prompt is the convenience path.
  */
 
-import { createInterface } from 'node:readline';
 import type { OmniClient } from '@omni/sdk';
 import { Command } from 'commander';
 import { getClient } from '../client.js';
 import * as output from '../output.js';
+import { promptLine } from '../prompt.js';
 import { resolveInstanceId } from '../resolve.js';
 
 // ---------------------------------------------------------------------------
@@ -98,22 +98,6 @@ async function readStdinText(): Promise<string> {
     chunks.push(Buffer.from(chunk));
   }
   return Buffer.concat(chunks).toString('utf-8');
-}
-
-/**
- * Ask one question. The readline interface writes to **stderr** so stdout
- * carries only command output (and stays a valid JSON document in `--json`).
- */
-async function promptLine(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    const answer = await new Promise<string>((resolve) => {
-      rl.question(`${question}: `, resolve);
-    });
-    return answer.trim();
-  } finally {
-    rl.close();
-  }
 }
 
 /** Best-effort browser launch; `false` means "print the URL and let the operator click". */

@@ -1,7 +1,7 @@
 ---
 title: "Omni v2 Knowledge Base"
 created: 2025-01-29
-updated: 2026-09-08
+updated: 2026-12-29
 tags: [index, docs]
 status: current
 ---
@@ -36,7 +36,7 @@ docs/
 ├── runbooks/               # Operator recipes (webhook sources, consumers, governance)
 ├── sdk/                    # SDK generation & usage
 ├── templates/              # Note templates
-└── ui/                     # Dashboard components
+└── ui/                     # Dashboard components (historical)
 ```
 
 ## Decisions
@@ -53,7 +53,7 @@ there, not in the tables below.
 |----------|-------------|--------|
 | [[api/endpoints\|API Endpoints]] | Complete v2 REST API reference — all route modules | ✅ current |
 | [[api/design\|API Design]] | Design principles, auth/scopes, errors, pagination | ✅ current |
-| [[api/internal\|Internal API]] | Localhost-only service-to-service endpoints | ✅ current |
+| [[api/internal\|Internal API]] | The one endpoint that only answers on the same computer | ✅ current |
 | [[api/v1-compatibility-layer\|V1 Compatibility Layer]] | v1 → v2 endpoint mapping for UI migration | 🗄️ historical |
 
 ### Architecture
@@ -63,12 +63,12 @@ there, not in the tables below.
 | [[overview\|Architecture Overview]] | System components, request flows, deployment | ✅ current |
 | [[event-system\|Event System]] | Event journal, schema registry, causality, durable consumers, replay | ✅ current |
 | [[connector-contract\|Connector Contract]] | Webhook-source lifecycle: signatures, idempotency, heartbeats | ✅ current |
-| [[identity-graph\|Identity Graph]] | Cross-platform identity resolution and merging | ✅ current |
+| [[identity-graph\|Identity Graph]] | Cross-platform identity resolution and merging | 🗄️ historical |
 | [[adr-0003-lid-first-identity\|ADR-LID-0003: LID-First Identity]] | Decision record for LID-first identity keying | see the [RFC index](rfcs/README.md) |
 | [[actor-model\|Actor Model]] | Actor-based concurrency notes | ✅ current |
 | [[a2a-implementation\|A2A Implementation]] | Agent-to-agent channel design | ✅ current |
-| [[plugin-system\|Plugin System]] | Channel plugin SDK, lifecycle, capabilities | ✅ current |
-| [[provider-system\|Provider System]] | AI agent provider configuration | ✅ current |
+| [[plugin-system\|Plugin System]] | Channel plugin SDK, lifecycle, capabilities | 🗄️ historical |
+| [[provider-system\|Provider System]] | AI agent provider configuration | 🗄️ historical |
 
 ### Channels
 
@@ -118,13 +118,14 @@ Release/upgrade runbooks (`upgrade-*.md`, `public-launch-readiness.md`) also liv
 
 | Document | Description | Status |
 |----------|-------------|--------|
-| [[processing\|Media Processing]] | Audio transcription, image/video description, document extraction | ✅ current |
+| [[openai-compatible-server\|OpenAI-Compatible Media Server]] | Transcription and image description on a server of your own, and pairing with it | ✅ current |
+| [[processing\|Media Processing]] | Audio transcription, image/video description, document extraction | 🗄️ historical |
 
 ### SDK
 
 | Document | Description | Status |
 |----------|-------------|--------|
-| [[auto-generation\|SDK Auto-Generation]] | OpenAPI → TypeScript/Go/Python SDK generation | ✅ current |
+| [[auto-generation\|SDK Auto-Generation]] | OpenAPI → TypeScript/Go/Python SDK generation | 🗄️ historical |
 | [[typescript-sdk\|TypeScript SDK]] | TypeScript SDK usage and API | ✅ current |
 
 ### Migration
@@ -154,7 +155,7 @@ Release/upgrade runbooks (`upgrade-*.md`, `public-launch-readiness.md`) also liv
 
 | Document | Description | Status |
 |----------|-------------|--------|
-| [[components\|UI Components]] | Component specifications for v2 dashboard | 📝 draft |
+| [[components\|UI Components]] | Component specifications for v2 dashboard | 🗄️ historical |
 
 ### Research
 

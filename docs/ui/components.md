@@ -1,12 +1,15 @@
 ---
 title: "UI Component Specifications"
 created: 2025-01-29
-updated: 2026-02-09
+updated: 2026-12-29
 tags: [ui, components, react]
-status: draft
+status: historical
 ---
 
 # UI Component Specifications
+
+> **Historical.** An early design, kept for its reasoning. Parts of it were built differently or not at all, and
+> some files, endpoints and screens it names do not exist. What Omni does today: the API serves no dashboard. Omni's screens are in the Automagik desktop app, see the README.
 
 > Detailed specifications for UI components that don't exist in v1 or need significant changes for v2.
 

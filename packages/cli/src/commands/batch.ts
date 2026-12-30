@@ -14,6 +14,7 @@ import type { BatchJobType, CostEstimate, OmniClient, ProcessableContentType } f
 import { Command } from 'commander';
 import { getClient } from '../client.js';
 import * as output from '../output.js';
+import { personAt, promptLine } from '../prompt.js';
 import { resolveBatchJobId } from '../resolve.js';
 
 // ============================================================================
@@ -35,7 +36,8 @@ interface CreateOptions {
   limit?: number;
   contentTypes?: string;
   force?: boolean;
-  noConfirm?: boolean;
+  /** false with --no-confirm */
+  confirm?: boolean;
   delayMin?: number;
   delayMax?: number;
 }
@@ -166,7 +168,12 @@ async function handleList(client: OmniClient, options: ListOptions): Promise<voi
 }
 
 /** Create a batch job */
-async function handleCreate(client: OmniClient, options: CreateOptions): Promise<void> {
+export async function handleCreate(
+  client: OmniClient,
+  options: CreateOptions,
+  /** The person at the terminal; absent when nobody is there. */
+  person?: { show: (text: string) => void; ask: (question: string) => Promise<string> },
+): Promise<void> {
   // Validate required options based on type
   if (options.type === 'targeted_chat_sync' && !options.chat) {
     output.error('--chat is required for targeted_chat_sync jobs');
@@ -181,7 +188,7 @@ async function handleCreate(client: OmniClient, options: CreateOptions): Promise
   const contentTypes = parseContentTypes(options.contentTypes);
 
   // First, get an estimate
-  if (!options.noConfirm) {
+  if (options.confirm !== false) {
     output.info('Estimating job scope...');
 
     try {
@@ -194,20 +201,23 @@ async function handleCreate(client: OmniClient, options: CreateOptions): Promise
         contentTypes,
       });
 
-      // biome-ignore lint/suspicious/noConsole: CLI output
-      console.log(`\n${formatEstimate(estimate)}\n`);
+      // The person reads the estimate where the question comes, also when stdout goes to a file.
+      (person?.show ?? output.info)(`\n${formatEstimate(estimate)}\n`);
 
       if (estimate.totalItems === 0) {
         output.info('No items to process. Job not created.');
         return;
       }
-
-      // Auto-confirm for CLI usage (user can pipe yes if needed)
-      output.info('Creating job...');
     } catch (err) {
-      output.warn(`Could not estimate: ${err instanceof Error ? err.message : 'Unknown error'}`);
-      output.info('Proceeding with job creation...');
+      (person?.show ?? output.warn)(`Could not estimate: ${err instanceof Error ? err.message : 'Unknown error'}`);
     }
+
+    // A job can cost money (transcription), so ask when somebody is there to answer.
+    if (person && !/^y(es)?$/i.test(await person.ask('Create this job? [y/N]'))) {
+      output.info('Job not created.');
+      return;
+    }
+    output.info('Creating job...');
   }
 
   // Create the job
@@ -354,11 +364,19 @@ export function createBatchCommand(): Command {
     .option('--force', 'Re-process items that already have content')
     .option('--delay-min <ms>', 'Min random delay between items in ms (default: 1000)', Number.parseInt)
     .option('--delay-max <ms>', 'Max random delay between items in ms (default: 3000)', Number.parseInt)
-    .option('--no-confirm', 'Skip confirmation prompt')
+    .option('--no-confirm', 'Create the job without the estimate and the question')
     .action(async (options: CreateOptions) => {
       const client = getClient();
       try {
-        await handleCreate(client, options);
+        const screen = personAt();
+        await handleCreate(
+          client,
+          options,
+          screen && {
+            show: (text) => void screen.write(`${text}\n`),
+            ask: (question) => promptLine(question, process.stdin, screen),
+          },
+        );
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         output.error(`Failed to create job: ${message}`);
