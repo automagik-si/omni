@@ -12,7 +12,7 @@
  *
  * WhatsApp's own record of the direction is still in `raw_payload.key.fromMe`, so nothing is guessed. Repaired are
  * `messages.is_from_me` and its sender, `omni_events.direction`, and `chats.last_message_from_me` where the chat's last
- * message, and every newer one, is the account's. Everything else stays, `raw_payload` and `updated_at` included.
+ * message, and every newer one, was stored wrongly this way. Everything else stays, `raw_payload` and `updated_at` included.
  *
  * The new sender is the one in WhatsApp's record, which has it in groups. Elsewhere it is empty, as in every message
  * sent through Omni: another account may have been connected then, so today's number would be a guess.
@@ -26,7 +26,7 @@
  */
 import { closeSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { type SQLWrapper, and, asc, eq, gt, gte, inArray, isNotNull, lt, notInArray, sql } from 'drizzle-orm';
+import { type SQLWrapper, and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { type Database, chats, createDbHandle, messages, omniEvents, persons, platformIdentities } from '../src';
 
@@ -52,9 +52,8 @@ const Kept = z.discriminatedUnion('table', [
     table: z.literal('chats'),
     id: z.string().uuid(),
     old: z.boolean().nullable(),
-    lastMessageAt: z.coerce.date(),
-    /** The account's messages from the last second on that were stored rightly before: they say nothing new to an undo. */
-    alreadyMine: z.array(z.string().uuid()),
+    /** As PostgreSQL writes it: a JavaScript date would lose the microseconds. */
+    lastMessageAt: z.string().datetime({ offset: true }),
   }),
 ]);
 type Kept = z.infer<typeof Kept>;
@@ -84,12 +83,14 @@ const ownSender = sql<
  * WhatsApp's record says "sent by the account" for the message the chat shows last and for every newer one. Old history
  * could move a chat back in time, so a contact may be waiting behind it. The account's edit of an older message is
  * stored as a row of its own, without that record: it answers nobody, so such a chat stays as it is. Nor does a message
- * that was deleted.
+ * that was deleted. A message among them that is stored rightly leaves the chat to Omni, which stores a new message first
+ * and turns the chat's side a moment later. Look before the messages are repaired.
  */
 const shownLast = and(
   sql`${chats.lastMessageFromMe} IS NOT TRUE`,
   isNotNull(chats.lastMessageAt),
-  sql`(SELECT bool_and(coalesce(${sentByAccount(messages.rawPayload)}, false) AND ${messages.deletedAt} IS NULL)
+  sql`(SELECT bool_and(coalesce(${sentByAccount(messages.rawPayload)}, false) AND NOT ${messages.isFromMe}
+                       AND ${messages.deletedAt} IS NULL)
        FROM ${messages}
        WHERE ${messages.chatId} = ${chats.id} AND ${messages.platformTimestamp} >= ${chats.lastMessageAt})`,
 );
@@ -159,6 +160,23 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
   keep(
     rows.map(({ id, chatId: _, newSender, newName, ...old }) => ({ table: 'messages', id, old, newSender, newName })),
   );
+  // Locked first, looked at after: a message that Omni was still storing in one of these chats counts too.
+  const inThese = inArray(chats.id, [...new Set(rows.map((row) => row.chatId))]);
+  await tx.select({ id: chats.id }).from(chats).where(inThese).orderBy(asc(chats.id)).for('no key update');
+  const shown = await tx
+    .select({
+      id: chats.id,
+      old: chats.lastMessageFromMe,
+      lastMessageAt: sql<string>`to_json(${chats.lastMessageAt})#>>'{}'`,
+    })
+    .from(chats)
+    .where(and(inThese, shownLast));
+  if (shown.length > 0) {
+    keep(shown.map((chat) => ({ table: 'chats', ...chat })));
+    const shownIds = shown.map((chat) => chat.id);
+    await tx.update(chats).set({ lastMessageFromMe: true }).where(inArray(chats.id, shownIds));
+  }
+
   const ids = rows.map((row) => row.id);
   await tx
     .update(messages)
@@ -170,41 +188,7 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
       senderPlatformIdentityId: null,
     })
     .where(inArray(messages.id, ids));
-
-  // Locked first, looked at after: a message that Omni was still storing in one of these chats counts too.
-  const inThese = inArray(chats.id, [...new Set(rows.map((row) => row.chatId))]);
-  await tx.select({ id: chats.id }).from(chats).where(inThese).orderBy(asc(chats.id)).for('no key update');
-  const shown = await tx
-    .select({ id: chats.id, old: chats.lastMessageFromMe, lastMessageAt: chats.lastMessageAt })
-    .from(chats)
-    .where(and(inThese, shownLast));
-  const mine = await tx
-    .select({ id: messages.id, chatId: messages.chatId })
-    .from(messages)
-    .innerJoin(chats, eq(chats.id, messages.chatId))
-    .where(
-      and(
-        inArray(
-          chats.id,
-          shown.map((chat) => chat.id),
-        ),
-        gte(messages.platformTimestamp, chats.lastMessageAt),
-        eq(messages.isFromMe, true),
-        notInArray(messages.id, ids),
-        // Omni moves a chat to a new message first and turns its side a moment later; such a message is not one of these.
-        lt(messages.createdAt, sql`now() - interval '1 minute'`),
-      ),
-    );
-  const kept = shown.flatMap(({ id, old, lastMessageAt }) => {
-    const alreadyMine = mine.filter((message) => message.chatId === id).map((message) => message.id);
-    return lastMessageAt ? [{ table: 'chats' as const, id, old, lastMessageAt, alreadyMine }] : [];
-  });
-  if (kept.length > 0) {
-    keep(kept);
-    const shownIds = kept.map((chat) => chat.id);
-    await tx.update(chats).set({ lastMessageFromMe: true }).where(inArray(chats.id, shownIds));
-  }
-  return { last: rows.at(-1)?.id ?? null, messages: rows.length, chats: kept.length };
+  return { last: rows.at(-1)?.id ?? null, messages: rows.length, chats: shown.length };
 }
 
 async function repairEvents(tx: Tx, after: string, keep: (rows: Kept[]) => void) {
@@ -282,8 +266,14 @@ async function putBack(tx: Tx, row: Kept) {
         senderPlatformUserId: row.old.senderPlatformUserId,
         senderDisplayName: row.old.senderDisplayName,
         // A person or identity can be deleted since; the rest of the message still comes back.
-        senderPersonId: sql`(SELECT id FROM ${persons} WHERE id = ${row.old.senderPersonId})`,
-        senderPlatformIdentityId: sql`(SELECT id FROM ${platformIdentities} WHERE id = ${row.old.senderPlatformIdentityId})`,
+        senderPersonId: sql`(${tx
+          .select({ id: persons.id })
+          .from(persons)
+          .where(sql`${persons.id} = ${row.old.senderPersonId}`)})`,
+        senderPlatformIdentityId: sql`(${tx
+          .select({ id: platformIdentities.id })
+          .from(platformIdentities)
+          .where(sql`${platformIdentities.id} = ${row.old.senderPlatformIdentityId}`)})`,
       })
       .where(
         and(
@@ -297,7 +287,8 @@ async function putBack(tx: Tx, row: Kept) {
       )
       .returning({ person: messages.senderPersonId, identity: messages.senderPlatformIdentityId });
   if (row.table === 'chats') {
-    // Locked first, looked at after, as in the repair. The account may have written again in the same second.
+    // Locked first, looked at after, as in the repair. Its messages are back already, so one that is still the
+    // account's was written or changed since, perhaps in the same second.
     await tx.select({ id: chats.id }).from(chats).where(eq(chats.id, row.id)).for('no key update');
     return tx
       .update(chats)
@@ -306,11 +297,9 @@ async function putBack(tx: Tx, row: Kept) {
         and(
           eq(chats.id, row.id),
           eq(chats.lastMessageFromMe, true),
-          // The file has milliseconds, the database microseconds.
-          sql`date_trunc('milliseconds', ${chats.lastMessageAt}) = ${row.lastMessageAt.toISOString()}::timestamptz`,
+          sql`${chats.lastMessageAt} = ${row.lastMessageAt}::text::timestamptz`,
           sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.chatId} = ${chats.id}
-              AND ${messages.platformTimestamp} >= ${chats.lastMessageAt} AND ${messages.isFromMe}
-              AND ${notInArray(messages.id, row.alreadyMine)})`,
+              AND ${messages.platformTimestamp} >= ${chats.lastMessageAt} AND ${messages.isFromMe})`,
         ),
       )
       .returning({ id: chats.id });

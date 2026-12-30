@@ -247,18 +247,22 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect((await db.select().from(chats).where(eq(chats.id, chat.id)))[0]).toMatchObject({ lastMessageFromMe: true });
   });
 
-  test('--undo is exact when a rightly stored message of the account shares the last second', async () => {
+  test('a chat stays as it is when a rightly stored message of the account shares the last second', async () => {
     await db
       .update(messages)
-      .set({ platformTimestamp: at(30), createdAt: at(30) })
+      .set({ platformTimestamp: at(30) })
       .where(eq(messages.externalId, 'sent-right'));
     const before = await snapshot();
-    expect(run(['--apply', '--keep', keep]).out).toContain('chats: 1');
+    expect(run([]).out).toContain('chats whose last message shows the wrong side: 0');
+    expect(run(['--apply', '--keep', keep]).out).toContain('chats: 0');
     expect(run(['--undo', keep]).code).toBe(0);
     expect(await snapshot()).toEqual(before);
   });
 
-  test('--undo keeps the side of a chat that Omni was just moving to a new message of the account', async () => {
+  test.each([
+    ['later', 600],
+    ['in the same second', 30],
+  ])('--undo keeps the side of a chat when Omni was just storing an answer sent %s', async (_, seconds) => {
     const chat = (
       await db
         .select()
@@ -266,19 +270,20 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
         .where(eq(chats.externalId, `${CONTACT}@s.whatsapp.net`))
     )[0];
     if (!chat) throw new Error('missing chat fixture');
-    // Omni stores the message with the chat's time first, and the chat's side a moment later.
+    // Omni stores the message with the chat's time first, and the chat's side a moment later, however long that takes.
     await db.insert(messages).values({
       chatId: chat.id,
       externalId: 'just-sent',
       source: 'realtime',
       messageType: 'text',
-      platformTimestamp: at(600),
+      platformTimestamp: at(seconds),
       isFromMe: true,
+      createdAt: at(seconds),
       rawPayload: { key: { fromMe: true } },
     });
     await db
       .update(chats)
-      .set({ lastMessageAt: at(600) })
+      .set({ lastMessageAt: at(seconds) })
       .where(eq(chats.id, chat.id));
     expect(run(['--apply', '--keep', keep]).code).toBe(0);
     await db.update(chats).set({ lastMessageFromMe: true }).where(eq(chats.id, chat.id));
@@ -292,6 +297,12 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect(run(['--apply', '--keep', keep]).out).toContain('chats: 1');
     expect(run(['--undo', keep]).code).toBe(0);
     expect(await snapshot()).toEqual(before);
+  });
+
+  test('--undo leaves a chat alone whose time moved by less than a millisecond', async () => {
+    run(['--apply', '--keep', keep]);
+    await db.execute(sql`UPDATE chats SET last_message_at = last_message_at + interval '0.000123 seconds'`);
+    expect(run(['--undo', keep]).out).toContain('left alone, not repaired or changed since: 1');
   });
 
   test('a deleted answer does not hide a contact who waits', async () => {
@@ -389,7 +400,7 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     const chat = (await db.select().from(chats).where(eq(chats.externalId, externalId)))[0];
     if (!chat) throw new Error('missing chat fixture');
     let command: ReturnType<typeof Bun.spawn> | undefined;
-    // Omni stores the message and moves the chat in one transaction; the repair arrives before it commits.
+    // Omni stores the message and moves the chat's time in one transaction; the repair arrives before it commits.
     await db.transaction(async (tx) => {
       await tx.insert(messages).values({
         chatId: chat.id,

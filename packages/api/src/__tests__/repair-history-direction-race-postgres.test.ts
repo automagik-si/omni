@@ -208,6 +208,18 @@ maybe('history repair while Omni writes (real PostgreSQL)', () => {
     return rows;
   }
 
+  /** Nobody who waits for an answer is hidden; every other chat shows the side of its last message. */
+  async function checkChatSides(rows: Awaited<ReturnType<typeof checkWhatOmniWasTold>>) {
+    for (const chat of await db.select().from(chats)) {
+      const shown = rows.filter(
+        (row) => row.chatId === chat.id && row.platformTimestamp.getTime() === chat.lastMessageAt?.getTime(),
+      );
+      if (waiting.has(chat.externalId))
+        expect([chat.externalId, chat.lastMessageFromMe]).toEqual([chat.externalId, false]);
+      else if (shown.length > 0) expect(shown.map((row) => row.isFromMe)).toContain(chat.lastMessageFromMe ?? false);
+    }
+  }
+
   test('the repair, and then its undo, leave everything Omni writes meanwhile as it is', async () => {
     const keep = join(folder, 'old-values.jsonl');
     const applied = await runWhileWriting('--apply', '--keep', keep);
@@ -221,21 +233,15 @@ maybe('history repair while Omni writes (real PostgreSQL)', () => {
       (row) => /^old-\d+$/.test(row.externalId) && row.isFromMe !== (Number(row.externalId.slice(4)) % 2 === 0),
     );
     expect(turned).toEqual([]);
-    // Nobody who waits for an answer is hidden; every other chat shows the side of its last message.
-    for (const chat of await db.select().from(chats)) {
-      const shown = repaired.filter(
-        (row) => row.chatId === chat.id && row.platformTimestamp.getTime() === chat.lastMessageAt?.getTime(),
-      );
-      if (waiting.has(chat.externalId))
-        expect([chat.externalId, chat.lastMessageFromMe]).toEqual([chat.externalId, false]);
-      else if (shown.length > 0) expect(shown.map((row) => row.isFromMe)).toContain(chat.lastMessageFromMe ?? false);
-    }
+    await checkChatSides(repaired);
 
     const undone = await runWhileWriting('--undo', keep);
     expect(undone.err).toBe('');
     expect(undone.code).toBe(0);
     expect(undone.writes).toBeGreaterThan(100);
-    const back = (await checkWhatOmniWasTold()).filter((row) => /^old-\d+$/.test(row.externalId));
+    const rows = await checkWhatOmniWasTold();
+    await checkChatSides(rows);
+    const back = rows.filter((row) => /^old-\d+$/.test(row.externalId));
     expect(back.filter((row) => row.isFromMe || row.senderPlatformUserId !== 'contact')).toEqual([]);
   }, 120_000);
 });
