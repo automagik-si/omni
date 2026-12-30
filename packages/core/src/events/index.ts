@@ -11,4 +11,5 @@ export * from './nats';
 export * from './dead-letter';
 export * from './schema-registry';
 export * from './payload-store';
+export * from './platform-timestamp';
 export * from './replay';

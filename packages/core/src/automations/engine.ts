@@ -12,6 +12,7 @@
 import type { EventBus, Subscription } from '../events/bus';
 import { runWithEventCausality } from '../events/causality';
 import { classifyEnvelope } from '../events/envelope';
+import { extractPlatformTimestamp } from '../events/platform-timestamp';
 import { CONNECTOR_EVENT_TYPE, isConnectorEventType } from '../events/types';
 import type { EventType, GenericEventPayload, OmniEvent } from '../events/types';
 import { generateId } from '../ids';
@@ -36,6 +37,20 @@ const logger = createLogger('automations:engine');
  * engine queue (up to `maxQueueDepth`) with its NATS message unacked.
  */
 const TRIGGER_DELIVERY_WINDOW = 50;
+
+/** How old a synced message may be and still count as new; the default of `instances.inbound_max_age_minutes`. */
+const HISTORY_MAX_AGE_MS = 10 * 60_000;
+
+/**
+ * A history sync hands over old messages like new ones; acting on them would answer chats from weeks ago. A message
+ * from the last minutes still counts as new, because its live copy is dropped when the sync brought it first.
+ */
+function isOldHistory(event: OmniEvent): boolean {
+  if (event.metadata.ingestMode !== 'history-sync') return false;
+  const { rawPayload } = event.payload as { rawPayload?: Record<string, unknown> };
+  const sentAt = extractPlatformTimestamp(rawPayload, event.timestamp);
+  return !sentAt || event.timestamp - sentAt.getTime() > HISTORY_MAX_AGE_MS;
+}
 
 /** Connector deliveries authorize only their explicitly journaled targets (D7). */
 export function connectorTargetMatches(automationId: string, event: Pick<OmniEvent, 'type' | 'payload'>): boolean {
@@ -501,8 +516,7 @@ export class AutomationEngine {
     const eventType = event.type;
     const instanceId = event.metadata.instanceId ?? 'global';
 
-    // Old messages that a history sync hands over are records. Acting on them would answer chats from weeks ago.
-    if (event.metadata.ingestMode === 'history-sync') return;
+    if (isOldHistory(event)) return;
 
     // Find matching automations
     // Events older than an automation's enabledAt accumulated while it was

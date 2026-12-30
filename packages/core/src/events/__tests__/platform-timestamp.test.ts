@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { extractPlatformTimestamp } from '../message-persistence';
+import { extractPlatformTimestamp } from '../platform-timestamp';
 
 describe('extractPlatformTimestamp', () => {
   const FALLBACK = Date.now();

@@ -66,6 +66,7 @@ import {
   createLogger,
   createProviderClient,
   executeHooks,
+  extractPlatformTimestamp,
   generateCorrelationId,
   getHookRegistry,
   getJourneyTracker,
@@ -115,7 +116,7 @@ import {
   MessageDebouncer,
   type QueuedBehindActiveRunInfo,
 } from './message-debouncer';
-import { extractPlatformTimestamp, resolveSenderIdentityForWorkItem } from './message-persistence';
+import { resolveSenderIdentityForWorkItem } from './message-persistence';
 import { createSessionStorage } from './session-storage';
 
 const log = createLogger('agent-dispatcher');
