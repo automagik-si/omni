@@ -63,6 +63,7 @@
       "project": ["src/**/*.ts"]
     },
     "packages/channel-slack": {
+      "entry": ["src/**/__tests__/fixtures/*.ts"],
       "project": ["src/**/*.ts"]
     },
     "packages/channel-telegram": {

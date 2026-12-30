@@ -743,6 +743,13 @@
       "when": 1790300000000,
       "tag": "0105_instance_connections",
       "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1790400000000,
+      "tag": "0106_instance_connection_leases",
+      "breakpoints": true
     }
   ]
 }

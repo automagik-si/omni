@@ -31,6 +31,7 @@ import type {
 import type { ChannelCapabilities } from '../types/capabilities';
 import type {
   ClaimedEventType,
+  ConnectionGuard,
   GlobalConfig,
   IngressClaim,
   Logger,
@@ -113,6 +114,7 @@ export abstract class BaseChannelPlugin implements ChannelPlugin {
 
   protected eventBus!: EventBus;
   protected ingressClaim?: IngressClaim;
+  protected connectionGuard?: ConnectionGuard;
   protected logger!: Logger;
   protected storage!: PluginStorage;
   protected config!: GlobalConfig;
@@ -139,6 +141,7 @@ export abstract class BaseChannelPlugin implements ChannelPlugin {
     this.config = context.config;
     this.db = context.db;
     this.ingressClaim = context.ingressClaim;
+    this.connectionGuard = context.connectionGuard;
 
     await this.onInitialize(context);
   }
@@ -181,6 +184,21 @@ export abstract class BaseChannelPlugin implements ChannelPlugin {
   abstract connect(instanceId: string, config: InstanceConfig): Promise<void>;
   abstract disconnect(instanceId: string): Promise<void>;
   abstract sendMessage(instanceId: string, message: OutgoingMessage): Promise<SendResult>;
+
+  /** Call before anything is sent: throws once another process may own the connection. */
+  assertConnectionOwned(instanceId: string): void {
+    this.connectionGuard?.assertOwned(instanceId);
+  }
+
+  /** Call right before and right after opening a socket or poller. See {@link ConnectionGuard.assertMayOpen}. */
+  assertMayOpenConnection(instanceId: string): void {
+    this.connectionGuard?.assertMayOpen(instanceId);
+  }
+
+  /** Storage for state that belongs to the current connection (session keys). */
+  protected connectionStorage(instanceId: string): PluginStorage {
+    return this.storage.forConnection?.(instanceId) ?? this.storage;
+  }
 
   /**
    * Get connection status for an instance

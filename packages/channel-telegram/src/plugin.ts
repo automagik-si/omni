@@ -14,6 +14,7 @@ import type {
   ChannelCapabilities,
   ConnectionStatus,
   DedupeCache,
+  ExclusiveConnection,
   FetchHistoryOptions,
   FetchHistoryResult,
   InboundSubStageTimings,
@@ -286,6 +287,11 @@ export class TelegramPlugin extends BaseChannelPlugin {
   // Connection
   // ────────────────────────────────────────────────────────────
 
+  /** Telegram serves one poller per bot token and answers a second one with 409. */
+  exclusiveConnection(_instanceId: string, config: InstanceConfig): ExclusiveConnection | null {
+    return config.options?.mode === 'webhook' ? null : {};
+  }
+
   async connect(instanceId: string, config: InstanceConfig): Promise<void> {
     const token = (config.credentials?.token ?? config.options?.token) as string | undefined;
     const mode = ((config.options?.mode as string) ?? 'polling') as 'polling' | 'webhook';
@@ -312,7 +318,7 @@ export class TelegramPlugin extends BaseChannelPlugin {
     this.logger.info('Connecting Telegram instance', { instanceId, mode: telegramConfig.mode });
 
     // Create and initialize bot
-    const bot = await createBot(instanceId, telegramConfig.token);
+    const bot = await createBot(instanceId, telegramConfig.token, () => this.assertConnectionOwned(instanceId));
 
     // Global error handler — prevents unhandled errors from crashing the process
     bot.catch((err) => {
@@ -369,6 +375,7 @@ export class TelegramPlugin extends BaseChannelPlugin {
     this.configs.set(instanceId, telegramConfig);
 
     // Start receiving updates
+    this.assertMayOpenConnection(instanceId);
     if (telegramConfig.mode === 'webhook') {
       await this.startWebhook(bot, instanceId, telegramConfig);
     } else {
@@ -407,7 +414,7 @@ export class TelegramPlugin extends BaseChannelPlugin {
     this.dedupeCaches.get(instanceId)?.dispose();
     this.dedupeCaches.delete(instanceId);
 
-    destroyBot(instanceId);
+    await destroyBot(instanceId);
     this.configs.delete(instanceId);
     removeChatQueue(instanceId);
 

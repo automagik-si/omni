@@ -8,6 +8,8 @@ import type { WASocket } from 'baileys';
 import { type SQL, getTableColumns, getTableName, sql } from 'drizzle-orm';
 import { type PgColumn, PgDialect, type PgTable } from 'drizzle-orm/pg-core';
 import { Hono } from 'hono';
+import { connectionNotOwned } from '../connection-ownership/ownership';
+import { errorHandler } from '../middleware/error';
 import { scopeEnforcerMiddleware } from '../middleware/scope-enforcer';
 import { setupEventPersistence } from '../plugins/event-persistence';
 import { setupMessagePersistence } from '../plugins/message-persistence';
@@ -43,7 +45,7 @@ const before = new Date().toISOString();
 const after = new Date(Date.now() - 60000).toISOString();
 function app(scopes = ['instances:read', 'messages:self:read', 'messages:self:send']) {
   const sendSelf = mock(async () => ({ externalId: 'native-id', ownerIdentifier: OWNER, generation: GEN }));
-  const plugin = { id: 'whatsapp-baileys', getSelfIdentity: () => identity, sendSelf };
+  const plugin = { id: 'whatsapp-baileys', getSelfIdentity: mock(async () => identity), sendSelf };
   const hono = new Hono<{ Variables: AppVariables }>();
   hono.use('*', async (c, next) => {
     c.set('apiKey', { instanceIds: [ID], scopes } as AppVariables['apiKey']);
@@ -56,7 +58,7 @@ function app(scopes = ['instances:read', 'messages:self:read', 'messages:self:se
   hono.use('*', scopeEnforcerMiddleware);
   hono.route('/api/v2/instances', instancesRoutes);
   hono.route('/api/v2/messages', messagesRoutes);
-  return { hono, sendSelf };
+  return { hono, plugin, sendSelf };
 }
 const request = (hono: ReturnType<typeof app>['hono'], path: string, body: unknown) =>
   hono.request(`/api/v2${path}`, {
@@ -80,6 +82,46 @@ describe('closed native self API', () => {
     expect((await request(f.hono, '/messages/send-self', input)).status).toBe(201);
     expect(f.sendSelf).toHaveBeenCalledTimes(1);
   });
+  test('send-self tells a connection in another process, where nothing was sent, from an unconfirmed send', async () => {
+    const input = { instanceId: ID, ...expected, operationKey: 'fictional-operation', text: 'Fictional reply' };
+    const f = app();
+    f.hono.onError(errorHandler);
+    f.sendSelf.mockRejectedValueOnce(connectionNotOwned(ID));
+    const refused = await request(f.hono, '/messages/send-self', input);
+    expect(refused.status).toBe(503);
+    expect(await refused.json()).toMatchObject({ error: { code: 'CONNECTION_NOT_OWNED' } });
+    f.sendSelf.mockRejectedValueOnce(new Error('a detail'));
+    const unconfirmed = await request(f.hono, '/messages/send-self', input);
+    expect(unconfirmed.status).toBe(409);
+    expect(await unconfirmed.json()).toEqual({ error: { code: 'SELF_SEND_UNCONFIRMED' } });
+  });
+  const window = { ...expected, after, before };
+  const selfRoutes: Array<[path: string, unavailable: string, body?: object]> = [
+    ['/self', 'SELF_UNAVAILABLE'],
+    ['/self/chats', 'SELF_READ_UNAVAILABLE'],
+    ['/self/messages', 'SELF_READ_UNAVAILABLE', { ...window, connectionStartedAt: after, excludeExternalIds: [] }],
+    ['/self/receipt', 'SELF_READ_UNAVAILABLE', { ...expected, externalId: 'native-id' }],
+    ['/self/history', 'SELF_READ_UNAVAILABLE', { ...window, chatId: ID }],
+  ];
+  for (const [path, unavailable, body] of selfRoutes) {
+    test(`${path} tells a connection in another process from one that is not available`, async () => {
+      const f = app(['*']);
+      f.hono.onError(errorHandler);
+      const ask = () =>
+        body ? request(f.hono, `/instances/${ID}${path}`, body) : f.hono.request(`/api/v2/instances/${ID}${path}`);
+      f.plugin.getSelfIdentity.mockRejectedValueOnce(connectionNotOwned(ID));
+      const refused = await ask();
+      expect(refused.status).toBe(503);
+      expect(refused.headers.get('retry-after')).toBe('1');
+      expect(await refused.json()).toMatchObject({
+        error: { code: 'CONNECTION_NOT_OWNED', details: { instanceId: ID, retryable: true } },
+      });
+      f.plugin.getSelfIdentity.mockRejectedValueOnce(new Error('a detail'));
+      const failed = await ask();
+      expect(failed.status).toBe(409);
+      expect(await failed.json()).toEqual({ error: { code: unavailable } });
+    });
+  }
   test('strict bounded producer and history window schemas', () => {
     expect(
       SelfMessagesSchema.safeParse({
@@ -214,7 +256,9 @@ describe('closed native self API', () => {
         excludeExternalIds: [],
       }),
     ).rejects.toThrow();
-    expect(() => verifySelf(plugin, ID, { ...expected, expectedOwner: '5511888887777@s.whatsapp.net' })).toThrow();
+    await expect(
+      verifySelf(plugin, ID, { ...expected, expectedOwner: '5511888887777@s.whatsapp.net' }),
+    ).rejects.toThrow();
   });
 });
 
@@ -303,16 +347,16 @@ test('rolling inbox proof tolerates transport delay at seven days and blocks sta
   }
 });
 
-test('missing or invalid authenticated epoch is rejected by the strict native identity boundary', () => {
+test('missing or invalid authenticated epoch is rejected by the strict native identity boundary', async () => {
   const { connectedAt: _epoch, ...missing } = identity;
   const plugin = { getSelfIdentity: () => missing } as unknown as SelfPlugin;
-  expect(() => verifySelf(plugin, ID)).toThrow();
-  expect(() =>
+  await expect(verifySelf(plugin, ID)).rejects.toThrow();
+  await expect(
     verifySelf(
       { getSelfIdentity: () => ({ ...identity, connectedAt: 'not-authenticated-time' }) } as unknown as SelfPlugin,
       ID,
     ),
-  ).toThrow();
+  ).rejects.toThrow();
 });
 
 test('exact self receipt excludes foreign recipients and null does not send or prove absence', async () => {
@@ -528,7 +572,7 @@ test('actual native self send and message.sent consumers produce a readable real
     } as NativeEvent;
     for (const handler of handlers.get('message.sent') ?? []) await handler(event);
   };
-  const current = plugin.getSelfIdentity(ID);
+  const current = await plugin.getSelfIdentity(ID);
   const sent = await plugin.sendSelf(ID, {
     expectedOwner: OWNER,
     expectedGeneration: current.generation,

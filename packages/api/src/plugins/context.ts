@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { IngressClaim, PluginContext, PluginDatabase } from '@omni/channel-sdk';
+import type { ConnectionGuard, IngressClaim, PluginContext, PluginDatabase } from '@omni/channel-sdk';
 import { type EventBus, createLogger, resolvePublishTenantId } from '@omni/core';
 import type { Database } from '@omni/db';
 import { type ChannelType, channelTypes, omniEvents } from '@omni/db';
@@ -91,13 +91,15 @@ export interface CreatePluginContextOptions {
   eventBus: EventBus;
   /** Database connection */
   db: Database;
+  /** One live owner per connection */
+  connectionGuard?: ConnectionGuard;
 }
 
 /**
  * Create a PluginContext for a channel plugin
  */
 export function createPluginContext(options: CreatePluginContextOptions): PluginContext {
-  const { pluginId, eventBus, db } = options;
+  const { pluginId, eventBus, db, connectionGuard } = options;
 
   const env = (process.env.NODE_ENV ?? 'development') as 'development' | 'staging' | 'production';
   const apiPort = process.env.API_PORT ?? '8881';
@@ -118,5 +120,6 @@ export function createPluginContext(options: CreatePluginContextOptions): Plugin
     },
     db: createPluginDatabase(db),
     ingressClaim: createIngressClaim(db),
+    connectionGuard,
   };
 }

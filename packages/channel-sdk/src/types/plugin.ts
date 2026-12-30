@@ -80,6 +80,17 @@ export interface HealthCheck {
 }
 
 /**
+ * How a connection is exclusive.
+ */
+export interface ExclusiveConnection {
+  /**
+   * Set when several instances share one platform connection (Slack: one socket
+   * per app token). One process then holds all of them. Never a secret: hash it.
+   */
+  key?: string;
+}
+
+/**
  * Enhanced channel plugin interface
  *
  * Channels should extend BaseChannelPlugin rather than implementing
@@ -155,7 +166,19 @@ export interface ChannelPlugin {
   connect(instanceId: string, config: InstanceConfig): Promise<void>;
 
   /**
-   * Disconnect an instance
+   * Whether connecting with this config opens a connection only one process may
+   * hold: a socket or a poller. Implement it on such channels; the host then
+   * takes the instance's lease before `connect()`, and the plugin must check
+   * `connectionGuard` wherever it reopens the connection or sends by itself.
+   *
+   * Absent or null: `connect()` only registers configuration (webhook channels)
+   * and every process may run it.
+   */
+  exclusiveConnection?(instanceId: string, config: InstanceConfig): ExclusiveConnection | null;
+
+  /**
+   * Disconnect an instance. Resolves once the connection is closed: another
+   * process may open it right after.
    *
    * Called to gracefully disconnect. Should emit instance.disconnected.
    *

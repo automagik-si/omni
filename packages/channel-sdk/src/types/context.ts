@@ -45,6 +45,15 @@ export interface PluginStorage {
    * List keys matching a pattern
    */
   keys(pattern?: string): Promise<string[]>;
+
+  /**
+   * The same storage, bound to the connection this process holds for the
+   * instance right now. Once that hold ends, writes through it are refused for
+   * good, even if this process takes the connection again later. Use it for
+   * state that belongs to one connection (WhatsApp session keys). Absent when
+   * the host does not manage connection ownership.
+   */
+  forConnection?(instanceId: string): PluginStorage;
 }
 
 /**
@@ -109,6 +118,21 @@ export interface IngressClaim {
 }
 
 /**
+ * Whether this process may use an instance's live connection. Synchronous and
+ * local, so it can run right before a socket opens or a frame leaves.
+ */
+export interface ConnectionGuard {
+  /** Throws CONNECTION_NOT_OWNED once another process may own the connection. Call before anything is sent. */
+  assertOwned(instanceId: string): void;
+  /**
+   * Like {@link assertOwned}, and also throws once this process started closing
+   * the connection. Call right before a socket or poller opens and again right
+   * after: a disconnect that arrives in between finds nothing to close.
+   */
+  assertMayOpen(instanceId: string): void;
+}
+
+/**
  * Context provided to channel plugins during initialization
  */
 export interface PluginContext {
@@ -129,4 +153,7 @@ export interface PluginContext {
 
   /** Optional inbound-message idempotency claim (#1032); absent = no dedup. */
   ingressClaim?: IngressClaim;
+
+  /** One live owner per connection; absent = this process owns every connection it opens. */
+  connectionGuard?: ConnectionGuard;
 }

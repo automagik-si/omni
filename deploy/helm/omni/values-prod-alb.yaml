@@ -8,7 +8,7 @@
 # the ALB with an ACM cert), and the ServiceAccount gains the IRSA role-arn
 # annotation that media.s3.irsa (set in values-prod.yaml) relies on.
 # Everything else (external RDS via `omni-db` + verify-full TLS, IRSA-only
-# media on nmstx-khal-omni-prod-media, 2 pinned replicas + PDB, NATS on gp3,
+# media on nmstx-khal-omni-prod-media, one replica, NATS on gp3,
 # sizing) is inherited from values-prod.yaml.
 #
 # Exact deploy command (order of -f flags matters — this file LAST):

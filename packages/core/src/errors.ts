@@ -16,6 +16,8 @@ export const ERROR_CODES = {
 
   // Channel errors
   CHANNEL_NOT_CONNECTED: 'CHANNEL_NOT_CONNECTED',
+  /** Another process holds the instance's live connection and could not be reached. Retry. */
+  CONNECTION_NOT_OWNED: 'CONNECTION_NOT_OWNED',
   CHANNEL_CONNECTION_FAILED: 'CHANNEL_CONNECTION_FAILED',
   CHANNEL_SEND_FAILED: 'CHANNEL_SEND_FAILED',
   CHANNEL_SEND_REJECTED: 'CHANNEL_SEND_REJECTED',

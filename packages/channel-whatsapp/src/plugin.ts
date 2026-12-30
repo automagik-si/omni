@@ -10,6 +10,7 @@ import { BaseChannelPlugin, createInboundDedupeCache } from '@omni/channel-sdk';
 import type {
   ChannelCapabilities,
   DedupeCache,
+  ExclusiveConnection,
   FetchHistoryOptions,
   FetchHistoryResult,
   GroupParticipantAction,
@@ -112,6 +113,8 @@ export function isTransientConnectionClosedError(error: unknown): boolean {
 const HISTORY_QUIET_MS = 15_000;
 /** Hard cap on waiting for on-demand history replies per round */
 const HISTORY_MAX_WAIT_MS = 120_000;
+/** How long closing a connection waits for session keys still being written. */
+const AUTH_FLUSH_TIMEOUT_MS = 5_000;
 
 export interface MessageAnchor {
   /** Chat JID (e.g., "5511999999999@s.whatsapp.net") */
@@ -323,6 +326,9 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
   /** Active socket connections per instance */
   private sockets = new Map<string, WASocket>();
+
+  /** Waits for the session keys the current connection is still writing */
+  private authFlushes = new Map<string, () => Promise<void>>();
   private selfGenerations = new WeakMap<WASocket, string>();
   private selfConnectedAt = new WeakMap<WASocket, string>();
 
@@ -1015,6 +1021,11 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     // No additional initialization needed for WhatsApp plugin
   }
 
+  /** One linked device, one socket: a second one breaks the session keys of the first. */
+  exclusiveConnection(): ExclusiveConnection {
+    return {};
+  }
+
   /**
    * Connect a WhatsApp instance
    *
@@ -1031,7 +1042,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         await closeSocket(existingSocket, false);
         this.sockets.delete(instanceId);
       }
-      await clearAuthState(this.storage, instanceId);
+      await clearAuthState(this.connectionStorage(instanceId), instanceId);
       this.logger.info('Cleared auth state for fresh QR', { instanceId });
     } else if (this.sockets.has(instanceId)) {
       // Check if already connected (only if not forcing new QR)
@@ -1053,6 +1064,9 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
    * Create a new Baileys connection using socket wrapper
    */
   private async createConnection(instanceId: string, config: InstanceConfig): Promise<void> {
+    // Reconnect timers come straight here, not through connect(): ask again whether we may.
+    this.assertMayOpenConnection(instanceId);
+
     // Cancel any pending reconnect timers to prevent duplicate sockets
     cancelPendingReconnect(instanceId);
 
@@ -1067,8 +1081,11 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       this.sockets.delete(instanceId);
     }
 
+    await this.flushAuth(instanceId);
+
     // Storage-backed auth state
-    const { state, saveCreds } = await createStorageAuthState(this.storage, instanceId);
+    const { state, saveCreds, flush } = await createStorageAuthState(this.connectionStorage(instanceId), instanceId);
+    this.authFlushes.set(instanceId, flush);
 
     // If this instance already has credentials (me.id populated), seed the
     // in-memory authenticatedInstances set so the connection handler knows to
@@ -1132,7 +1149,16 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         const id = key.id;
         return id ? this.getRecentSentMessage(instanceId, id) : undefined;
       },
+      beforeSend: this.frameGuard(instanceId),
     });
+
+    // A disconnect that arrived while the socket was being made found nothing to close.
+    try {
+      this.assertMayOpenConnection(instanceId);
+    } catch (error) {
+      await closeSocket(sock, false);
+      throw error;
+    }
 
     // Save credentials on update
     sock.ev.on('creds.update', async (update) => {
@@ -1144,7 +1170,13 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         state.creds.registered = true;
       }
 
-      await saveCreds();
+      try {
+        await saveCreds();
+      } catch (error) {
+        // Another process owns the session now: its credentials are the ones that count.
+        if ((error as { code?: unknown }).code !== ERROR_CODES.CONNECTION_NOT_OWNED) throw error;
+        this.logger.warn('Credentials not saved: another process owns this connection', { instanceId });
+      }
     });
 
     // Set up connection handlers with reconnection and auth-clear callbacks
@@ -1162,7 +1194,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
           await closeSocket(oldSocket, false);
           this.sockets.delete(instanceId);
         }
-        await clearAuthState(this.storage, instanceId);
+        await clearAuthState(this.connectionStorage(instanceId), instanceId);
         await this.createConnection(instanceId, config);
       },
     );
@@ -1213,6 +1245,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
     const sock = this.sockets.get(instanceId);
     if (!sock) {
+      await this.flushAuth(instanceId);
       return false;
     }
 
@@ -1221,12 +1254,36 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
     const unlinked = await closeSocket(sock, unlink);
     this.sockets.delete(instanceId);
+    await this.flushAuth(instanceId);
 
     this.clearInstanceCaches(instanceId);
 
     // Emit disconnected event
     await this.emitInstanceDisconnected(instanceId, 'User requested disconnect');
     return unlinked;
+  }
+
+  /** What Baileys' own frames have to pass; nothing when the host does not manage ownership. */
+  private frameGuard(instanceId: string): (() => void) | undefined {
+    return this.connectionGuard && (() => this.assertConnectionOwned(instanceId));
+  }
+
+  /**
+   * Wait for the session keys still being written in the background. Whoever connects next reads them,
+   * and a key that is one step behind makes messages undecryptable.
+   */
+  private async flushAuth(instanceId: string): Promise<void> {
+    const flush = this.authFlushes.get(instanceId);
+    if (!flush) return;
+    this.authFlushes.delete(instanceId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<'late'>((resolve) => {
+      timer = setTimeout(() => resolve('late'), AUTH_FLUSH_TIMEOUT_MS);
+    });
+    if ((await Promise.race([flush(), late])) === 'late') {
+      this.logger.warn('Session keys were still being written when the connection closed', { instanceId });
+    }
+    clearTimeout(timer);
   }
 
   /** Clear all per-instance caches to prevent memory leaks on reconnect cycles */
@@ -1277,7 +1334,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     } catch (error) {
       this.logger.warn('Device unlink failed; clearing local auth anyway', { instanceId, error: String(error) });
     } finally {
-      await clearAuthState(this.storage, instanceId);
+      await clearAuthState(this.connectionStorage(instanceId), instanceId);
     }
 
     this.logger.info('Instance logged out and auth cleared', { instanceId, unlinked });
@@ -1292,7 +1349,12 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     const auth = await createReadOnlyAuthState(this.storage, instanceId);
     if (!auth) return true;
 
-    const outcome = await logoutStoredSession({ ...this.pluginConfig, auth });
+    this.assertMayOpenConnection(instanceId);
+    const outcome = await logoutStoredSession({
+      ...this.pluginConfig,
+      auth,
+      beforeSend: this.frameGuard(instanceId),
+    });
     if (outcome === 'unreachable') {
       this.logger.warn('Could not reach WhatsApp to unlink the device; it may stay listed on the phone', {
         instanceId,

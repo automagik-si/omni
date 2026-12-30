@@ -18,6 +18,7 @@ import type { Database, GupshupHandoffOptions, ZenviaHandoffRouting } from '@omn
 import { type Context, Hono } from 'hono';
 import { z } from 'zod';
 import { accessCache } from '../../cache/cache-keys';
+import { assertNotElsewhere, isConnectionNotOwned } from '../../connection-ownership';
 import { agentKeyNameCandidates } from '../../lib/agent-key-name';
 import { applyInboundReplyContextOption } from '../../lib/inbound-reply-context';
 import { runOutsideProducerScope } from '../../lib/producer-scope';
@@ -1126,6 +1127,7 @@ async function connectInstanceWithPlugin(
     );
     return undefined;
   } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return error instanceof Error ? error.message : 'Unknown error';
   }
 }
@@ -1142,7 +1144,9 @@ async function triggerCreateConnection(
     return;
   }
 
-  const errorMessage = await connectInstanceWithPlugin(plugin, instanceId, options);
+  // The instance exists by now. Whatever happens to its connection, an error would invite the caller to
+  // create it again, which fails for ever because the name is taken. POST /:id/connect tries again.
+  const errorMessage = await connectInstanceWithPlugin(plugin, instanceId, options).catch((refusal) => String(refusal));
   if (errorMessage) {
     log.error('Failed to connect instance', { instanceId, error: errorMessage });
     return;
@@ -1678,6 +1682,8 @@ instancesRoutes.delete('/:id', instanceAccess, async (c) => {
     try {
       await plugin.disconnect(id);
     } catch (error) {
+      // Going on would leave the connection open in the process that holds it.
+      if (isConnectionNotOwned(error)) throw error;
       log.error('Failed to disconnect instance before delete', { instanceId: id, error: String(error) });
       // Continue with deletion anyway
     }
@@ -1705,8 +1711,9 @@ instancesRoutes.get('/:id/self', instanceAccess, async (c) => {
   try {
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
-    return c.json({ data: verifySelf(plugin, instance.id) });
-  } catch {
+    return c.json({ data: await verifySelf(plugin, instance.id) });
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_UNAVAILABLE' } }, 409);
   }
 });
@@ -1715,7 +1722,8 @@ instancesRoutes.get('/:id/self/chats', instanceAccess, zValidator('query', SelfC
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json(await readOwnedChats(c.get('db'), plugin, instance.id, c.req.valid('query').cursor));
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1724,7 +1732,8 @@ instancesRoutes.post('/:id/self/messages', instanceAccess, zValidator('json', Se
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json(await readSelfMessages(c.get('db'), plugin, instance.id, c.req.valid('json')));
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1733,7 +1742,8 @@ instancesRoutes.post('/:id/self/receipt', instanceAccess, zValidator('json', Sel
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json({ data: await readSelfReceipt(c.get('db'), plugin, instance.id, c.req.valid('json')) });
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1742,7 +1752,8 @@ instancesRoutes.post('/:id/self/history', instanceAccess, zValidator('json', Sel
     const instance = await c.get('services').instances.getById(c.req.param('id'));
     const plugin = selfPlugin(c.get('channelRegistry')?.get(instance.channel));
     return c.json(await readOwnedHistory(c.get('db'), plugin, instance.id, c.req.valid('json')));
-  } catch {
+  } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json({ error: { code: 'SELF_READ_UNAVAILABLE' } }, 409);
   }
 });
@@ -1765,7 +1776,9 @@ instancesRoutes.get('/:id/status', instanceAccess, async (c) => {
         const status = await plugin.getStatus(id);
         connectionState = status.state;
         statusMessage = status.message;
-      } catch {
+      } catch (error) {
+        // This process cannot know the status; "error" would read as a broken connection.
+        if (isConnectionNotOwned(error)) throw error;
         connectionState = 'error';
         statusMessage = 'Failed to get status from plugin';
       }
@@ -1806,6 +1819,9 @@ instancesRoutes.get('/:id/qr', instanceAccess, async (c) => {
   const stored = getQrCode(id);
 
   if (!stored) {
+    // The code is in the memory of the process that is connecting.
+    const plugin = c.get('channelRegistry')?.get(instance.channel as Parameters<ChannelRegistry['get']>[0]);
+    if (plugin) await assertNotElsewhere(plugin, id);
     return c.json({
       data: {
         qr: null,
@@ -1931,7 +1947,7 @@ instancesRoutes.get('/:id/passkey', instanceAccess, async (c) => {
     );
   }
 
-  return c.json({ data: plugin.getPasskeyState(id) });
+  return c.json({ data: await plugin.getPasskeyState(id) });
 });
 
 instancesRoutes.post(
@@ -2451,6 +2467,8 @@ instancesRoutes.post('/:id/disconnect', instanceAccess, async (c) => {
       try {
         await plugin.disconnect(id);
       } catch (error) {
+        // Going on would leave the connection open in the process that holds it.
+        if (isConnectionNotOwned(error)) throw error;
         log.error('Failed to disconnect instance', { instanceId: id, error: String(error) });
         // Continue anyway - update database state
       }
@@ -2548,6 +2566,7 @@ instancesRoutes.post('/:id/restart', instanceAccess, async (c) => {
       plugin.connect(id, { instanceId: id, credentials: {}, options: restartOptions }),
     );
   } catch (error) {
+    if (isConnectionNotOwned(error)) throw error;
     return c.json(
       {
         error: {
@@ -2585,6 +2604,8 @@ instancesRoutes.post('/:id/logout', instanceAccess, async (c) => {
       try {
         await (plugin as ChannelPlugin & { logout: (id: string) => Promise<void> }).logout(id);
       } catch (error) {
+        // Going on would leave the connection open in the process that holds it.
+        if (isConnectionNotOwned(error)) throw error;
         log.error('Failed to logout instance', { instanceId: id, error: String(error) });
       }
     } else if (plugin) {
@@ -2592,6 +2613,8 @@ instancesRoutes.post('/:id/logout', instanceAccess, async (c) => {
       try {
         await plugin.disconnect(id);
       } catch (error) {
+        // Going on would leave the connection open in the process that holds it.
+        if (isConnectionNotOwned(error)) throw error;
         log.error('Failed to disconnect instance during logout', { instanceId: id, error: String(error) });
       }
     }

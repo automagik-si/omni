@@ -30,7 +30,7 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
-# ONE replica, HPA off — same WhatsApp/Baileys single-socket constraint as prod
+# ONE replica, HPA off — each channel connection lives in one process, as in prod
 # (see values.yaml "replicas + scaling").
 replicaCount: 1
 autoscaling:

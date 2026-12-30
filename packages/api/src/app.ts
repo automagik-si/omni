@@ -73,6 +73,7 @@ function validateA2AInstance(instance: Instance | null): A2AInstanceValidationEr
 import { authMiddleware, requireAnyScope, requireInstanceAccess } from './middleware/auth';
 import { defaultBodyLimitMiddleware } from './middleware/body-limit';
 import { configAuditMiddleware } from './middleware/config-audit';
+import { connectionRefusalMiddleware } from './middleware/connection-refusal';
 import { genieSignatureMiddleware } from './middleware/genie-signature';
 import { outputRedactorMiddleware } from './middleware/output-redactor';
 import { requireSignedInstanceMiddleware } from './middleware/require-signed-instance';
@@ -764,6 +765,8 @@ export function createApp(
     c.set('login', login);
     await next();
   });
+  // A request that failed because another process holds the connection gets the retryable error for it.
+  protectedApp.use('*', connectionRefusalMiddleware);
   // Mount v2 routes
   protectedApp.route('/', v2Routes);
 

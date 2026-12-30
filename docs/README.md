@@ -111,6 +111,7 @@ there, not in the tables below.
 |----------|-------------|--------|
 | [[single-tenant-mode\|Single-Tenant (Master-Key) Mode]] | Default deployment mode: flags, what changed unconditionally, large-database upgrade checklist | ✅ current |
 | [[platform-credential-bootstrap\|Platform Credential Bootstrap]] | First PLATFORM-class credential without direct SQL | ✅ current |
+| [[connection-ownership\|One Owner per Channel Connection]] | One process per channel connection, `OMNI_MULTI_COPY`, start and stop signals | ✅ current |
 
 Release/upgrade runbooks (`upgrade-*.md`, `public-launch-readiness.md`) also live in `deployment/` and are maintained by the release process.
 

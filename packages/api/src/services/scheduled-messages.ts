@@ -16,9 +16,10 @@
  * Concurrency is the DB's job: the sweeper CLAIMS due rows by locking them
  * (`FOR UPDATE SKIP LOCKED`) and flipping `pending → sending` inside the SAME
  * transaction. Because the claim commits before delivery, a concurrent sweep
- * in another process (prod runs replicaCount:2 with no leader election) can no
- * longer re-select a row that is already being sent. A crash-stranded
- * `sending` row is reclaimed after a lease window so at-least-once holds.
+ * in another process (another replica, or the previous run during a restart:
+ * there is no leader election) can no longer re-select a row that is already
+ * being sent. A crash-stranded `sending` row is reclaimed after a lease window
+ * so at-least-once holds.
  */
 
 import type { ChannelPlugin, OutgoingMessage } from '@omni/channel-sdk';
@@ -26,6 +27,7 @@ import { ERROR_CODES, type Logger, OmniError, createLogger } from '@omni/core';
 import type { Database, ScheduledMessage, ScheduledMessageDeliveryMode } from '@omni/db';
 import { instances, resolveEnforcementMode, scheduledMessages } from '@omni/db';
 import { type SQL, and, asc, eq, inArray, lte, or, sql } from 'drizzle-orm';
+import { isUntriedRefusal } from '../connection-ownership';
 import { isMultitenancyEnabled } from '../tenancy/feature-flag';
 import { enumerateActiveWorkTenants } from '../tenancy/periodic-tenant-work';
 
@@ -406,7 +408,7 @@ export class ScheduledMessageService {
         stats.sent++;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const attempts = row.attemptCount + 1;
+        const attempts = attemptsAfter(row, error);
         // Only give up once we're out of attempts — a transient outage should
         // not discard a message the user asked us to send. Releasing the claim
         // back to `pending` re-arms the row for the next tick.
@@ -460,6 +462,11 @@ export class ScheduledMessageService {
       metadata: { isThreadBroadcast: input.isThreadBroadcast ?? false },
     };
   }
+}
+
+/** Refused because another process has the connection, nothing was tried: a later sweep, there, can still send it. */
+function attemptsAfter(row: ScheduledMessage, error: unknown): number {
+  return row.attemptCount + (isUntriedRefusal(error) ? 0 : 1);
 }
 
 /** Convenience resolver bound to the instances table + a plugin registry lookup. */

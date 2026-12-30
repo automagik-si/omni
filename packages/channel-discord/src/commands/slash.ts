@@ -9,10 +9,10 @@ import {
   ApplicationCommandOptionType,
   ApplicationCommandType,
   type Client,
-  REST,
   type RESTPostAPIApplicationCommandsJSONBody,
   Routes,
 } from 'discord.js';
+import { commandRest } from '../client';
 import type { CommandOption, CommandOptionType, SlashCommandDefinition } from '../types';
 
 /**
@@ -127,7 +127,7 @@ export async function registerGlobalCommands(client: Client, commands: SlashComm
     throw new Error('Client must be logged in before registering commands');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   const commandData = commands.filter((cmd) => !cmd.guildId).map(buildSlashCommand);
 
   await rest.put(Routes.applicationCommands(client.application.id), {
@@ -151,7 +151,7 @@ export async function registerGuildCommands(
     throw new Error('Client must be logged in before registering commands');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   const commandData = commands.map(buildSlashCommand);
 
   await rest.put(Routes.applicationGuildCommands(client.application.id, guildId), {
@@ -201,7 +201,7 @@ export async function deleteGlobalCommand(client: Client, commandId: string): Pr
     throw new Error('Client must be logged in');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   await rest.delete(Routes.applicationCommand(client.application.id, commandId));
 }
 
@@ -217,7 +217,7 @@ export async function deleteGuildCommand(client: Client, guildId: string, comman
     throw new Error('Client must be logged in');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   await rest.delete(Routes.applicationGuildCommand(client.application.id, guildId, commandId));
 }
 
@@ -231,7 +231,7 @@ export async function clearGlobalCommands(client: Client): Promise<void> {
     throw new Error('Client must be logged in');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   await rest.put(Routes.applicationCommands(client.application.id), { body: [] });
 }
 
@@ -246,6 +246,6 @@ export async function clearGuildCommands(client: Client, guildId: string): Promi
     throw new Error('Client must be logged in');
   }
 
-  const rest = new REST({ version: '10' }).setToken(getClientToken(client));
+  const rest = commandRest(client, getClientToken(client));
   await rest.put(Routes.applicationGuildCommands(client.application.id, guildId), { body: [] });
 }
