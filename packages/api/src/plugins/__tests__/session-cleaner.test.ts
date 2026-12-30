@@ -9,7 +9,7 @@ import { chatsRoutes } from '../../routes/v2/chats';
 import { currentTenantScope, requireTenantScope } from '../../tenancy/tenant-scope';
 import type { AppVariables } from '../../types';
 import * as loader from '../loader';
-import { clearAgentSession, runTrashEmojiCleanup } from '../session-cleaner';
+import { clearAgentSession, runTrashEmojiCleanup, setupSessionCleaner } from '../session-cleaner';
 
 function makeDbWithAgentProvider(providerId: string) {
   return {
@@ -188,6 +188,40 @@ describe('session-cleaner worker tenant boundary (G5)', () => {
     await expect(runTrashEmojiCleanup(services, fakeDb(), event)).rejects.toThrow();
 
     expect(probe.getInstanceCalls).toBe(0);
+  });
+});
+
+describe('session-cleaner and synced history', () => {
+  /** Hands the event to the real subscriber and says whether a cleanup began. */
+  async function cleanupBegins(ingestMode: 'realtime' | 'history-sync'): Promise<boolean> {
+    let handler: ((event: unknown) => Promise<void>) | undefined;
+    const eventBus = {
+      subscribe: async (_type: string, handle: typeof handler) => {
+        handler = handle;
+      },
+    } as never;
+    const db = {
+      insert: () => ({
+        values: () => ({ onConflictDoNothing: () => ({ returning: async () => [{ eventId: 'evt-1' }] }) }),
+      }),
+    } as unknown as Database;
+    const probe: CleanupProbe = {
+      scopeSeen: undefined,
+      getInstanceCalls: 0,
+      sendMessageCalls: 0,
+      disarmTenant: undefined,
+    };
+    await setupSessionCleaner(eventBus, makeProbeServices(probe), db);
+    await handler?.(makeEvent({ correlationId: 'c1', ingestMode }));
+    return probe.getInstanceCalls > 0;
+  }
+
+  it('an old trash emoji from a history sync clears nothing and answers nobody (#1901)', async () => {
+    expect(await cleanupBegins('history-sync')).toBe(false);
+  });
+
+  it('a live trash emoji still clears the session', async () => {
+    expect(await cleanupBegins('realtime')).toBe(true);
   });
 });
 

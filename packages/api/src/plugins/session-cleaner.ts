@@ -275,9 +275,11 @@ async function handleTrashEmojiMessage(
   event: TypedOmniEvent<'message.received'>,
 ): Promise<void> {
   const { content, chatId } = event.payload;
-  const { instanceId } = event.metadata;
+  const { instanceId, ingestMode } = event.metadata;
 
   if (!instanceId || !content?.text) return;
+  // A trash emoji from synced history was meant for back then: it must not reset today's session or answer the chat.
+  if (ingestMode === 'history-sync') return;
   if (!isTrashEmojiOnly(content.text)) return;
 
   const result = await withIdempotency(db, event.id, 'session-cleaner', async () => {
