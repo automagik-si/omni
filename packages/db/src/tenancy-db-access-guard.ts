@@ -2042,6 +2042,48 @@ export const REGISTERED_DB_ACCESS: readonly RegisteredDbAccess[] = [
       'Migration/backfill/schema tooling. The G2 online index phase: invoked explicitly by an operator with an explicit --url (DATABASE_URL is never read), outside the migration transaction, never from a request; the runtime role holds no privilege it needs.',
   },
   {
+    file: 'packages/db/scripts/repair-history-direction.ts',
+    table: '*',
+    class: 'migration-ddl',
+    justification:
+      'One-time data repair (#1901). Run by an operator with a login that bypasses row security, never from a request; it refuses a login for which row security is active.',
+  },
+  {
+    file: 'packages/db/scripts/repair-history-direction.ts',
+    table: 'chats',
+    class: 'migration-ddl',
+    justification:
+      'One-time data repair (#1901). Run by an operator with a login that bypasses row security, never from a request; it refuses a login for which row security is active.',
+  },
+  {
+    file: 'packages/db/scripts/repair-history-direction.ts',
+    table: 'messages',
+    class: 'migration-ddl',
+    justification:
+      'One-time data repair (#1901). Run by an operator with a login that bypasses row security, never from a request; it refuses a login for which row security is active.',
+  },
+  {
+    file: 'packages/db/scripts/repair-history-direction.ts',
+    table: 'omni_events',
+    class: 'migration-ddl',
+    justification:
+      'One-time data repair (#1901). Run by an operator with a login that bypasses row security, never from a request; it refuses a login for which row security is active.',
+  },
+  {
+    file: 'packages/db/scripts/repair-history-direction.ts',
+    table: 'persons',
+    class: 'migration-ddl',
+    justification:
+      'One-time data repair (#1901). Run by an operator with a login that bypasses row security, never from a request; it refuses a login for which row security is active.',
+  },
+  {
+    file: 'packages/db/scripts/repair-history-direction.ts',
+    table: 'platform_identities',
+    class: 'migration-ddl',
+    justification:
+      'One-time data repair (#1901). Run by an operator with a login that bypasses row security, never from a request; it refuses a login for which row security is active.',
+  },
+  {
     file: 'packages/db/src/migrate.ts',
     table: '*',
     class: 'migration-ddl',
