@@ -23,7 +23,7 @@ const minutesAgo = (minutes: number) => Math.floor(Date.now() / 1000) - minutes 
 
 async function answersTo(
   ingestMode: 'realtime' | 'history-sync' | undefined,
-  { sentAt = minutesAgo(60) as number | undefined, debounce = automation.debounce } = {},
+  { sentAt = minutesAgo(60), handedOver = Date.now(), debounce = automation.debounce } = {},
 ) {
   let handler: ((e: OmniEvent) => Promise<void>) | undefined;
   const subscription: Subscription = { id: 'sub', pattern: '*', unsubscribe: async () => {} };
@@ -49,7 +49,7 @@ async function answersTo(
       rawPayload: { messageTimestamp: sentAt },
     },
     metadata: { correlationId: 'c-1', instanceId: 'wa', personId: 'p-1', ingestMode },
-    timestamp: Date.now(),
+    timestamp: handedOver,
   } as unknown as OmniEvent);
   await Bun.sleep(30);
   await engine.stop();
@@ -73,6 +73,11 @@ describe('AutomationEngine and synced history', () => {
   // The live copy of a message is dropped when the sync brought it first, so a fresh one must still be answered.
   test('answers a message that was sent just now and came with the history', async () => {
     expect((await answersTo('history-sync', { sentAt: minutesAgo(1) })).sent).toBe(1);
+  });
+
+  test('does not answer it when the engine gets to it an hour later', async () => {
+    const hourAgo = { sentAt: minutesAgo(60), handedOver: Date.now() - 59 * 60_000 };
+    expect((await answersTo('history-sync', hourAgo)).sent).toBe(0);
   });
 
   test('an old message does not enter a debounce window either', async () => {

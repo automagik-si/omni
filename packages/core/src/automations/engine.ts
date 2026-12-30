@@ -48,8 +48,9 @@ const HISTORY_MAX_AGE_MS = 10 * 60_000;
 function isOldHistory(event: OmniEvent): boolean {
   if (event.metadata.ingestMode !== 'history-sync') return false;
   const { rawPayload } = event.payload as { rawPayload?: Record<string, unknown> };
-  const sentAt = extractPlatformTimestamp(rawPayload, event.timestamp);
-  return !sentAt || event.timestamp - sentAt.getTime() > HISTORY_MAX_AGE_MS;
+  const now = Date.now();
+  const sentAt = extractPlatformTimestamp(rawPayload, now);
+  return !sentAt || now - sentAt.getTime() > HISTORY_MAX_AGE_MS;
 }
 
 /** Connector deliveries authorize only their explicitly journaled targets (D7). */
