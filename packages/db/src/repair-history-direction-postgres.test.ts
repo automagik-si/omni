@@ -250,8 +250,44 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
   test('--undo is exact when a rightly stored message of the account shares the last second', async () => {
     await db
       .update(messages)
-      .set({ platformTimestamp: at(30) })
+      .set({ platformTimestamp: at(30), createdAt: at(30) })
       .where(eq(messages.externalId, 'sent-right'));
+    const before = await snapshot();
+    expect(run(['--apply', '--keep', keep]).out).toContain('chats: 1');
+    expect(run(['--undo', keep]).code).toBe(0);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  test('--undo keeps the side of a chat that Omni was just moving to a new message of the account', async () => {
+    const chat = (
+      await db
+        .select()
+        .from(chats)
+        .where(eq(chats.externalId, `${CONTACT}@s.whatsapp.net`))
+    )[0];
+    if (!chat) throw new Error('missing chat fixture');
+    // Omni stores the message with the chat's time first, and the chat's side a moment later.
+    await db.insert(messages).values({
+      chatId: chat.id,
+      externalId: 'just-sent',
+      source: 'realtime',
+      messageType: 'text',
+      platformTimestamp: at(600),
+      isFromMe: true,
+      rawPayload: { key: { fromMe: true } },
+    });
+    await db
+      .update(chats)
+      .set({ lastMessageAt: at(600) })
+      .where(eq(chats.id, chat.id));
+    expect(run(['--apply', '--keep', keep]).code).toBe(0);
+    await db.update(chats).set({ lastMessageFromMe: true }).where(eq(chats.id, chat.id));
+    expect(run(['--undo', keep]).code).toBe(0);
+    expect((await db.select().from(chats).where(eq(chats.id, chat.id)))[0]).toMatchObject({ lastMessageFromMe: true });
+  });
+
+  test('--undo is exact when the time of a chat has microseconds', async () => {
+    await db.execute(sql`UPDATE chats SET last_message_at = last_message_at - interval '0.000123 seconds'`);
     const before = await snapshot();
     expect(run(['--apply', '--keep', keep]).out).toContain('chats: 1');
     expect(run(['--undo', keep]).code).toBe(0);
@@ -459,6 +495,9 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
       run(['--keep', keep]),
       run(['--apply', '--undo', keep]),
       run(['--undo', keep]),
+      run(['--undo', '']),
+      run(['--apply', '--keep', `${keep}.new`, '--undo', '']),
+      run(['--keep', '']),
       run(['--aply']),
     ];
     for (const result of refused) expect(result.code).not.toBe(0);
@@ -504,18 +543,20 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect(run([], { databaseUrl: `${url}?sslmode=disable` }).out).toContain('messages: 4');
   });
 
-  test('it refuses to count for a login that row security hides messages from', async () => {
+  test.each(['messages', 'persons'])('it refuses a login that row security hides %s from', async (table) => {
     const password = crypto.randomUUID();
     await db.execute(sql.raw(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}'`));
     await db.execute(sql.raw(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO "${role}"`));
-    await db.execute(sql`ALTER TABLE messages ENABLE ROW LEVEL SECURITY`);
+    await db.execute(sql.raw(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`));
     try {
       const result = run([], { databaseUrl: pgRoleUrl(superUrl, database, { name: role, password }) });
       expect(result.code).not.toBe(0);
       expect(result.err).toContain('row security');
       expect(result.out).not.toContain('messages: 0');
     } finally {
-      await db.execute(sql`ALTER TABLE messages DISABLE ROW LEVEL SECURITY`);
+      await db.execute(sql.raw(`ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY`));
+      await db.execute(sql.raw(`DROP OWNED BY "${role}"`));
+      await db.execute(sql.raw(`DROP ROLE "${role}"`));
     }
   });
 });

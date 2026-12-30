@@ -26,7 +26,7 @@
  */
 import { closeSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { type SQLWrapper, and, asc, eq, gt, gte, inArray, isNotNull, notInArray, sql } from 'drizzle-orm';
+import { type SQLWrapper, and, asc, eq, gt, gte, inArray, isNotNull, lt, notInArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { type Database, chats, createDbHandle, messages, omniEvents, persons, platformIdentities } from '../src';
 
@@ -53,7 +53,7 @@ const Kept = z.discriminatedUnion('table', [
     id: z.string().uuid(),
     old: z.boolean().nullable(),
     lastMessageAt: z.coerce.date(),
-    /** Messages from the last second on that were already stored as the account's: they say nothing new to an undo. */
+    /** The account's messages from the last second on that were stored rightly before: they say nothing new to an undo. */
     alreadyMine: z.array(z.string().uuid()),
   }),
 ]);
@@ -191,6 +191,8 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
         gte(messages.platformTimestamp, chats.lastMessageAt),
         eq(messages.isFromMe, true),
         notInArray(messages.id, ids),
+        // Omni moves a chat to a new message first and turns its side a moment later; such a message is not one of these.
+        lt(messages.createdAt, sql`now() - interval '1 minute'`),
       ),
     );
   const kept = shown.flatMap(({ id, old, lastMessageAt }) => {
@@ -304,7 +306,8 @@ async function putBack(tx: Tx, row: Kept) {
         and(
           eq(chats.id, row.id),
           eq(chats.lastMessageFromMe, true),
-          eq(chats.lastMessageAt, row.lastMessageAt),
+          // The file has milliseconds, the database microseconds.
+          sql`date_trunc('milliseconds', ${chats.lastMessageAt}) = ${row.lastMessageAt.toISOString()}::timestamptz`,
           sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.chatId} = ${chats.id}
               AND ${messages.platformTimestamp} >= ${chats.lastMessageAt} AND ${messages.isFromMe}
               AND ${notInArray(messages.id, row.alreadyMine)})`,
@@ -384,7 +387,9 @@ async function main() {
     },
     strict: true,
   });
-  if (values.apply ? !values.keep || values.undo : values.keep)
+  const { apply: repair = false, keep: keepFile, undo: undoFile } = values;
+  const files = [keepFile, undoFile].filter((file) => file !== undefined);
+  if (files.includes('') || (repair ? !keepFile || undoFile : keepFile))
     throw new Error(
       'Use no flag to count, --apply --keep FILE to repair, or --undo FILE to bring the old values back.',
     );
@@ -397,14 +402,15 @@ async function main() {
   const { db, close } = createDbHandle({ url, maxConnections: 1 });
   try {
     const [hidden] = await db.execute<{ hidden: boolean }>(
-      sql`SELECT row_security_active('messages') OR row_security_active('omni_events') OR row_security_active('chats') AS hidden`,
+      sql`SELECT bool_or(row_security_active(name)) AS hidden
+          FROM unnest(ARRAY['messages', 'omni_events', 'chats', 'persons', 'platform_identities']) AS name`,
     );
     if (hidden?.hidden !== false)
       throw new Error(
-        'This login does not see every message: row security is on for it. Use the owner of the database.',
+        'This login does not see every row: row security is on for it. Use a login that bypasses row security.',
       );
-    if (values.apply && values.keep) await apply(db, values.keep);
-    else if (values.undo) await undo(db, values.undo);
+    if (repair && keepFile) await apply(db, keepFile);
+    else if (undoFile) await undo(db, undoFile);
     else await count(db);
   } finally {
     await close();
