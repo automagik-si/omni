@@ -501,6 +501,9 @@ export class AutomationEngine {
     const eventType = event.type;
     const instanceId = event.metadata.instanceId ?? 'global';
 
+    // Old messages that a history sync hands over are records. Acting on them would answer chats from weeks ago.
+    if (event.metadata.ingestMode === 'history-sync') return;
+
     // Find matching automations
     // Events older than an automation's enabledAt accumulated while it was
     // disabled; the shared durable consumer still delivers them on re-enable,

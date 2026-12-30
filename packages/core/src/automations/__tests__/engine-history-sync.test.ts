@@ -1,0 +1,62 @@
+/** Old messages that a history sync hands over are records: an automation must not answer them as if they were new. */
+
+import { describe, expect, mock, test } from 'bun:test';
+import type { EventBus, Subscription } from '../../events/bus';
+import type { OmniEvent } from '../../events/types';
+import { createAutomationEngine } from '../engine';
+import type { Automation } from '../types';
+
+const automation = {
+  id: 'auto-1',
+  name: 'Answer every message',
+  enabled: true,
+  priority: 0,
+  triggerEventType: 'message.received',
+  triggerConditions: null,
+  conditionLogic: 'and',
+  actions: [{ type: 'send_message', config: { instanceId: 'wa', to: '{{chatId}}', contentTemplate: 'Hello' } }],
+  debounce: { mode: 'none' },
+} as unknown as Automation;
+
+async function answersTo(ingestMode: 'realtime' | 'history-sync' | undefined, debounce = automation.debounce) {
+  let handler: ((e: OmniEvent) => Promise<void>) | undefined;
+  const subscription: Subscription = { id: 'sub', pattern: '*', unsubscribe: async () => {} };
+  const bus = {
+    subscribePattern: async (_pattern: string, handle: (e: OmniEvent) => Promise<void>) => {
+      handler = handle;
+      return subscription;
+    },
+    subscribe: async () => subscription,
+  } as unknown as EventBus;
+  const onReceived = mock(async () => {});
+  const sendMessage = mock(async (_config: unknown) => {});
+  const engine = createAutomationEngine({ defaultConcurrency: 5, reconcileIntervalMs: 0, onReceived });
+  await engine.start(bus, [{ ...automation, debounce }], { sendMessage: sendMessage as never });
+  await handler?.({
+    id: 'evt-1',
+    type: 'message.received',
+    payload: { externalId: 'wa-1', chatId: 'c@x', from: 'c', content: { type: 'text', text: 'hi' }, rawPayload: {} },
+    metadata: { correlationId: 'c-1', instanceId: 'wa', personId: 'p-1', ingestMode },
+    timestamp: Date.now(),
+  } as unknown as OmniEvent);
+  await Bun.sleep(30);
+  await engine.stop();
+  return { sent: sendMessage.mock.calls.length, received: onReceived.mock.calls.length };
+}
+
+describe('AutomationEngine and synced history', () => {
+  test('answers a new message', async () => {
+    expect((await answersTo('realtime')).sent).toBe(1);
+    expect((await answersTo(undefined)).sent).toBe(1);
+  });
+
+  test('does not answer an old message from a history sync', async () => {
+    expect(await answersTo('history-sync')).toEqual({ sent: 0, received: 1 });
+  });
+
+  test('an old message does not enter a debounce window either', async () => {
+    const window = { mode: 'fixed', delayMs: 1 } as unknown as Automation['debounce'];
+    expect((await answersTo('realtime', window)).sent).toBe(1);
+    expect((await answersTo('history-sync', window)).sent).toBe(0);
+  });
+});
