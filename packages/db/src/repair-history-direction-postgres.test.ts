@@ -109,7 +109,15 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
       senderPlatformUserId: CONTACT,
       senderDisplayName: 'Contact',
       isFromMe,
-      rawPayload: { key: { id: externalId, fromMe }, ...(externalId === 'sent-wrong' ? { pushName: 'Me' } : {}) },
+      rawPayload: {
+        // In a group WhatsApp names the account that sent it, which may no longer be the one connected today.
+        key: {
+          id: externalId,
+          fromMe,
+          ...(externalId === 'sent-wrong-older' ? { participant: '5511900007777:3@s.whatsapp.net' } : {}),
+        },
+        ...(externalId === 'sent-wrong' ? { pushName: 'Me' } : {}),
+      },
     });
     await db.insert(messages).values([
       row(answered, 'received', 10, false, false),
@@ -177,13 +185,17 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect(changed('events')).toEqual(['sent-wrong']);
     expect(await message('sent-wrong')).toMatchObject({
       isFromMe: true,
-      senderPlatformUserId: '5511900000000',
+      senderPlatformUserId: null,
       senderPersonId: null,
       senderDisplayName: 'Me',
       textContent: 'secret sent-wrong',
     });
     // Without WhatsApp's own name in the message, the stored one was the contact's.
-    expect(await message('sent-wrong-older')).toMatchObject({ isFromMe: true, senderDisplayName: null });
+    expect(await message('sent-wrong-older')).toMatchObject({
+      isFromMe: true,
+      senderPlatformUserId: '5511900007777',
+      senderDisplayName: null,
+    });
     expect(Object.fromEntries(after.chats.map((c) => [c.externalId, c.lastMessageFromMe]))).toEqual({
       [`${CONTACT}@s.whatsapp.net`]: true,
       '5511900005678@s.whatsapp.net': false,
@@ -211,6 +223,51 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect(result.out).toContain('left alone, not repaired or changed since: 2');
     expect(await message('sent-wrong')).toMatchObject({ isFromMe: true, senderPlatformUserId: 'changed' });
     expect(await message('sent-wrong-older')).toMatchObject({ isFromMe: false, senderPlatformUserId: CONTACT });
+  });
+
+  test('--undo keeps the side of a chat where the account wrote again in the same second', async () => {
+    run(['--apply', '--keep', keep]);
+    const [chat] = await db
+      .select()
+      .from(chats)
+      .where(eq(chats.externalId, `${CONTACT}@s.whatsapp.net`));
+    if (!chat) throw new Error('missing chat fixture');
+    await db.insert(messages).values({
+      chatId: chat.id,
+      externalId: 'answer',
+      source: 'realtime',
+      messageType: 'text',
+      platformTimestamp: at(30),
+      isFromMe: true,
+    });
+    const result = run(['--undo', keep]);
+    expect(result.err).toBe('');
+    expect(result.out).toContain('left alone, not repaired or changed since: 1');
+    expect(await message('sent-wrong')).toMatchObject({ isFromMe: false });
+    expect((await db.select().from(chats).where(eq(chats.id, chat.id)))[0]).toMatchObject({ lastMessageFromMe: true });
+  });
+
+  test('a deleted answer does not hide a contact who waits', async () => {
+    await db
+      .update(messages)
+      .set({ status: 'deleted', deletedAt: at(31) })
+      .where(eq(messages.externalId, 'sent-wrong'));
+    expect(run([]).out).toContain('chats whose last message shows the wrong side: 0');
+    expect(run(['--apply', '--keep', keep]).code).toBe(0);
+    expect(await message('sent-wrong')).toMatchObject({ isFromMe: true });
+    expect((await db.select().from(chats)).filter((chat) => chat.lastMessageFromMe)).toEqual([]);
+  });
+
+  test('only a real true in the record counts, not the word "true"', async () => {
+    for (const table of [messages, omniEvents])
+      await db
+        .update(table)
+        .set({ rawPayload: sql`jsonb_set(raw_payload, '{key,fromMe}', '"true"')` })
+        .where(sql`raw_payload->'key'->>'fromMe' = 'true'`);
+    const before = await snapshot();
+    expect(run([]).out).toMatch(/messages: 0\n {2}journal entries: 0\n.*wrong side: 0\n/);
+    expect(run(['--apply', '--keep', keep]).code).toBe(0);
+    expect(await snapshot()).toEqual(before);
   });
 
   async function manyMessages() {
@@ -277,7 +334,10 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     });
   });
 
-  test('a contact who writes at the very moment the repair looks at the chat still waits afterwards', async () => {
+  test.each([
+    ['later', 600],
+    ['in the same second', 30],
+  ])('a contact who writes %s, at the very moment the repair looks at the chat, still waits', async (_, seconds) => {
     const externalId = `${CONTACT}@s.whatsapp.net`;
     const chat = (await db.select().from(chats).where(eq(chats.externalId, externalId)))[0];
     if (!chat) throw new Error('missing chat fixture');
@@ -289,11 +349,11 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
         externalId: 'just-now',
         source: 'realtime',
         messageType: 'text',
-        platformTimestamp: at(600),
+        platformTimestamp: at(seconds),
       });
       await tx
         .update(chats)
-        .set({ lastMessageAt: at(600), lastMessageFromMe: false })
+        .set({ lastMessageAt: at(seconds), lastMessageFromMe: false })
         .where(eq(chats.id, chat.id));
       command = Bun.spawn({
         cmd: [process.execPath, script, '--database', named, '--apply', '--keep', keep],
@@ -310,7 +370,7 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     });
     expect(await command?.exited).toBe(0);
     const after = (await db.select().from(chats).where(eq(chats.id, chat.id)))[0];
-    expect(after).toMatchObject({ lastMessageAt: at(600), lastMessageFromMe: false });
+    expect(after).toMatchObject({ lastMessageAt: at(seconds), lastMessageFromMe: false });
     expect(await message('sent-wrong')).toMatchObject({ isFromMe: true });
     expect(await message('just-now')).toMatchObject({ isFromMe: false });
   });
@@ -408,19 +468,29 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
 
   test('an incomplete or malformed address is refused before connecting, and never shown', () => {
     for (const databaseUrl of [
-      'bob:hunter2@h/x',
-      'postgres://bob:123/hunter2@host/x',
-      'https://bob:hunter2@host:5432/x',
-      'postgres://bob:hunter2@host/x',
-      'postgres://bob:hunter2@host:5432',
-      'postgres://bob:hunter2@host:5432/',
-      'postgres://bob:hunter2@host:none/x',
+      'bob:hunter2@h.invalid/x',
+      'postgres://bob:123/hunter2@host.invalid/x',
+      'https://bob:hunter2@host.invalid:5432/x',
+      'postgres://bob:hunter2@host.invalid/x',
+      'postgres://bob:hunter2@host.invalid:5432',
+      'postgres://bob:hunter2@host.invalid:5432/',
+      'postgres://bob:hunter2@host.invalid:none/x',
+      // The driver would go to another database, login, schema or computer than the address seems to name.
+      'postgres://bob:hunter2@host.invalid:5432/x?database=other',
+      'postgres://bob:hunter2@host.invalid:5432/x?sslmode=disable&user=other',
+      'postgres://bob:hunter2@host.invalid:5432/x?host=other.invalid',
+      'postgres://bob:hunter2@host.invalid:5432/x?options=-csearch_path%3Dother',
+      'postgres://bob:hunter2@other.invalid,x@host.invalid:5432/x',
     ]) {
-      const result = run([], { databaseUrl, name: 'host/x' });
+      const result = run([], { databaseUrl, name: 'host.invalid:5432/x' });
       expect(result.code).not.toBe(0);
       expect(result.err).toContain('postgres://USER:PASSWORD@HOST:PORT/NAME');
       expect(result.out + result.err).not.toMatch(/hunter2|bob/);
     }
+  });
+
+  test('an address may ask for or against encryption', () => {
+    expect(run([], { databaseUrl: `${url}?sslmode=disable` }).out).toContain('messages: 4');
   });
 
   test('it refuses to count for a login that row security hides messages from', async () => {
