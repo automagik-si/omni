@@ -247,6 +247,17 @@ maybe('repair of history stored in the wrong direction (real PostgreSQL)', () =>
     expect((await db.select().from(chats).where(eq(chats.id, chat.id)))[0]).toMatchObject({ lastMessageFromMe: true });
   });
 
+  test('--undo is exact when a rightly stored message of the account shares the last second', async () => {
+    await db
+      .update(messages)
+      .set({ platformTimestamp: at(30) })
+      .where(eq(messages.externalId, 'sent-right'));
+    const before = await snapshot();
+    expect(run(['--apply', '--keep', keep]).out).toContain('chats: 1');
+    expect(run(['--undo', keep]).code).toBe(0);
+    expect(await snapshot()).toEqual(before);
+  });
+
   test('a deleted answer does not hide a contact who waits', async () => {
     await db
       .update(messages)

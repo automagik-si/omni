@@ -26,7 +26,7 @@
  */
 import { closeSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { type SQLWrapper, and, asc, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
+import { type SQLWrapper, and, asc, eq, gt, gte, inArray, isNotNull, notInArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { type Database, chats, createDbHandle, messages, omniEvents, persons, platformIdentities } from '../src';
 
@@ -53,6 +53,8 @@ const Kept = z.discriminatedUnion('table', [
     id: z.string().uuid(),
     old: z.boolean().nullable(),
     lastMessageAt: z.coerce.date(),
+    /** Messages from the last second on that were already stored as the account's: they say nothing new to an undo. */
+    alreadyMine: z.array(z.string().uuid()),
   }),
 ]);
 type Kept = z.infer<typeof Kept>;
@@ -176,9 +178,25 @@ async function repairMessages(tx: Tx, after: string, keep: (rows: Kept[]) => voi
     .select({ id: chats.id, old: chats.lastMessageFromMe, lastMessageAt: chats.lastMessageAt })
     .from(chats)
     .where(and(inThese, shownLast));
-  const kept = shown.flatMap(({ id, old, lastMessageAt }) =>
-    lastMessageAt ? [{ table: 'chats' as const, id, old, lastMessageAt }] : [],
-  );
+  const mine = await tx
+    .select({ id: messages.id, chatId: messages.chatId })
+    .from(messages)
+    .innerJoin(chats, eq(chats.id, messages.chatId))
+    .where(
+      and(
+        inArray(
+          chats.id,
+          shown.map((chat) => chat.id),
+        ),
+        gte(messages.platformTimestamp, chats.lastMessageAt),
+        eq(messages.isFromMe, true),
+        notInArray(messages.id, ids),
+      ),
+    );
+  const kept = shown.flatMap(({ id, old, lastMessageAt }) => {
+    const alreadyMine = mine.filter((message) => message.chatId === id).map((message) => message.id);
+    return lastMessageAt ? [{ table: 'chats' as const, id, old, lastMessageAt, alreadyMine }] : [];
+  });
   if (kept.length > 0) {
     keep(kept);
     const shownIds = kept.map((chat) => chat.id);
@@ -288,7 +306,8 @@ async function putBack(tx: Tx, row: Kept) {
           eq(chats.lastMessageFromMe, true),
           eq(chats.lastMessageAt, row.lastMessageAt),
           sql`NOT EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.chatId} = ${chats.id}
-              AND ${messages.platformTimestamp} >= ${chats.lastMessageAt} AND ${messages.isFromMe})`,
+              AND ${messages.platformTimestamp} >= ${chats.lastMessageAt} AND ${messages.isFromMe}
+              AND ${notInArray(messages.id, row.alreadyMine)})`,
         ),
       )
       .returning({ id: chats.id });
