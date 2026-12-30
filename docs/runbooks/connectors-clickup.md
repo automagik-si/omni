@@ -64,17 +64,19 @@ and 404 means the id is wrong or does not exist there.
 ## 3. Make an automation in Omni
 
 ```bash
-omni automations create --name "Comment on done tasks" \
+omni automations create --name "Comment on status changes" \
   --trigger connector.event \
   --action connector.call --action-config '{
     "connectorId":"<connector-id>",
     "action":"add_comment",
-    "input":{"taskId":"{{payload.task_id}}","comment":"Done: {{payload.status}}"}
+    "input":{"taskId":"{{payload.task_id}}","comment":"The status changed."}
   }'
 ```
 
 The trigger is always the single literal `connector.event`; the subscription
-decides which delivery runs which automation.
+decides which delivery runs which automation. This one comments on every status
+change. To act on some only, give the subscription in step 4 a filter on a field
+of your deliveries: `--filters-json '{"<path.to.field>":"<exact value>"}'`.
 
 ## 4. Create the event subscription
 

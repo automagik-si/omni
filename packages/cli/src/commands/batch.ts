@@ -14,7 +14,7 @@ import type { BatchJobType, CostEstimate, OmniClient, ProcessableContentType } f
 import { Command } from 'commander';
 import { getClient } from '../client.js';
 import * as output from '../output.js';
-import { promptLine } from '../prompt.js';
+import { personAt, promptLine } from '../prompt.js';
 import { resolveBatchJobId } from '../resolve.js';
 
 // ============================================================================
@@ -171,8 +171,8 @@ async function handleList(client: OmniClient, options: ListOptions): Promise<voi
 export async function handleCreate(
   client: OmniClient,
   options: CreateOptions,
-  /** Asks the person at the terminal; absent when nobody is there. */
-  ask?: (question: string) => Promise<string>,
+  /** The person at the terminal; absent when nobody is there. */
+  person?: { show: (text: string) => void; ask: (question: string) => Promise<string> },
 ): Promise<void> {
   // Validate required options based on type
   if (options.type === 'targeted_chat_sync' && !options.chat) {
@@ -201,19 +201,19 @@ export async function handleCreate(
         contentTypes,
       });
 
-      // biome-ignore lint/suspicious/noConsole: CLI output
-      console.log(`\n${formatEstimate(estimate)}\n`);
+      // The person reads the estimate where the question comes, also when stdout goes to a file.
+      (person?.show ?? output.info)(`\n${formatEstimate(estimate)}\n`);
 
       if (estimate.totalItems === 0) {
         output.info('No items to process. Job not created.');
         return;
       }
     } catch (err) {
-      output.warn(`Could not estimate: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      (person?.show ?? output.warn)(`Could not estimate: ${err instanceof Error ? err.message : 'Unknown error'}`);
     }
 
     // A job can cost money (transcription), so ask when somebody is there to answer.
-    if (ask && !/^y(es)?$/i.test(await ask('Create this job? [y/N]'))) {
+    if (person && !/^y(es)?$/i.test(await person.ask('Create this job? [y/N]'))) {
       output.info('Job not created.');
       return;
     }
@@ -368,9 +368,15 @@ export function createBatchCommand(): Command {
     .action(async (options: CreateOptions) => {
       const client = getClient();
       try {
-        // The question goes to stderr, so it also works when stdout is piped to a file.
-        const somebodyThere = process.stdin.isTTY && process.stderr.isTTY;
-        await handleCreate(client, options, somebodyThere ? promptLine : undefined);
+        const screen = personAt();
+        await handleCreate(
+          client,
+          options,
+          screen && {
+            show: (text) => void screen.write(`${text}\n`),
+            ask: (question) => promptLine(question, process.stdin, screen),
+          },
+        );
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unknown error';
         output.error(`Failed to create job: ${message}`);

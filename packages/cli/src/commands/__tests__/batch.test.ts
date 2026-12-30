@@ -18,19 +18,27 @@ function fakeClient() {
   return { create, estimate, client: { batchJobs: { create, estimate } } as unknown as OmniClient };
 }
 
+/** A person who gives one answer, and what they had on the screen by then. */
+function person(answer: string) {
+  const seen: string[] = [];
+  return { seen, show: (text: string) => void seen.push(text), ask: mock(async () => answer) };
+}
+
 const job = { instance: 'instance-1', type: 'time_based_batch' as const, days: 1 };
 
 describe('omni batch create', () => {
   test('creates nothing when the person says no', async () => {
     const { client, create, estimate } = fakeClient();
-    await handleCreate(client, job, async () => 'n');
+    const somebody = person('n');
+    await handleCreate(client, job, somebody);
+    expect(somebody.seen.join('')).toContain('$0.01');
     expect(estimate).toHaveBeenCalledTimes(1);
     expect(create).not.toHaveBeenCalled();
   });
 
   test('creates the job when the person says yes', async () => {
     const { client, create } = fakeClient();
-    await handleCreate(client, job, async () => 'y');
+    await handleCreate(client, job, person('y'));
     expect(create).toHaveBeenCalledTimes(1);
   });
 
@@ -38,9 +46,9 @@ describe('omni batch create', () => {
     const command = createBatchCommand().commands.find((c) => c.name() === 'create');
     command?.parseOptions(['--instance', 'instance-1', '--type', 'time_based_batch', '--days', '1', '--no-confirm']);
     const { client, create, estimate } = fakeClient();
-    const ask = mock(async () => 'n');
-    await handleCreate(client, { ...job, ...command?.opts() }, ask);
-    expect(ask).not.toHaveBeenCalled();
+    const somebody = person('n');
+    await handleCreate(client, { ...job, ...command?.opts() }, somebody);
+    expect(somebody.ask).not.toHaveBeenCalled();
     expect(estimate).not.toHaveBeenCalled();
     expect(create).toHaveBeenCalledTimes(1);
   });

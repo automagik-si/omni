@@ -350,7 +350,7 @@ omni schedule cancel <id>
 # Platform multitenancy (requires OMNI_MULTITENANCY_ENABLED=true and PLATFORM credential)
 omni tenants create --slug acme --name "Acme" --max-key-ttl 7776000 --max-key-rate 100 --max-key-budget 1000 --reason "onboarding"
 omni tenants keys issue-root <tenant-id> --principal <uuid> --membership <uuid> --role tenant-owner \
-  --name root --scopes "tenant:*" --expires 2027-12-01 --rate-limit 100 --budget 1000 --reason "bootstrap"
+  --name root --scopes "tenant:*" --expires <ISO time, at most 90 days ahead> --rate-limit 100 --budget 1000 --reason "bootstrap"
 omni multitenancy status
 ```
 

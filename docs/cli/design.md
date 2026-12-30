@@ -659,7 +659,7 @@ omni access list --instance <id>           # Filter by instance
 omni access create --type deny ...        # Create deny rule
 omni access create --type allow ...       # Create allow rule
 omni access delete <id>                   # Delete rule
-omni access check <instance> <user>       # Check access
+omni access check --instance <id> --user <id>  # Check access
 ```
 
 ## Settings
