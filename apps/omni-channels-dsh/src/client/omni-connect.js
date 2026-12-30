@@ -106,16 +106,19 @@ export function foundRow(omni, { mac = false, linked = false } = {}) {
   }
   if (omni.hasKey) return row(t('Ready'), 'ok', 'use', t('This computer has its key, so it connects without a code.'))
   if (omni.pairing === 'off') return row(t('Sign-in off'), 'muted', null, t('Sign-in from devices is off on this Omni.'))
+  // No owner yet, so no one can approve this device; Connect stays to retry once it is claimed.
+  if (omni.pairing === 'unclaimed') return row(t('No owner yet'), 'warn', 'connect', t(UNAVAILABLE_REASONS.unclaimed))
   return row(t('Ready'), 'ok', 'connect', t('Approve this device from your phone.'))
 }
 
 /**
  * What the page says when a typed address answers that it cannot approve this app
- * (omni-link.js start): too old (`version` from its health), or pairing off.
+ * (omni-link.js start): too old (`version` from its health), pairing off, or no owner yet.
  */
 const UNAVAILABLE_REASONS = Object.freeze({
   'too-old': 'This Omni is too old to pair from here. Update it, or paste an API key or the link it sent you.',
   off: 'Pairing is off on this Omni. Its owner can turn it on, or you can paste an API key.',
+  unclaimed: 'This Omni has no owner yet. Run "omni claim" where it runs (add --server <name> if your Omni CLI uses another Omni), then try again.',
 })
 export function unavailableWords(reply) {
   console.warn('Omni cannot approve this app:', reply)
@@ -231,6 +234,13 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
 
   // The row a pairing started from, so its success shows there.
   const pairingRow = useRef(REMOTE)
+  // A sign-in starts only on an Omni with an owner, so a found one seen unclaimed was claimed
+  // meanwhile: its row stops saying so, even if this sign-in is cancelled.
+  const startPairing = (row, details) => {
+    pairingRow.current = row
+    setFound(list => list?.map(omni => (omni.id === row && omni.pairing === 'unclaimed' ? { ...omni, pairing: 'available', canPair: true } : omni)) ?? list)
+    setPairing(details)
+  }
   const finish = async (row, origin, version = null) => {
     setPairing(null)
     setTerminal(null)
@@ -279,8 +289,7 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
         if (row === REMOTE) setRemoteKey({ url: reply.url, reason: reply.reason, version: reply.version ?? null })
         setProblem(unavailableWords(reply))
       } else if (reply.pairing) {
-        pairingRow.current = row
-        setPairing(reply.pairing)
+        startPairing(row, reply.pairing)
       } else if (reply.message) {
         console.warn('Omni connect action did not complete:', reply.message)
         setProblem(t('Could not connect to Omni. Try again.'))
@@ -317,10 +326,12 @@ export function ConnectOmni({ onPaired, embedded = false } = {}) {
   const terminalEnded = (reply) => {
     if (reply.state !== 'done' || !reply.result) return
     if (reply.result.status === 'paired') void finish(terminal?.row ?? LOCAL, reply.result.origin, reply.result.version ?? null)
-    else if (reply.result.pairing) {
-      pairingRow.current = terminal?.row ?? REMOTE
+    else if (reply.result.status === 'unavailable') {
       setTerminal(null)
-      setPairing(reply.result.pairing)
+      setProblem(unavailableWords(reply.result))
+    } else if (reply.result.pairing) {
+      setTerminal(null)
+      startPairing(terminal?.row ?? REMOTE, reply.result.pairing)
     }
   }
 
