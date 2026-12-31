@@ -107,6 +107,21 @@ test('messages of one second keep their order, and a failed look-up of the LID s
   expect(f.emitted.map((m) => m.rawPayload.isFromMe)).toEqual([true, false]);
 });
 
+test('a reply that waits for the name of who it quotes keeps its place in the chat', async () => {
+  const f = await fixture({ id: OWNER });
+  const question = message({ remoteJid: CONTACT, fromMe: true });
+  const reply = message({ remoteJid: CONTACT, fromMe: false });
+  reply.message = {
+    extendedTextMessage: {
+      text: 'Closed',
+      contextInfo: { stanzaId: question.key.id, participant: OWNER, quotedMessage: { conversation: 'Open?' } },
+    },
+  };
+  // The newest first, as WhatsApp hands them over: the reply is the last message of the chat.
+  await f.plugin.handleHistorySync('line', { chats: [], contacts: [], messages: [reply, question] });
+  expect(f.emitted.map((m) => m.rawPayload.isFromMe)).toEqual([false, true]);
+});
+
 test("a contact's LID with the digits of the owner's phone number is not the owner's chat", async () => {
   const f = await fixture({ id: OWNER });
   await f.internals.processHistoryMessage('line', message({ remoteJid: '5511900000000@lid', fromMe: true }));
