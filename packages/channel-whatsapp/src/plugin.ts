@@ -651,11 +651,22 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     });
   }
 
-  /** Whether the chat is the account's chat with itself, by phone number or LID. */
-  private isOwnChat(instanceId: string, chatId: string): boolean {
-    const user = this.sockets.get(instanceId)?.user;
+  /** Whether the message is in the account's chat with itself, by phone number or LID. */
+  private async isOwnChat(instanceId: string, key: WAMessage['key']): Promise<boolean> {
+    const sock = this.sockets.get(instanceId);
     const lidCache = this.getLidMappingCache(instanceId);
-    return [user?.id, user?.lid].some((ownJid) => !!ownJid && this.isMentioningOwner([chatId], ownJid, lidCache));
+    const isOwn = (jid: string | null | undefined) =>
+      !!jid && [sock?.user?.id, sock?.user?.lid].some((own) => !!own && this.isMentioningOwner([jid], own, lidCache));
+    if (isOwn(key.remoteJid) || isOwn(key.remoteJidAlt)) return true;
+    if (!key.remoteJid?.endsWith('@lid') || key.remoteJidAlt || lidCache.has(key.remoteJid)) return false;
+    // Baileys keeps the LIDs that come with a history before it hands the history over. The list itself does not
+    // reach us: its event buffer drops it.
+    try {
+      return isOwn(await sock?.signalRepository.lidMapping.getPNForLID(key.remoteJid));
+    } catch (error) {
+      this.logger.debug('Could not look up the LID of a history chat', { instanceId, error: String(error) });
+      return false;
+    }
   }
 
   /**
@@ -4757,7 +4768,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         isFromMe, // The direction every consumer reads, as in live messages
         isHistorySync: true, // Old messages never approve a login or act for the owner
         // What the account wrote to somebody else is a record, never a turn for an agent. Its own chat stays one.
-        noAgentDispatch: isFromMe && !this.isOwnChat(instanceId, chatId),
+        noAgentDispatch: isFromMe && !(await this.isOwnChat(instanceId, msg.key)),
       };
       if (content.localPath) rawPayload.mediaLocalPath = content.localPath;
       this.enrichPayloadWithChatName(rawPayload, instanceId, chatId);

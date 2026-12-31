@@ -8,11 +8,11 @@ const OWNER = '5511900000000:7@s.whatsapp.net';
 const CONTACT = '5511900001234@s.whatsapp.net';
 const GROUP = '120363000000000001@g.us';
 
-async function fixture() {
+async function fixture(user: { id: string; lid?: string } = { id: OWNER, lid: '178590000000000:7@lid' }) {
   const plugin = new WhatsAppPlugin();
   const noop = () => {};
   const logger = { debug: noop, info: noop, warn: noop, error: noop };
-  const emitted: { from: string; isHistorySync?: boolean; rawPayload: Record<string, unknown> }[] = [];
+  const emitted: { from: string; chatId?: string; isHistorySync?: boolean; rawPayload: Record<string, unknown> }[] = [];
   await plugin.initialize({
     eventBus: { publish: async () => ({ id: 'event' }), publishGeneric: async () => ({ id: 'event' }) },
     logger: { ...logger, child: () => logger },
@@ -25,11 +25,11 @@ async function fixture() {
     emitMessageReceived: (message: (typeof emitted)[number]) => Promise<void>;
     processHistoryMessage: (instanceId: string, message: WAMessage, state?: unknown) => Promise<void>;
   };
-  internals.sockets.set('line', { user: { id: OWNER, lid: '178590000000000:7@lid' } });
+  internals.sockets.set('line', { user });
   internals.emitMessageReceived = async (message) => {
     emitted.push(message);
   };
-  return { internals, emitted };
+  return { plugin, internals, emitted };
 }
 
 const message = (key: WAMessage['key']): WAMessage => ({
@@ -57,6 +57,41 @@ test('what the owner wrote to their own chat, or received, may still reach an ag
   await f.internals.processHistoryMessage('line', message({ remoteJid: '178590000000000@lid', fromMe: true }));
   await f.internals.processHistoryMessage('line', message({ remoteJid: CONTACT, fromMe: false }));
   expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([false, false, false]);
+});
+
+/** Before the socket knows its own LID, only WhatsApp's history says that a `@lid` chat is the account's own. */
+const OWN_LID = '178590000000000@lid';
+const OTHER_LID = '178590000000001@lid';
+
+test("the owner's own chat is known by the LID that Baileys keeps from the history", async () => {
+  const f = await fixture({ id: OWNER });
+  const phones: Record<string, string> = { [OWN_LID]: '5511900000000:0@s.whatsapp.net', [OTHER_LID]: CONTACT };
+  const lookUp = async (lid: string) => {
+    if (!phones[lid]) throw new Error('no answer');
+    return phones[lid];
+  };
+  Object.assign(f.internals.sockets.get('line') as object, {
+    signalRepository: { lidMapping: { getPNForLID: lookUp } },
+  });
+  const chats = [OWN_LID, OTHER_LID, '178590000000002@lid'];
+  await f.plugin.handleHistorySync('line', {
+    chats: [],
+    contacts: [],
+    messages: chats.map((remoteJid) => message({ remoteJid, fromMe: true })),
+  });
+  expect(f.emitted.map((m) => [m.chatId, m.rawPayload.noAgentDispatch]).sort()).toEqual([
+    [OWN_LID, false],
+    [OTHER_LID, true],
+    ['178590000000002@lid', true],
+  ]);
+});
+
+test("the owner's own chat is known by the phone number that comes with the message", async () => {
+  const f = await fixture({ id: OWNER });
+  const own = { remoteJid: OWN_LID, remoteJidAlt: '5511900000000@s.whatsapp.net', fromMe: true };
+  await f.internals.processHistoryMessage('line', message(own));
+  await f.internals.processHistoryMessage('line', message({ ...own, remoteJid: OTHER_LID, remoteJidAlt: CONTACT }));
+  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([false, true]);
 });
 
 test('a received message keeps its sender and is not from me', async () => {
