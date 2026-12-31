@@ -34,6 +34,7 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
   let db: Database;
   let instanceId: string;
   let replayed: string[];
+  let fromHistory: string[];
   let bus: EventBus;
 
   beforeAll(async () => {
@@ -50,9 +51,11 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
 
   beforeEach(async () => {
     replayed = [];
+    fromHistory = [];
     bus = {
-      publish: async (_type: string, payload: { externalId: string }) => {
+      publish: async (_type: string, payload: { externalId: string; rawPayload?: Record<string, unknown> }) => {
         replayed.push(payload.externalId);
+        if (payload.rawPayload?.isHistorySync === true) fromHistory.push(payload.externalId);
         return { id: crypto.randomUUID() };
       },
     } as unknown as EventBus;
@@ -75,7 +78,7 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
   });
 
   /** One unanswered message in a chat of its own. */
-  async function unanswered(externalId: string, at: Date): Promise<void> {
+  async function unanswered(externalId: string, at: Date, source: 'realtime' | 'sync' = 'realtime'): Promise<void> {
     const [chat] = await db
       .insert(chats)
       .values({ instanceId, externalId: `chat-${externalId}`, chatType: 'dm', channel: 'asc-flow' })
@@ -83,7 +86,7 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
     await db.insert(messages).values({
       chatId: chat?.id as string,
       externalId,
-      source: 'realtime',
+      source,
       messageType: 'text',
       textContent: 'hello',
       platformTimestamp: at,
@@ -121,6 +124,16 @@ postgresDescribe('reconnect replay window (real PostgreSQL)', () => {
     await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
 
     expect(replayed).toEqual(['in-flight']);
+  });
+
+  test('a replayed message still says that it came from history, whoever stored it (#1901)', async () => {
+    await unanswered('from-a-sync-job', ago(2), 'sync');
+    await unanswered('live', ago(1));
+
+    await new AgentReplayService(db, bus).onInstanceConnect(instanceId);
+
+    expect(replayed).toEqual(['from-a-sync-job', 'live']);
+    expect(fromHistory).toEqual(['from-a-sync-job']);
   });
 
   test('messages from an outage are still replayed: a fresh connect does not move the window', async () => {

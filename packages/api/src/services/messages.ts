@@ -158,6 +158,8 @@ export interface CreateMessageOptions {
   source: MessageSource;
   messageType: MessageType;
   textContent?: string;
+  /** The chat list text, when the caller knows how the chat shows it; otherwise built from the message. */
+  chatPreview?: string;
   platformTimestamp: Date;
   // Sender info
   senderPersonId?: string;
@@ -211,7 +213,9 @@ const MEDIA_BADGES: Record<string, string> = {
 
 /** Build a rich preview string for the chat's lastMessagePreview */
 function buildMessagePreview(options: CreateMessageOptions): string {
-  const sender = options.isFromMe ? 'You' : (options.senderDisplayName ?? null);
+  // History keeps this text, beside `lastMessageFromMe`, which already says "You" (#1901).
+  const own = options.source === 'sync' ? null : 'You';
+  const sender = options.isFromMe ? own : (options.senderDisplayName ?? null);
 
   // Build content part
   let content: string;
@@ -752,9 +756,20 @@ export class MessageService {
       }
 
       // Update chat stats (in same transaction - ATOMIC)
-      const preview = buildMessagePreview(options);
+      const preview =
+        options.chatPreview === undefined
+          ? buildMessagePreview(options)
+          : sanitizeMessageText(options.chatPreview.substring(0, 500));
       const timestamp = options.platformTimestamp.toISOString();
-      const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp}`;
+      // WhatsApp's times are whole seconds and its history comes in no sure order; what Omni itself sends has
+      // milliseconds. So there a received message counts as later than anything of its second that is not known to be
+      // received: nobody who waits for an answer is hidden (#1901).
+      const secondEnd = new Date(options.platformTimestamp.getTime() + 1000).toISOString();
+      const overSent =
+        options.isFromMe || options.platformTimestamp.getMilliseconds() !== 0
+          ? sql`false`
+          : sql`${chats.channel} LIKE 'whatsapp%' AND ${chats.lastMessageAt} < ${secondEnd} AND ${chats.lastMessageFromMe} IS NOT FALSE`;
+      const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${overSent})`;
       await tx
         .update(chats)
         .set({
@@ -768,6 +783,9 @@ export class MessageService {
             options.source === 'sync'
               ? sql`CASE WHEN ${newer} THEN ${preview} ELSE ${chats.lastMessagePreview} END`
               : preview,
+          ...(options.source === 'sync' && {
+            lastMessageFromMe: sql`CASE WHEN ${newer} THEN ${options.isFromMe ?? false} ELSE ${chats.lastMessageFromMe} END`,
+          }),
           messageCount: sql`${chats.messageCount} + 1`,
           // Unread count is managed by platform-native events (chat.unread-updated)
           updatedAt: new Date(),

@@ -651,6 +651,46 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     });
   }
 
+  /** As in live messages: the account is the sender of what it sent, not the contact or the group (#1901). */
+  private historySender(instanceId: string, key: WAMessage['key'], chatId: string): string {
+    const sender = key.fromMe ? this.getMeJid(instanceId) : key.participant;
+    return fromJid(sender || chatId).id;
+  }
+
+  /** Whether the message is in the account's chat with itself, by phone number or LID. */
+  private isOwnChat(instanceId: string, key: WAMessage['key']): boolean {
+    const user = this.sockets.get(instanceId)?.user;
+    const lidCache = this.getLidMappingCache(instanceId);
+    const bare = (jid: string) => jid.replace(/[:@].*$/, '');
+    // A LID and a phone number are both digits: only the same kind can be the same account.
+    const same = (a?: string | null, b?: string | null) =>
+      !!a && !!b && bare(a) === bare(b) && ((isLidJid(a) && isLidJid(b)) || (isUserJid(a) && isUserJid(b)));
+    return [key.remoteJid, key.remoteJidAlt, lidCache.get(key.remoteJid ?? '')].some(
+      (jid) => same(jid, user?.id) || same(jid, user?.lid),
+    );
+  }
+
+  /**
+   * Finds the account's own LID among the chats of a history, when the socket does not know it yet. Baileys keeps the
+   * LIDs that come with a history before it hands the history over; the list itself does not reach us, because its
+   * event buffer drops it. Done before the messages, so that none of them waits and falls behind another.
+   */
+  private async learnOwnLid(instanceId: string, history: WAMessage[]): Promise<void> {
+    const sock = this.sockets.get(instanceId);
+    if (!sock?.user?.id || sock.user.lid) return;
+    const lidCache = this.getLidMappingCache(instanceId);
+    const chats = new Set(history.flatMap(({ key }) => (key?.fromMe && key.remoteJid ? [key.remoteJid] : [])));
+    const unknown = [...chats].filter((jid) => isLidJid(jid) && !lidCache.has(jid));
+    if (unknown.length === 0) return;
+    try {
+      const pairs = (await sock.signalRepository.lidMapping.getPNsForLIDs(unknown)) ?? [];
+      const own = pairs.find(({ pn }) => this.isOwnChat(instanceId, { remoteJid: pn }));
+      if (own) this.storeLidMapping(instanceId, own.lid, own.pn.replace(/:\d+@/, '@'));
+    } catch (error) {
+      this.logger.debug('Could not look up the LIDs of a history', { instanceId, error: String(error) });
+    }
+  }
+
   /**
    * Check if LID-first identity resolution is enabled for an instance.
    * When false, falls back to legacy phone-based resolution (DEC-8 rollback).
@@ -4521,6 +4561,8 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       this.handleContactsUpsert(instanceId, contacts);
     }
 
+    await this.learnOwnLid(instanceId, messages);
+
     // Process each message in the history
     // Process in parallel for better performance, but limit concurrency
     const BATCH_SIZE = 50;
@@ -4712,8 +4754,8 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     await this.enrichHistoryMedia(instanceId, msg, content, syncState);
 
     const chatId = msg.key.remoteJid;
-    const { id: senderId } = fromJid(msg.key.fromMe ? chatId : msg.key.participant || chatId);
-    const isFromMe = msg.key.fromMe ?? false;
+    const isFromMe = msg.key.fromMe === true;
+    const senderId = this.historySender(instanceId, msg.key, chatId);
 
     const historyMessage: HistorySyncMessage = {
       externalId: msg.key.id,
@@ -4746,6 +4788,10 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       // Build rawPayload with chatName from cache
       const rawPayload: Record<string, unknown> = {
         ...(msg as unknown as Record<string, unknown>),
+        isFromMe, // The direction every consumer reads, as in live messages
+        isHistorySync: true, // Old messages never approve a login or act for the owner
+        // What the account wrote to somebody else is a record, never a turn for an agent. Its own chat stays one.
+        noAgentDispatch: isFromMe && !this.isOwnChat(instanceId, msg.key),
       };
       if (content.localPath) rawPayload.mediaLocalPath = content.localPath;
       this.enrichPayloadWithChatName(rawPayload, instanceId, chatId);
@@ -4766,6 +4812,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
           mediaUrl: content.mediaUrl,
           mimeType: content.mimeType,
         },
+        senderInstanceId: isFromMe ? instanceId : undefined,
         rawPayload,
         isHistorySync: true,
       });

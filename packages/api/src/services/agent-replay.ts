@@ -250,6 +250,7 @@ export class AgentReplayService {
             id: messages.id,
             chatId: messages.chatId,
             externalId: messages.externalId,
+            source: messages.source,
             messageType: messages.messageType,
             textContent: messages.textContent,
             mediaUrl: messages.mediaUrl,
@@ -385,6 +386,7 @@ export class AgentReplayService {
       id: string;
       chatId: string;
       externalId: string;
+      source: string;
       messageType: string;
       textContent: string | null;
       mediaUrl: string | null;
@@ -416,7 +418,8 @@ export class AgentReplayService {
           mimeType: row.mediaMimeType ?? undefined,
         },
         replyToId: row.replyToExternalId ?? undefined,
-        rawPayload: row.rawPayload ?? undefined,
+        // Published as live below, but a synced message must still say that it is an old one.
+        rawPayload: row.source === 'sync' ? { ...row.rawPayload, isHistorySync: true } : (row.rawPayload ?? undefined),
       },
       {
         correlationId,

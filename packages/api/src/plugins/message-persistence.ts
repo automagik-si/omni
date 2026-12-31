@@ -143,13 +143,14 @@ function isOutboundRawPayload(rawPayload: Record<string, unknown> | undefined): 
 }
 
 /**
- * True for WhatsApp history-sync outbound messages where Baileys sets `key.fromMe = true`
- * without a top-level `isFromMe`, while `from` carries the contact's JID and `pushName`
- * carries the account owner's name. Stamping that `pushName` onto `from`'s identity or
- * participant row would poison the contact with the owner's name.
+ * True for outbound WhatsApp history-sync messages. Their `pushName` is the account owner's
+ * name, while `from` can be the contact: always before #1901 (no top-level `isFromMe` then),
+ * and still when the account's own JID is unknown. Stamping that name onto `from`'s identity
+ * or participant row would poison the contact with the owner's name.
  */
 function isHistorySyncFromMePayload(rawPayload: Record<string, unknown> | undefined): boolean {
-  return rawPayload?.isFromMe !== true && (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
+  if (rawPayload?.isFromMe === true) return rawPayload.isHistorySync === true;
+  return (rawPayload?.key as { fromMe?: unknown } | undefined)?.fromMe === true;
 }
 
 export function resolveEffectiveChatName(params: {
@@ -270,6 +271,17 @@ function buildChatPreview(payload: MessageReceivedPayload, rawPayload: Record<st
   }
 
   return preview.substring(0, 500);
+}
+
+/** History brings the chat list text along; a live message sets it afterwards (`maybeUpdateRecency`). */
+function messageOrigin(
+  isHistorySync: boolean,
+  payload: MessageReceivedPayload,
+  rawPayload: Record<string, unknown> | undefined,
+): { source: 'sync' | 'realtime'; chatPreview?: string } {
+  return isHistorySync
+    ? { source: 'sync', chatPreview: buildChatPreview(payload, rawPayload) }
+    : { source: 'realtime' };
 }
 
 const MEDIA_BADGES: Record<string, string> = {
@@ -931,19 +943,23 @@ function maybeUpdateRecency(
   payload: MessageReceivedPayload,
   platformTimestamp: Date,
   trustedTenantId: string | null,
+  isHistorySync: boolean,
 ): void {
   // Edits should not bump recency.
   if (rawPayload?.isEdited === true || payload.content.type === 'edit') return;
 
-  const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
-  const isFromMe = rawPayload?.isFromMe === true;
   // Both writes are unawaited and outlive the handler transaction, so each opens
   // its own worker scope rather than inheriting one that is about to commit.
-  runTenantWorkDb(services.db, trustedTenantId, () =>
-    services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe),
-  ).catch((error) => {
-    log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
-  });
+  // History arrives backwards: storing the message already moved the chat, if it is the newest (#1901).
+  if (!isHistorySync) {
+    const preview = sanitizeText(buildChatPreview(payload, rawPayload)) ?? '';
+    const isFromMe = rawPayload?.isFromMe === true;
+    runTenantWorkDb(services.db, trustedTenantId, () =>
+      services.chats.updateLastMessage(chatId, preview, platformTimestamp, isFromMe),
+    ).catch((error) => {
+      log.debug('Failed to update chat lastMessage (non-critical)', { error: String(error) });
+    });
+  }
 
   runTenantWorkDb(services.db, trustedTenantId, () =>
     services.instances.updateLastMessageAt(instanceId, platformTimestamp),
@@ -1258,7 +1274,7 @@ async function handleMessageReceived(
   }
 
   const { message, created } = await services.messages.findOrCreate(chat.id, messageExternalId, {
-    source: isHistorySync ? 'sync' : 'realtime',
+    ...messageOrigin(isHistorySync, payload, rawPayload),
     messageType: mapContentType(payload.content.type),
     textContent: sanitizeText(payload.content.text),
     // platformTimestamp is null only for realtime messages without messageTimestamp;
@@ -1325,6 +1341,7 @@ async function handleMessageReceived(
     payload,
     platformTimestamp ?? new Date(eventTimestamp),
     trustedTenantId,
+    isHistorySync,
   );
   return { chatUuid: chat.id, canonicalChatId: chat.canonicalId ?? null, personId: personId ?? null };
 }
