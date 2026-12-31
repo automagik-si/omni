@@ -170,13 +170,22 @@ maybe('direction of WhatsApp history (real PostgreSQL)', () => {
     expect(waiting.items.map((c) => c.externalId)).not.toContain(remoteJid);
   });
 
-  test('a sent message with the same second as an older one stays the last message', async () => {
+  test('a received message is never hidden by a sent one of the same second', async () => {
     const remoteJid = '5511900005679@s.whatsapp.net';
-    await send(remoteJid, 'answer', true, 100);
-    await send(remoteJid, 'question', false, 100);
-    const chat = await settledChat(remoteJid);
-    expect(chat.lastMessagePreview).toContain('answer');
-    expect(chat.lastMessageFromMe).toBe(true);
+    for (const [chatJid, order] of [
+      [remoteJid, [true, false]],
+      ['5511900005691@s.whatsapp.net', [false, true]],
+    ] as const) {
+      for (const mine of order) {
+        await send(chatJid, mine ? 'sent' : 'received', mine, 100);
+        await settledChat(chatJid);
+      }
+      const chat = await settledChat(chatJid);
+      expect(chat.lastMessagePreview).toContain('received');
+      expect(chat.lastMessageFromMe).toBe(false);
+    }
+    const waiting = await services.chats.list({ instanceId, attentionOnly: true });
+    expect(waiting.items.map((c) => c.externalId)).toContain(remoteJid);
   });
 
   test('a sync job moves the direction of the last message together with its time and text', async () => {

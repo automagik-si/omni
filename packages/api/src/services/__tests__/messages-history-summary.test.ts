@@ -70,6 +70,20 @@ describe('history message chat summaries', () => {
       f.sqlite.close();
     }
   });
+  test('of a sent and a received message in the same second the received one shows, in whatever order they come', async () => {
+    for (const order of [
+      [true, false],
+      [false, true],
+    ]) {
+      const f = fixture();
+      try {
+        for (const mine of order) await f.create('sync', '2026-01-01', mine ? 'sent' : 'received', mine);
+        expect(f.summary()).toEqual({ at: '2026-01-01T00:00:00.000Z', preview: 'received', mine: 0, count: 2 });
+      } finally {
+        f.sqlite.close();
+      }
+    }
+  });
   test('history initializes an empty summary and advances time, text and direction for a newer message', async () => {
     const f = fixture();
     try {

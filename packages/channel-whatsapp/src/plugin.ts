@@ -4569,19 +4569,8 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     const skippedBefore = syncState?.skippedBeforeSince ?? 0;
     for (let i = 0; i < messages.length; i += BATCH_SIZE) {
       const batch = messages.slice(i, i + BATCH_SIZE);
-      // Within a chat each message waits for the one before it: of two in the same second the first stored stays last.
-      const inChat = new Map<string, Promise<void>>();
       const work = Promise.all(
-        batch.map((msg) => {
-          const chat = msg.key?.remoteJid ?? '';
-          const state = this.historyStateForMessage(msg, syncState);
-          const done = this.processHistoryMessage(instanceId, msg, state, inChat.get(chat));
-          inChat.set(
-            chat,
-            done.catch(() => undefined),
-          );
-          return done;
-        }),
+        batch.map((msg) => this.processHistoryMessage(instanceId, msg, this.historyStateForMessage(msg, syncState))),
       ).then(() => undefined);
       syncState?.pending?.add(work);
       try {
@@ -4723,7 +4712,6 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     instanceId: string,
     msg: WAMessage,
     syncState: typeof this.historySyncCallbacks extends Map<string, infer V> ? V | undefined : never,
-    previous?: Promise<void>,
   ): Promise<void> {
     if (!msg.key?.id || !msg.key?.remoteJid) {
       this.logger.debug('Skipping history message without key', { instanceId, hasKey: !!msg.key });
@@ -4811,7 +4799,6 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
       const historySenderName = (msg as { pushName?: string | null }).pushName ?? undefined;
 
-      await previous;
       await this.emitMessageReceived({
         instanceId,
         externalId: msg.key.id,

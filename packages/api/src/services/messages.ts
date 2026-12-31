@@ -761,7 +761,12 @@ export class MessageService {
           ? buildMessagePreview(options)
           : sanitizeMessageText(options.chatPreview.substring(0, 500));
       const timestamp = options.platformTimestamp.toISOString();
-      const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp}`;
+      // WhatsApp's times are whole seconds and history comes in no sure order. Of a sent and a received message in the
+      // same second the received one counts as the later, so that nobody who waits for an answer is hidden (#1901).
+      const overSent = options.isFromMe
+        ? sql`false`
+        : sql`${chats.lastMessageAt} = ${timestamp} AND ${chats.lastMessageFromMe} IS TRUE`;
+      const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${overSent})`;
       await tx
         .update(chats)
         .set({
