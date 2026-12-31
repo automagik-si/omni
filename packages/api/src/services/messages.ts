@@ -765,9 +765,10 @@ export class MessageService {
       // milliseconds. So there a received message counts as later than anything of its second that is not known to be
       // received: nobody who waits for an answer is hidden (#1901).
       const secondEnd = new Date(options.platformTimestamp.getTime() + 1000).toISOString();
-      const overSent = options.isFromMe
-        ? sql`false`
-        : sql`${chats.channel} LIKE 'whatsapp%' AND ${chats.lastMessageAt} < ${secondEnd} AND ${chats.lastMessageFromMe} IS NOT FALSE`;
+      const overSent =
+        options.isFromMe || options.platformTimestamp.getMilliseconds() !== 0
+          ? sql`false`
+          : sql`${chats.channel} LIKE 'whatsapp%' AND ${chats.lastMessageAt} < ${secondEnd} AND ${chats.lastMessageFromMe} IS NOT FALSE`;
       const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${overSent})`;
       await tx
         .update(chats)

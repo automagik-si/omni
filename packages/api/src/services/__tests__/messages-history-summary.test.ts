@@ -107,13 +107,18 @@ describe('history message chat summaries', () => {
       }
     },
   );
-  test.each([1, null])('a channel with milliseconds knows which message is newer (direction %p)', async (mine) => {
-    const f = fixture('discord');
+  test.each([
+    ['discord', '2026-01-01T00:00:00.000Z', 1],
+    ['discord', '2026-01-01T00:00:00.000Z', null],
+    ['whatsapp-baileys', '2025-12-31T23:59:59.900Z', 1],
+    ['whatsapp-business', '2026-01-01T00:00:00.500Z', null],
+  ])('on %s a time with milliseconds says which message is newer (%s, direction %p)', async (channel, at, mine) => {
+    const f = fixture(channel);
     try {
       f.sqlite
         .query("update chats set last_message_at = ?, last_message_preview = 'newer', last_message_from_me = ?")
         .run('2026-01-01T00:00:00.850Z', mine);
-      await f.create('sync', '2026-01-01', 'older');
+      await f.create('sync', at, 'older');
       expect(f.summary()).toEqual({ at: '2026-01-01T00:00:00.850Z', preview: 'newer', mine, count: 1 });
     } finally {
       f.sqlite.close();
