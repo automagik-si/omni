@@ -12,7 +12,13 @@ async function fixture(user: { id: string; lid?: string } = { id: OWNER, lid: '1
   const plugin = new WhatsAppPlugin();
   const noop = () => {};
   const logger = { debug: noop, info: noop, warn: noop, error: noop };
-  const emitted: { from: string; chatId?: string; isHistorySync?: boolean; rawPayload: Record<string, unknown> }[] = [];
+  const emitted: {
+    from: string;
+    chatId?: string;
+    senderInstanceId?: string;
+    isHistorySync?: boolean;
+    rawPayload: Record<string, unknown>;
+  }[] = [];
   await plugin.initialize({
     eventBus: { publish: async () => ({ id: 'event' }), publishGeneric: async () => ({ id: 'event' }) },
     logger: { ...logger, child: () => logger },
@@ -104,7 +110,10 @@ test('messages of one second keep their order, and a failed look-up of the LID s
 test("a contact's LID with the digits of the owner's phone number is not the owner's chat", async () => {
   const f = await fixture({ id: OWNER });
   await f.internals.processHistoryMessage('line', message({ remoteJid: '5511900000000@lid', fromMe: true }));
-  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([true]);
+  await f.internals.processHistoryMessage('line', message({ remoteJid: '5511900000000@lid', fromMe: false }));
+  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([true, false]);
+  // The mark that keeps automations from answering the account itself.
+  expect(f.emitted.map((m) => m.senderInstanceId)).toEqual(['line', undefined]);
 });
 
 test("the owner's own chat is known by the phone number that comes with the message", async () => {

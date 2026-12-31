@@ -651,6 +651,12 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     });
   }
 
+  /** As in live messages: the account is the sender of what it sent, not the contact or the group (#1901). */
+  private historySender(instanceId: string, key: WAMessage['key'], chatId: string): string {
+    const sender = key.fromMe ? this.getMeJid(instanceId) : key.participant;
+    return fromJid(sender || chatId).id;
+  }
+
   /** Whether the message is in the account's chat with itself, by phone number or LID. */
   private isOwnChat(instanceId: string, key: WAMessage['key']): boolean {
     const user = this.sockets.get(instanceId)?.user;
@@ -658,7 +664,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     const bare = (jid: string) => jid.replace(/[:@].*$/, '');
     // A LID and a phone number are both digits: only the same kind can be the same account.
     const same = (a?: string | null, b?: string | null) =>
-      !!a && !!b && isLidJid(a) === isLidJid(b) && bare(a) === bare(b);
+      !!a && !!b && bare(a) === bare(b) && ((isLidJid(a) && isLidJid(b)) || (isUserJid(a) && isUserJid(b)));
     return [key.remoteJid, key.remoteJidAlt, lidCache.get(key.remoteJid ?? '')].some(
       (jid) => same(jid, user?.id) || same(jid, user?.lid),
     );
@@ -673,7 +679,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
     const sock = this.sockets.get(instanceId);
     if (!sock?.user?.id || sock.user.lid) return;
     const lidCache = this.getLidMappingCache(instanceId);
-    const chats = new Set(history.flatMap(({ key }) => (key.fromMe && key.remoteJid ? [key.remoteJid] : [])));
+    const chats = new Set(history.flatMap(({ key }) => (key?.fromMe && key.remoteJid ? [key.remoteJid] : [])));
     const unknown = [...chats].filter((jid) => isLidJid(jid) && !lidCache.has(jid));
     if (unknown.length === 0) return;
     try {
@@ -4749,8 +4755,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
 
     const chatId = msg.key.remoteJid;
     const isFromMe = msg.key.fromMe === true;
-    // As in live messages: the account is the sender of what it sent, not the contact or the group (#1901).
-    const { id: senderId } = fromJid(isFromMe ? this.getMeJid(instanceId) || chatId : msg.key.participant || chatId);
+    const senderId = this.historySender(instanceId, msg.key, chatId);
 
     const historyMessage: HistorySyncMessage = {
       externalId: msg.key.id,
@@ -4807,7 +4812,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
           mediaUrl: content.mediaUrl,
           mimeType: content.mimeType,
         },
-        senderInstanceId: this.resolveSenderInstanceId(instanceId, senderId, isFromMe),
+        senderInstanceId: isFromMe ? instanceId : undefined,
         rawPayload,
         isHistorySync: true,
       });
