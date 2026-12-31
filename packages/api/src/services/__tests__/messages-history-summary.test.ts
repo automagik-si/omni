@@ -7,12 +7,12 @@ import { MessageService } from '../messages';
 
 // Execute the service's actual summary expressions against disposable rows.
 // PostgreSQL coverage lives in message-count-accuracy-postgres.test.ts.
-function fixture() {
+function fixture(channel = 'whatsapp-baileys') {
   const sqlite = new SQLite(':memory:');
   sqlite.exec(
-    'create table chats (id text, last_message_at text, last_message_preview text, last_message_from_me integer, message_count integer, updated_at text)',
+    'create table chats (id text, channel text, last_message_at text, last_message_preview text, last_message_from_me integer, message_count integer, updated_at text)',
   );
-  sqlite.exec("insert into chats values ('chat', null, null, null, 0, null)");
+  sqlite.query("insert into chats values ('chat', ?, null, null, null, 0, null)").run(channel);
   const db = {
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
     insert: () => ({ values: (row: unknown) => ({ returning: async () => [row] }) }),
@@ -107,6 +107,18 @@ describe('history message chat summaries', () => {
       }
     },
   );
+  test.each([1, null])('a channel with milliseconds knows which message is newer (direction %p)', async (mine) => {
+    const f = fixture('discord');
+    try {
+      f.sqlite
+        .query("update chats set last_message_at = ?, last_message_preview = 'newer', last_message_from_me = ?")
+        .run('2026-01-01T00:00:00.850Z', mine);
+      await f.create('sync', '2026-01-01', 'older');
+      expect(f.summary()).toEqual({ at: '2026-01-01T00:00:00.850Z', preview: 'newer', mine, count: 1 });
+    } finally {
+      f.sqlite.close();
+    }
+  });
   test('history initializes an empty summary and advances time, text and direction for a newer message', async () => {
     const f = fixture();
     try {
