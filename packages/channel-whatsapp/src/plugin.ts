@@ -652,20 +652,36 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
   }
 
   /** Whether the message is in the account's chat with itself, by phone number or LID. */
-  private async isOwnChat(instanceId: string, key: WAMessage['key']): Promise<boolean> {
-    const sock = this.sockets.get(instanceId);
+  private isOwnChat(instanceId: string, key: WAMessage['key']): boolean {
+    const user = this.sockets.get(instanceId)?.user;
     const lidCache = this.getLidMappingCache(instanceId);
-    const isOwn = (jid: string | null | undefined) =>
-      !!jid && [sock?.user?.id, sock?.user?.lid].some((own) => !!own && this.isMentioningOwner([jid], own, lidCache));
-    if (isOwn(key.remoteJid) || isOwn(key.remoteJidAlt)) return true;
-    if (!key.remoteJid?.endsWith('@lid') || key.remoteJidAlt || lidCache.has(key.remoteJid)) return false;
-    // Baileys keeps the LIDs that come with a history before it hands the history over. The list itself does not
-    // reach us: its event buffer drops it.
+    const bare = (jid: string) => jid.replace(/[:@].*$/, '');
+    // A LID and a phone number are both digits: only the same kind can be the same account.
+    const same = (a?: string | null, b?: string | null) =>
+      !!a && !!b && isLidJid(a) === isLidJid(b) && bare(a) === bare(b);
+    return [key.remoteJid, key.remoteJidAlt, lidCache.get(key.remoteJid ?? '')].some(
+      (jid) => same(jid, user?.id) || same(jid, user?.lid),
+    );
+  }
+
+  /**
+   * Finds the account's own LID among the chats of a history, when the socket does not know it yet. Baileys keeps the
+   * LIDs that come with a history before it hands the history over; the list itself does not reach us, because its
+   * event buffer drops it. Done before the messages, so that none of them waits and falls behind another.
+   */
+  private async learnOwnLid(instanceId: string, history: WAMessage[]): Promise<void> {
+    const sock = this.sockets.get(instanceId);
+    if (!sock?.user?.id || sock.user.lid) return;
+    const lidCache = this.getLidMappingCache(instanceId);
+    const chats = new Set(history.flatMap(({ key }) => (key.fromMe && key.remoteJid ? [key.remoteJid] : [])));
+    const unknown = [...chats].filter((jid) => isLidJid(jid) && !lidCache.has(jid));
+    if (unknown.length === 0) return;
     try {
-      return isOwn(await sock?.signalRepository.lidMapping.getPNForLID(key.remoteJid));
+      const pairs = (await sock.signalRepository.lidMapping.getPNsForLIDs(unknown)) ?? [];
+      const own = pairs.find(({ pn }) => this.isOwnChat(instanceId, { remoteJid: pn }));
+      if (own) this.storeLidMapping(instanceId, own.lid, own.pn.replace(/:\d+@/, '@'));
     } catch (error) {
-      this.logger.debug('Could not look up the LID of a history chat', { instanceId, error: String(error) });
-      return false;
+      this.logger.debug('Could not look up the LIDs of a history', { instanceId, error: String(error) });
     }
   }
 
@@ -4539,6 +4555,8 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
       this.handleContactsUpsert(instanceId, contacts);
     }
 
+    await this.learnOwnLid(instanceId, messages);
+
     // Process each message in the history
     // Process in parallel for better performance, but limit concurrency
     const BATCH_SIZE = 50;
@@ -4768,7 +4786,7 @@ export class WhatsAppPlugin extends BaseChannelPlugin {
         isFromMe, // The direction every consumer reads, as in live messages
         isHistorySync: true, // Old messages never approve a login or act for the owner
         // What the account wrote to somebody else is a record, never a turn for an agent. Its own chat stays one.
-        noAgentDispatch: isFromMe && !(await this.isOwnChat(instanceId, msg.key)),
+        noAgentDispatch: isFromMe && !this.isOwnChat(instanceId, msg.key),
       };
       if (content.localPath) rawPayload.mediaLocalPath = content.localPath;
       this.enrichPayloadWithChatName(rawPayload, instanceId, chatId);

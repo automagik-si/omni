@@ -279,7 +279,8 @@ async function handleTrashEmojiMessage(
 
   if (!instanceId || !content?.text) return;
   // A trash emoji from synced history was meant for back then: it must not reset today's session or answer the chat.
-  if (ingestMode === 'history-sync') return;
+  // The replay after a reconnect hands a synced message over as a live one; its payload still says where it came from.
+  if (ingestMode === 'history-sync' || event.payload.rawPayload?.isHistorySync === true) return;
   if (!isTrashEmojiOnly(content.text)) return;
 
   const result = await withIdempotency(db, event.id, 'session-cleaner', async () => {

@@ -66,12 +66,9 @@ const OTHER_LID = '178590000000001@lid';
 test("the owner's own chat is known by the LID that Baileys keeps from the history", async () => {
   const f = await fixture({ id: OWNER });
   const phones: Record<string, string> = { [OWN_LID]: '5511900000000:0@s.whatsapp.net', [OTHER_LID]: CONTACT };
-  const lookUp = async (lid: string) => {
-    if (!phones[lid]) throw new Error('no answer');
-    return phones[lid];
-  };
+  const lookUp = async (lids: string[]) => lids.flatMap((lid) => (phones[lid] ? [{ lid, pn: phones[lid] }] : []));
   Object.assign(f.internals.sockets.get('line') as object, {
-    signalRepository: { lidMapping: { getPNForLID: lookUp } },
+    signalRepository: { lidMapping: { getPNsForLIDs: lookUp } },
   });
   const chats = [OWN_LID, OTHER_LID, '178590000000002@lid'];
   await f.plugin.handleHistorySync('line', {
@@ -84,6 +81,30 @@ test("the owner's own chat is known by the LID that Baileys keeps from the histo
     [OTHER_LID, true],
     ['178590000000002@lid', true],
   ]);
+});
+
+test('messages of one second keep their order, and a failed look-up of the LID stops nothing', async () => {
+  const f = await fixture({ id: OWNER });
+  const lookUp = async () => {
+    await Bun.sleep(5);
+    throw new Error('no answer');
+  };
+  Object.assign(f.internals.sockets.get('line') as object, {
+    signalRepository: { lidMapping: { getPNsForLIDs: lookUp } },
+  });
+  // WhatsApp hands over the newest first: the answer, then the question.
+  await f.plugin.handleHistorySync('line', {
+    chats: [],
+    contacts: [],
+    messages: [message({ remoteJid: OTHER_LID, fromMe: true }), message({ remoteJid: OTHER_LID, fromMe: false })],
+  });
+  expect(f.emitted.map((m) => m.rawPayload.isFromMe)).toEqual([true, false]);
+});
+
+test("a contact's LID with the digits of the owner's phone number is not the owner's chat", async () => {
+  const f = await fixture({ id: OWNER });
+  await f.internals.processHistoryMessage('line', message({ remoteJid: '5511900000000@lid', fromMe: true }));
+  expect(f.emitted.map((m) => m.rawPayload.noAgentDispatch)).toEqual([true]);
 });
 
 test("the owner's own chat is known by the phone number that comes with the message", async () => {
