@@ -188,6 +188,16 @@ maybe('direction of WhatsApp history (real PostgreSQL)', () => {
     expect(waiting.items.map((c) => c.externalId)).toContain(remoteJid);
   });
 
+  test('a received message from history is not hidden by an answer that Omni sent in the same second', async () => {
+    const remoteJid = '5511900005692@s.whatsapp.net';
+    await send(remoteJid, 'first', false, 50);
+    const { id } = await settledChat(remoteJid);
+    await services.chats.updateLastMessage(id, 'sent by Omni', new Date((START + 100) * 1000 + 350), true);
+    await send(remoteJid, 'received', false, 100);
+    const chat = await settledChat(remoteJid);
+    expect([chat.lastMessagePreview, chat.lastMessageFromMe]).toEqual(['received', false]);
+  });
+
   test('a sync job moves the direction of the last message together with its time and text', async () => {
     const { chat } = await services.chats.findOrCreate(instanceId, '5511900005680@s.whatsapp.net', {
       chatType: 'dm',

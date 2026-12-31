@@ -59,13 +59,15 @@ describe('history message chat summaries', () => {
     const f = fixture();
     try {
       await f.create('realtime', '2026-02-01', 'newest');
+      // A live message writes its direction in a second step (`updateLastMessage`).
+      f.sqlite.exec('update chats set last_message_from_me = 0');
       await f.create('sync', '2026-01-15', 'older', true);
       await f.create('sync', '2026-01-01', 'oldest');
-      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', mine: null, count: 3 });
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', mine: 0, count: 3 });
       await f.create('sync', '2026-02-01', 'equal timestamp');
-      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', mine: null, count: 4 });
+      expect(f.summary()).toEqual({ at: '2026-02-01T00:00:00.000Z', preview: 'newest', mine: 0, count: 4 });
       await f.create('realtime', '2026-01-20', 'live arrival');
-      expect(f.summary()).toEqual({ at: '2026-01-20T00:00:00.000Z', preview: 'live arrival', mine: null, count: 5 });
+      expect(f.summary()).toEqual({ at: '2026-01-20T00:00:00.000Z', preview: 'live arrival', mine: 0, count: 5 });
     } finally {
       f.sqlite.close();
     }
@@ -84,6 +86,27 @@ describe('history message chat summaries', () => {
       }
     }
   });
+  // Omni stamps what it sends with milliseconds; an older version's sync job left the direction of a chat unknown.
+  test.each([
+    ['2026-01-01T00:00:00.350Z', 1, 'received'],
+    ['2026-01-01T00:00:00.000Z', null, 'received'],
+    ['2026-01-01T00:00:01.000Z', 1, 'before'],
+    ['2026-01-01T00:00:00.350Z', 0, 'before'],
+  ])(
+    'a received message of second 0 against a last message at %s with direction %p: %s shows',
+    async (at, mine, shows) => {
+      const f = fixture();
+      try {
+        f.sqlite
+          .query("update chats set last_message_at = ?, last_message_preview = 'before', last_message_from_me = ?")
+          .run(at, mine);
+        await f.create('sync', '2026-01-01', 'received');
+        expect(f.summary()).toMatchObject({ preview: shows, mine: shows === 'received' ? 0 : mine });
+      } finally {
+        f.sqlite.close();
+      }
+    },
+  );
   test('history initializes an empty summary and advances time, text and direction for a newer message', async () => {
     const f = fixture();
     try {

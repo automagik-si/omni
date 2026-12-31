@@ -761,11 +761,15 @@ export class MessageService {
           ? buildMessagePreview(options)
           : sanitizeMessageText(options.chatPreview.substring(0, 500));
       const timestamp = options.platformTimestamp.toISOString();
-      // WhatsApp's times are whole seconds and history comes in no sure order. Of a sent and a received message in the
-      // same second the received one counts as the later, so that nobody who waits for an answer is hidden (#1901).
-      const overSent = options.isFromMe
-        ? sql`false`
-        : sql`${chats.lastMessageAt} = ${timestamp} AND ${chats.lastMessageFromMe} IS TRUE`;
+      // WhatsApp's times are whole seconds and history comes in no sure order; what Omni itself sends has milliseconds.
+      // So a received message counts as later than anything of its second that is not known to be received: nobody who
+      // waits for an answer is hidden (#1901).
+      const wholeSecond = options.platformTimestamp.getTime() % 1000 === 0;
+      const secondEnd = new Date(options.platformTimestamp.getTime() + 1000).toISOString();
+      const overSent =
+        wholeSecond && !options.isFromMe
+          ? sql`${chats.lastMessageAt} < ${secondEnd} AND ${chats.lastMessageFromMe} IS NOT FALSE`
+          : sql`false`;
       const newer = sql`${chats.lastMessageAt} IS NULL OR ${chats.lastMessageAt} < ${timestamp} OR (${overSent})`;
       await tx
         .update(chats)
